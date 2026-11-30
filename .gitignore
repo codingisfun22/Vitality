@@ -13,6 +13,7 @@ Release/
 *.ilk
 *.obj
 *.exe
+!bin/Vitality.exe
 
 # Runtime files
 vitality.ini

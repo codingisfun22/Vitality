@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Build Vitality (Release x64)
+        run: msbuild Vitality.sln /p:Configuration=Release /p:Platform=x64 /m
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item x64/Release/Vitality.exe dist/Vitality.exe
+          Compress-Archive -Path Vitality.sln, Vitality, README.md, LICENSE, RELEASE_NOTES.md -DestinationPath dist/Vitality-source.zip
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: Vitality ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            dist/Vitality.exe
+            dist/Vitality-source.zip

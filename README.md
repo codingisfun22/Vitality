@@ -23,7 +23,7 @@ Vitality is a small, single-file Windows app (C++, Direct2D) that controls the s
 
 ## Download
 
-Grab `Vitality.exe` from the [Releases](../../releases) page and run it. There is no installer. Settings are saved to `vitality.ini` next to the exe.
+Grab `Vitality.exe` from the [Releases](../../releases) page (or [`bin/Vitality.exe`](bin/Vitality.exe)) and run it. The full source is in this repo and attached to every release. There is no installer. Settings are saved to `vitality.ini` next to the exe.
 
 Windows SmartScreen may warn about an unsigned app: click **More info**, then **Run anyway**.
 
