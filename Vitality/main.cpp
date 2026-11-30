@@ -1,0 +1,2734 @@
+// Vitality 1.0 by slep (made with Claude) - GPU vibrance + display color + color matrix controller (Windows x64)
+// MIT License. https://github.com/codingisfun22/Vitality
+//
+// Rendering: Direct2D + DirectWrite (GPU), presented in sync with the monitor refresh.
+// Hardware:  applied on a background thread (latest value wins), so the UI never waits on the driver.
+//
+// External-only design: no injection, no hooks, never opens the game process.
+//   1) GPU vibrance per monitor: NVIDIA Digital Vibrance (NVAPI) or AMD Radeon Saturation (ADL)
+//   2) Display gamma table, 11 controls, per selected monitor (any GPU, works in exclusive fullscreen)
+//   3) Color matrix layer, 13 controls (Windows Magnification; covers all screens; borderless/windowed)
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <shellapi.h>
+#include <d3d11.h>
+#include <dxgi1_3.h>
+#include <d2d1.h>
+#include <d2d1helper.h>
+#include <d2d1_1.h>
+#include <d2d1_1helper.h>
+#include <commdlg.h>
+#include <dwrite.h>
+#include <dwrite_1.h>
+#include <algorithm>
+#include <string>
+#include <vector>
+#include <map>
+#include <unordered_map>
+#include <functional>
+#include <climits>
+#include <cstring>
+#include <cstdlib>
+#include <cwchar>
+#include <cwctype>
+#include <cmath>
+
+#pragma comment(lib, "d2d1.lib")
+#pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dxgi.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "dwrite.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "advapi32.lib")
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+
+template<class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nullptr; } }
+static float Clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
+
+// ================================================================== Monitors
+struct Mon { std::wstring dev, name; int num; RECT rc; bool primary, internal, ok; int hz; WORD orig[3][256]; };
+static std::vector<Mon> MON;
+
+static int DevNum(const std::wstring& d) {
+    size_t i = d.size(); while (i > 0 && iswdigit(d[i - 1])) i--;
+    return i < d.size() ? _wtoi(d.c_str() + i) : 0;
+}
+static BOOL CALLBACK MonEnum(HMONITOR hm, HDC, LPRECT, LPARAM) {
+    MONITORINFOEXW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+    Mon m; m.dev = mi.szDevice; m.num = DevNum(m.dev); m.rc = mi.rcMonitor;
+    m.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0; m.internal = false;
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    m.hz = EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) ? (int)dm.dmDisplayFrequency : 0;
+    memset(m.orig, 0, sizeof m.orig);
+    HDC dc = CreateDCW(mi.szDevice, nullptr, nullptr, nullptr);
+    m.ok = dc && GetDeviceGammaRamp(dc, m.orig);
+    if (dc) DeleteDC(dc);
+    MON.push_back(m);
+    return TRUE;
+}
+static void InitMonitors() {
+    EnumDisplayMonitors(nullptr, nullptr, MonEnum, 0);
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(np); std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm ? nm : 1);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < np; i++) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sn; memset(&sn, 0, sizeof sn);
+                sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME; sn.header.size = sizeof sn;
+                sn.header.adapterId = paths[i].sourceInfo.adapterId; sn.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS) continue;
+                DISPLAYCONFIG_TARGET_DEVICE_NAME tn; memset(&tn, 0, sizeof tn);
+                tn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME; tn.header.size = sizeof tn;
+                tn.header.adapterId = paths[i].targetInfo.adapterId; tn.header.id = paths[i].targetInfo.id;
+                if (DisplayConfigGetDeviceInfo(&tn.header) != ERROR_SUCCESS) continue;
+                for (auto& m : MON) if (!_wcsicmp(m.dev.c_str(), sn.viewGdiDeviceName)) {
+                    m.internal = tn.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL ||
+                                 tn.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
+                                 tn.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
+                    if (tn.monitorFriendlyDeviceName[0]) m.name = tn.monitorFriendlyDeviceName;
+                }
+            }
+        }
+    }
+    for (auto& m : MON) if (m.name.empty()) m.name = m.internal ? L"Built-in display" : L"Display " + std::to_wstring(m.num);
+    std::sort(MON.begin(), MON.end(), [](const Mon& a, const Mon& b) { return a.num < b.num; });
+}
+static int MonIndexByDev(const std::wstring& d) {
+    for (int i = 0; i < (int)MON.size(); i++) if (!_wcsicmp(MON[i].dev.c_str(), d.c_str())) return i;
+    return -1;
+}
+
+// ================================================================== GPU displays (NVIDIA + AMD)
+struct GpuDisp { int vendor; void* h; int ai, di; int orig, mn, mx, neutral; int mon; std::wstring name; };   // vendor 0 NVIDIA, 1 AMD
+static std::vector<GpuDisp> NV;
+
+static std::wstring GpuLabel(int mon, int fallbackIdx) {
+    if (mon >= 0) return L"Display " + std::to_wstring(MON[mon].num) + L"  \u00B7  " + MON[mon].name;
+    return L"Display " + std::to_wstring(fallbackIdx + 1);
+}
+
+struct NV_DVC_INFO { unsigned ver; int cur, mn, mx; };
+typedef void* (*PFN_QI)(unsigned);
+typedef int (*PFN_Init)();
+typedef int (*PFN_Enum)(unsigned, void**);
+typedef int (*PFN_GetDVC)(void*, unsigned, NV_DVC_INFO*);
+typedef int (*PFN_SetDVC)(void*, unsigned, int);
+typedef int (*PFN_GetName)(void*, char*);
+static PFN_SetDVC nvSetDVC = nullptr;
+
+static void InitNvapi() {
+    HMODULE m = LoadLibraryW(L"nvapi64.dll");
+    if (!m) return;
+    PFN_QI qi = (PFN_QI)GetProcAddress(m, "nvapi_QueryInterface");
+    if (!qi) return;
+    PFN_Init    init   = (PFN_Init)qi(0x0150E828);
+    PFN_Enum    nvEnum = (PFN_Enum)qi(0x9ABDD40D);
+    PFN_GetDVC  nvGet  = (PFN_GetDVC)qi(0x4085DE45);
+    PFN_GetName nvName = (PFN_GetName)qi(0x22A78B05);
+    nvSetDVC           = (PFN_SetDVC)qi(0x172409B4);
+    if (!init || !nvEnum || !nvGet || !nvSetDVC || init() != 0) { nvSetDVC = nullptr; return; }
+    for (unsigned i = 0; i < 4 && NV.size() < 4; i++) {
+        void* h = nullptr;
+        if (nvEnum(i, &h) != 0) break;
+        NV_DVC_INFO info; memset(&info, 0, sizeof info);
+        info.ver = sizeof(NV_DVC_INFO) | (1u << 16);
+        if (nvGet(h, 0, &info) != 0) continue;
+        GpuDisp d; d.vendor = 0; d.h = h; d.ai = d.di = 0;
+        d.orig = info.cur; d.mn = info.mn; d.mx = info.mx; d.neutral = info.mn; d.mon = -1;
+        char nm[64] = {};
+        if (nvName && nvName(h, nm) == 0) { wchar_t w[64] = {}; MultiByteToWideChar(CP_ACP, 0, nm, -1, w, 64); d.mon = MonIndexByDev(w); }
+        d.name = GpuLabel(d.mon, (int)NV.size());
+        NV.push_back(d);
+    }
+}
+
+struct ADLAdapterInfo { int iSize, iAdapterIndex; char strUDID[256]; int iBusNumber, iDeviceNumber, iFunctionNumber, iVendorID;
+    char strAdapterName[256], strDisplayName[256]; int iPresent, iExist; char strDriverPath[256], strDriverPathExt[256], strPNPString[256]; int iOSDisplayIndex; };
+struct ADLDisplayID { int iDisplayLogicalIndex, iDisplayPhysicalIndex, iDisplayLogicalAdapterIndex, iDisplayPhysicalAdapterIndex; };
+struct ADLDisplayInfo { ADLDisplayID displayID; int iDisplayControllerIndex; char strDisplayName[256], strDisplayManufacturerName[256];
+    int iDisplayType, iDisplayOutputType, iDisplayConnector, iDisplayInfoMask, iDisplayInfoValue; };
+typedef void* (__stdcall *ADL_MALLOC)(int);
+typedef int (*PFN_ADL_Create)(ADL_MALLOC, int, void**);
+typedef int (*PFN_ADL_NumAdp)(void*, int*);
+typedef int (*PFN_ADL_AdpInfo)(void*, ADLAdapterInfo*, int);
+typedef int (*PFN_ADL_DispInfo)(void*, int, int*, ADLDisplayInfo**, int);
+typedef int (*PFN_ADL_ColGet)(void*, int, int, int, int*, int*, int*, int*, int*);
+typedef int (*PFN_ADL_ColSet)(void*, int, int, int, int);
+static void* __stdcall AdlAlloc(int n) { return malloc((size_t)n); }
+static void* adlCtx = nullptr;
+static PFN_ADL_ColSet adlColSet = nullptr;
+static const int ADL_COLOR_SATURATION = 4;
+
+static void InitAdl() {
+    HMODULE m = LoadLibraryW(L"atiadlxx.dll");
+    if (!m) m = LoadLibraryW(L"atiadlxy.dll");
+    if (!m) return;
+    PFN_ADL_Create   create   = (PFN_ADL_Create)GetProcAddress(m, "ADL2_Main_Control_Create");
+    PFN_ADL_NumAdp   numAdp   = (PFN_ADL_NumAdp)GetProcAddress(m, "ADL2_Adapter_NumberOfAdapters_Get");
+    PFN_ADL_AdpInfo  adpInfo  = (PFN_ADL_AdpInfo)GetProcAddress(m, "ADL2_Adapter_AdapterInfo_Get");
+    PFN_ADL_DispInfo dispInfo = (PFN_ADL_DispInfo)GetProcAddress(m, "ADL2_Display_DisplayInfo_Get");
+    PFN_ADL_ColGet   colGet   = (PFN_ADL_ColGet)GetProcAddress(m, "ADL2_Display_Color_Get");
+    adlColSet                 = (PFN_ADL_ColSet)GetProcAddress(m, "ADL2_Display_Color_Set");
+    if (!create || !numAdp || !adpInfo || !dispInfo || !colGet || !adlColSet) { adlColSet = nullptr; return; }
+    if (create(AdlAlloc, 1, &adlCtx) != 0) { adlCtx = nullptr; adlColSet = nullptr; return; }
+    int n = 0;
+    if (numAdp(adlCtx, &n) != 0 || n <= 0) return;
+    std::vector<ADLAdapterInfo> ai((size_t)n);
+    memset(ai.data(), 0, sizeof(ADLAdapterInfo) * (size_t)n);
+    for (auto& a : ai) a.iSize = sizeof(ADLAdapterInfo);
+    if (adpInfo(adlCtx, ai.data(), (int)(sizeof(ADLAdapterInfo) * (size_t)n)) != 0) return;
+    std::vector<long long> seen;
+    for (int i = 0; i < n && NV.size() < 4; i++) {
+        int ad = ai[i].iAdapterIndex, nd = 0;
+        ADLDisplayInfo* di = nullptr;
+        if (dispInfo(adlCtx, ad, &nd, &di, 0) != 0 || !di) continue;
+        for (int k = 0; k < nd && NV.size() < 4; k++) {
+            const ADLDisplayInfo& d = di[k];
+            if ((d.iDisplayInfoValue & 0x3) != 0x3) continue;
+            if (d.displayID.iDisplayLogicalAdapterIndex != ad) continue;
+            long long key = (long long)ad * 100000 + d.displayID.iDisplayLogicalIndex;
+            if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+            int cv = 0, dv = 0, mn = 0, mx = 0, st = 0;
+            if (colGet(adlCtx, ad, d.displayID.iDisplayLogicalIndex, ADL_COLOR_SATURATION, &cv, &dv, &mn, &mx, &st) != 0 || mx <= mn) continue;
+            seen.push_back(key);
+            GpuDisp v; v.vendor = 1; v.h = nullptr; v.ai = ad; v.di = d.displayID.iDisplayLogicalIndex;
+            v.orig = cv; v.mn = mn; v.mx = mx; v.neutral = std::max(mn, std::min(mx, dv));
+            wchar_t w[256] = {}; MultiByteToWideChar(CP_ACP, 0, ai[i].strDisplayName, -1, w, 256);
+            v.mon = MonIndexByDev(w);
+            v.name = GpuLabel(v.mon, (int)NV.size());
+            NV.push_back(v);
+        }
+        free(di);
+    }
+}
+static void SetVib(const GpuDisp& d, int lv) {
+    if (d.vendor == 0) { if (nvSetDVC) nvSetDVC(d.h, 0, lv); }
+    else if (adlColSet && adlCtx) adlColSet(adlCtx, d.ai, d.di, ADL_COLOR_SATURATION, lv);
+}
+
+// ================================================================== Magnification (dynamic)
+struct MAGFX { float t[5][5]; };
+typedef BOOL (WINAPI *PFN_MagInit)();
+typedef BOOL (WINAPI *PFN_MagUninit)();
+typedef BOOL (WINAPI *PFN_MagSet)(const MAGFX*);
+static PFN_MagInit magInitP; static PFN_MagUninit magUninitP; static PFN_MagSet magSetP;
+static volatile bool gMagOk = false;
+static void LoadMag() {
+    HMODULE m = LoadLibraryW(L"Magnification.dll");
+    if (!m) return;
+    magInitP   = (PFN_MagInit)GetProcAddress(m, "MagInitialize");
+    magUninitP = (PFN_MagUninit)GetProcAddress(m, "MagUninitialize");
+    magSetP    = (PFN_MagSet)GetProcAddress(m, "MagSetFullscreenColorEffect");
+}
+
+// ================================================================== Profile data
+static const int NG = 11;
+static const wchar_t* GN[NG]  = { L"Brightness", L"Contrast", L"Gamma", L"Shadows", L"Highlights", L"Red gain", L"Green gain", L"Blue gain", L"Red gamma", L"Green gamma", L"Blue gamma" };
+static const int GMIN[NG] = { -25,  80,  70, -20, -20,  85,  85,  85,  80,  80,  80 };
+static const int GMAX[NG] = {  25, 120, 150,  20,  20, 115, 115, 115, 120, 120, 120 };
+static const int GDEF[NG] = {   0, 100, 100,   0,   0, 100, 100, 100, 100, 100, 100 };
+static const int NM = 13;
+static const wchar_t* MNm[NM] = { L"Saturation", L"Hue shift", L"Temperature", L"Tint", L"Exposure", L"Contrast", L"Brightness", L"Red gain", L"Green gain", L"Blue gain", L"Red offset", L"Green offset", L"Blue offset" };
+static const int MMIN[NM] = {   0, -180, -100, -100,  50,  50, -50,  50,  50,  50, -30, -30, -30 };
+static const int MMAX[NM] = { 300,  180,  100,  100, 150, 150,  50, 150, 150, 150,  30,  30,  30 };
+static const int MDEF[NM] = { 100,    0,    0,    0, 100, 100,   0, 100, 100, 100,   0,   0,   0 };
+
+struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
+static std::vector<Profile> P;
+static int cur = 0;
+static bool gEnabled = true, gAuto = false, gKeep = true;
+static bool gCloseTray = true, gStartHidden = false, gAnim = true, gSmooth = true, gHoverPrev = true, gAmbient = true, gSpot = true;
+static bool gToasts = true, gHideFS = true, gParallax = true, gCompact = false, gWantCompact = false;
+static int  gGlow = 70, gReapplyS = 2, gTransSpeed = 55, gIntensity = 100;
+static unsigned gMonMask = 0xFFFFFFFFu;
+static std::wstring gIni;
+
+static bool MaskOn(unsigned mask, int monIdx) {
+    if (monIdx < 0 || monIdx >= (int)MON.size()) return true;
+    return ((mask >> (MON[monIdx].num & 31)) & 1u) != 0;
+}
+static int SelectedCount() { int c = 0; for (int i = 0; i < (int)MON.size(); i++) if (MaskOn(gMonMask, i)) c++; return c; }
+
+static Profile NewProfile(const std::wstring& n) {
+    Profile p; p.name = n;
+    for (int i = 0; i < NG; i++) p.g[i] = GDEF[i];
+    for (int i = 0; i < NM; i++) p.m[i] = MDEF[i];
+    for (int i = 0; i < 4; i++) p.nv[i] = -1;
+    p.magOn = 0;
+    return p;
+}
+
+#define GI(i, v) { (i) + 1, (v) }
+struct Look { const wchar_t* name; const wchar_t* desc; float nv; int gs[8][2]; int ms[8][2]; };
+static const Look LOOKS[] = {
+    { L"Vivid",       L"Rich, punchy all-round color",            0.60f, { GI(1,105) },                                { GI(0,150) } },
+    { L"Realistic",   L"True-to-life color with natural depth",   0.25f, { GI(1,103), GI(2,98) },                      { GI(0,112), GI(5,102) } },
+    { L"Competitive", L"Lifted shadows, clear target pickup",     0.80f, { GI(0,3), GI(1,106), GI(2,110), GI(3,6) },   { GI(0,165) } },
+    { L"Shadow Lift", L"See into dark corners and interiors",     0.45f, { GI(2,118), GI(3,12), GI(4,-4) },            { GI(0,125) } },
+    { L"OLED Deep",   L"Inky blacks and rich contrast",           0.50f, { GI(1,110), GI(2,96), GI(3,-8) },            { GI(0,128), GI(5,104) } },
+    { L"OLED Vivid",  L"Saturated color, protected highlights",   0.75f, { GI(1,104), GI(3,-4), GI(4,-6) },            { GI(0,150), GI(5,103) } },
+    { L"Cinematic",   L"Soft highlights, warm film tone",         0.35f, { GI(0,-2), GI(1,110), GI(2,95), GI(4,-6) },  { GI(0,115), GI(2,8) } },
+    { L"Max Pop",     L"Maximum color, loud and bold",            1.00f, { GI(1,104) },                                { GI(0,220), GI(5,104) } },
+    { L"Warm",        L"Golden, saturated warmth",                0.55f, { GI(1,104) },                                { GI(0,140), GI(2,30), GI(3,6), GI(1,-4) } },
+    { L"Cool",        L"Crisp, blue-leaning clarity",             0.55f, { GI(1,104) },                                { GI(0,135), GI(2,-35), GI(1,4) } },
+    { L"Noir",        L"Deep contrast, restrained color",         0.00f, { GI(1,112), GI(2,95) },                      { GI(0,70), GI(5,125) } },
+};
+static const int NLOOKS = (int)(sizeof(LOOKS) / sizeof(LOOKS[0]));
+
+static void ApplyLookBase(Profile& p, const Look& L) {
+    for (int i = 0; i < NG; i++) p.g[i] = GDEF[i];
+    for (int i = 0; i < NM; i++) p.m[i] = MDEF[i];
+    for (int k = 0; k < 8 && L.gs[k][0]; k++) p.g[L.gs[k][0] - 1] = L.gs[k][1];
+    for (int k = 0; k < 8 && L.ms[k][0]; k++) p.m[L.ms[k][0] - 1] = L.ms[k][1];
+}
+static void ApplyWindowSize();
+static void ApplyLookTo(Profile& p, const Look& L) {
+    ApplyLookBase(p, L);
+    p.magOn = gMagOk ? 1 : 0;
+    for (size_t d = 0; d < NV.size() && d < 4; d++)
+        p.nv[d] = NV[d].neutral + (int)((NV[d].mx - NV[d].neutral) * L.nv + 0.5f);
+}
+
+// ================================================================== color math (float; apply + preview)
+static float CurveF(const float* g, int ch, float x) {
+    float ga = g[2] / 100.f, cg = g[8 + ch] / 100.f, br = g[0] / 100.f, co = g[1] / 100.f;
+    float gain = g[5 + ch] / 100.f, sh = g[3] / 100.f, hl = g[4] / 100.f;
+    x = Clamp01(x);
+    x = powf(x, 1.f / std::max(0.05f, ga));
+    x = powf(x, 1.f / std::max(0.05f, cg));
+    x += sh * 2.f * x * (1.f - x) * (1.f - x);
+    x += hl * 2.f * x * x * (1.f - x);
+    x = (x - 0.5f) * co + 0.5f + br;
+    return Clamp01(x * gain);
+}
+static void BuildMatF(const float* m, MAGFX& e) {
+    memset(&e, 0, sizeof e);
+    const float w[3] = { 0.2126f, 0.7152f, 0.0722f };
+    float s = m[0] / 100.f, temp = m[2] / 100.f, tint = m[3] / 100.f;
+    float expo = m[4] / 100.f, c = m[5] / 100.f, b = m[6] / 100.f;
+    float g[3] = { expo * m[7] / 100.f, expo * m[8] / 100.f, expo * m[9] / 100.f };
+    g[0] *= (1.f + 0.2f * temp) * (1.f + 0.07f * tint);
+    g[2] *= (1.f - 0.2f * temp) * (1.f + 0.07f * tint);
+    g[1] *= (1.f - 0.15f * tint);
+    float a = m[1] * 3.14159265f / 180.f, ca = cosf(a), sa = sinf(a);
+    float H[3][3] = {
+        { 0.213f + ca*0.787f - sa*0.213f, 0.715f - ca*0.715f - sa*0.715f, 0.072f - ca*0.072f + sa*0.928f },
+        { 0.213f - ca*0.213f + sa*0.143f, 0.715f + ca*0.285f + sa*0.140f, 0.072f - ca*0.072f - sa*0.283f },
+        { 0.213f - ca*0.213f - sa*0.787f, 0.715f - ca*0.715f + sa*0.715f, 0.072f + ca*0.928f + sa*0.072f } };
+    for (int o = 0; o < 3; o++) for (int i = 0; i < 3; i++) {
+        float T = 0.f;
+        for (int k = 0; k < 3; k++) T += (w[k] * (1.f - s) + (o == k ? s : 0.f)) * H[k][i];
+        e.t[i][o] = T * c * g[o];                          // row-vector API: stored transposed
+    }
+    for (int o = 0; o < 3; o++) e.t[4][o] = 0.5f * (1.f - c) * g[o] + b + m[10 + o] / 100.f;
+    e.t[3][3] = 1.f; e.t[4][4] = 1.f;
+}
+static void PreviewRGBF(const float* g, bool useMag, const MAGFX& fx, int r, int gg, int b, int out[3]) {
+    float c[3] = { r / 255.f, gg / 255.f, b / 255.f }, o[3];
+    if (useMag) for (int j = 0; j < 3; j++) o[j] = c[0] * fx.t[0][j] + c[1] * fx.t[1][j] + c[2] * fx.t[2][j] + fx.t[4][j];
+    else { o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; }
+    for (int j = 0; j < 3; j++) out[j] = (int)(CurveF(g, j, o[j]) * 255.f + 0.5f);
+}
+static void ProfileF(const Profile& p, float* g, float* m) {
+    for (int i = 0; i < NG; i++) g[i] = (float)p.g[i];
+    for (int i = 0; i < NM; i++) m[i] = (float)p.m[i];
+}
+
+// ================================================================== hardware worker thread
+struct AState { float g[NG]; float m[NM]; int magOn; int nv[4]; unsigned mask; };
+static CRITICAL_SECTION gCS;
+static HANDLE gEvt = nullptr, gWorkerReady = nullptr, gWorker = nullptr;
+static AState gPending; static bool gPendingForce = false, gQuit = false;
+static AState gLastPosted; static bool gPostedOnce = false;
+
+static DWORD WINAPI Worker(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    bool magReady = magInitP && magUninitP && magSetP && magInitP();
+    gMagOk = magReady;
+    SetEvent(gWorkerReady);
+    std::vector<std::vector<WORD>> last(MON.size());
+    int lastNV[4] = { INT_MIN, INT_MIN, INT_MIN, INT_MIN };
+    MAGFX lastMat; bool matKnown = false, magActive = false;
+    std::vector<HDC> dcs(MON.size(), nullptr);
+    DWORD lastApply = 0;
+    for (;;) {
+        WaitForSingleObject(gEvt, INFINITE);
+        { DWORD el = GetTickCount() - lastApply; if (el < 14) Sleep(14 - el); }      // cap driver calls (~70/s), latest value wins
+        lastApply = GetTickCount();
+        EnterCriticalSection(&gCS);
+        AState s = gPending; bool force = gPendingForce, quit = gQuit; gPendingForce = false;
+        LeaveCriticalSection(&gCS);
+        bool en = !quit;
+        if (quit) force = true;
+        // gamma ramps (per selected monitor)
+        bool gDefault = true;
+        for (int i = 0; i < NG; i++) if (fabsf(s.g[i] - GDEF[i]) > 0.01f) gDefault = false;
+        for (int i = 0; i < (int)MON.size(); i++) {
+            bool on = en && MaskOn(s.mask, i) && !gDefault;
+            WORD r[3][256];
+            if (!on && MON[i].ok) memcpy(r, MON[i].orig, sizeof r);
+            else {
+                float g[NG]; for (int k = 0; k < NG; k++) g[k] = on ? s.g[k] : (float)GDEF[k];
+                for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(CurveF(g, c, v / 255.f) * 65535.f + 0.5f);
+            }
+            if (!force && last[i].size() == 768 && !memcmp(last[i].data(), r, sizeof r)) continue;
+            if (!dcs[i]) dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr);
+            if (dcs[i] && !SetDeviceGammaRamp(dcs[i], r)) {
+                DeleteDC(dcs[i]); dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr);
+                if (dcs[i]) SetDeviceGammaRamp(dcs[i], r);
+            }
+            last[i].assign(&r[0][0], &r[0][0] + 768);
+        }
+        // GPU vibrance (per selected monitor)
+        for (size_t d = 0; d < NV.size() && d < 4; d++) {
+            int lv = NV[d].orig;
+            if (en && s.nv[d] >= 0 && MaskOn(s.mask, NV[d].mon)) lv = s.nv[d];
+            lv = std::max(NV[d].mn, std::min(NV[d].mx, lv));
+            if (force || lastNV[d] != lv) { SetVib(NV[d], lv); lastNV[d] = lv; }
+        }
+        // color matrix (Windows applies it to every screen)
+        if (magReady) {
+            bool on = en && s.magOn;
+            MAGFX e;
+            if (on) BuildMatF(s.m, e);
+            else { memset(&e, 0, sizeof e); for (int i = 0; i < 5; i++) e.t[i][i] = 1.f; }
+            if (on || magActive || force) {
+                if (force || !matKnown || memcmp(&e, &lastMat, sizeof e)) { magSetP(&e); lastMat = e; matKnown = true; }
+                magActive = on;
+            }
+        }
+        if (quit) break;
+    }
+    for (HDC dc : dcs) if (dc) DeleteDC(dc);
+    if (magReady) magUninitP();
+    return 0;
+}
+static void PostState(const AState& s, bool force) {
+    if (!force && gPostedOnce && !memcmp(&s, &gLastPosted, sizeof s)) return;
+    EnterCriticalSection(&gCS);
+    gPending = s; if (force) gPendingForce = true;
+    LeaveCriticalSection(&gCS);
+    gLastPosted = s; gPostedOnce = true;
+    SetEvent(gEvt);
+}
+
+// ================================================================== key binds
+struct Bind { UINT mod, vk; const wchar_t* label; bool failed; };
+static const int NB = 10;
+static Bind BINDS[NB] = {
+    { MOD_CONTROL | MOD_ALT, 'H',      L"Show / hide window",  false },
+    { MOD_CONTROL | MOD_ALT, 'V',      L"Toggle effects",      false },
+    { MOD_CONTROL | MOD_ALT, VK_UP,    L"Vibrance up",         false },
+    { MOD_CONTROL | MOD_ALT, VK_DOWN,  L"Vibrance down",       false },
+    { MOD_CONTROL | MOD_ALT, VK_PRIOR, L"Saturation up",       false },
+    { MOD_CONTROL | MOD_ALT, VK_NEXT,  L"Saturation down",     false },
+    { MOD_CONTROL | MOD_ALT, VK_RIGHT, L"Next profile",        false },
+    { MOD_CONTROL | MOD_ALT, VK_LEFT,  L"Previous profile",    false },
+    { MOD_CONTROL | MOD_ALT, 'M',      L"Compact mode",        false },
+    { MOD_CONTROL | MOD_ALT, 'C',      L"Compare A/B",         false },
+};
+static UINT DEF_MOD[NB], DEF_VK[NB];
+static HWND hWnd;
+static void UnregAll() { for (int i = 0; i < NB; i++) UnregisterHotKey(hWnd, i + 1); }
+static void RegAll() {
+    UnregAll();
+    for (int i = 0; i < NB; i++) BINDS[i].failed = BINDS[i].vk && !RegisterHotKey(hWnd, i + 1, BINDS[i].mod, BINDS[i].vk);
+}
+static std::wstring KeyName(UINT vk) {
+    UINT sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+    bool ext = vk == VK_UP || vk == VK_DOWN || vk == VK_LEFT || vk == VK_RIGHT || vk == VK_PRIOR || vk == VK_NEXT ||
+               vk == VK_HOME || vk == VK_END || vk == VK_INSERT || vk == VK_DELETE;
+    LONG lp = (LONG)(sc << 16) | (ext ? (1 << 24) : 0);
+    wchar_t b[64] = {};
+    if (!GetKeyNameTextW(lp, b, 64)) swprintf(b, 64, L"0x%X", vk);
+    std::wstring s = b; for (auto& c : s) c = (wchar_t)towupper(c);
+    return s;
+}
+static std::wstring BindText(const Bind& b) {
+    std::wstring s;
+    if (b.mod & MOD_CONTROL) s += L"CTRL + ";
+    if (b.mod & MOD_ALT)     s += L"ALT + ";
+    if (b.mod & MOD_SHIFT)   s += L"SHIFT + ";
+    if (b.mod & MOD_WIN)     s += L"WIN + ";
+    return s + KeyName(b.vk);
+}
+
+// ================================================================== INI + startup
+static std::wstring gIniBuf, gIniSec;
+static void WS(const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
+    if (gIniSec != sec) { gIniSec = sec; gIniBuf += L"["; gIniBuf += sec; gIniBuf += L"]\r\n"; }
+    gIniBuf += key; gIniBuf += L"="; gIniBuf += v; gIniBuf += L"\r\n";
+}
+static void WI(const wchar_t* sec, const wchar_t* key, int v) { WS(sec, key, std::to_wstring(v)); }
+static int  RI(const wchar_t* sec, const wchar_t* key, int def) {
+    wchar_t b[64] = {}; GetPrivateProfileStringW(sec, key, L"", b, 64, gIni.c_str());
+    if (!b[0]) return def;
+    return (int)wcstol(b, nullptr, 10);
+}
+static std::wstring RS(const wchar_t* sec, const wchar_t* key) { wchar_t b[260] = {}; GetPrivateProfileStringW(sec, key, L"", b, 260, gIni.c_str()); return b; }
+static std::wstring K(const wchar_t* p, int i) { return std::wstring(p) + std::to_wstring(i); }
+
+static void WriteIniNow() {
+    gIniBuf.clear(); gIniSec.clear();
+    WI(L"App", L"Count", (int)P.size()); WI(L"App", L"Current", cur);
+    WI(L"App", L"Auto", gAuto); WI(L"App", L"Keep", gKeep); WI(L"App", L"Enabled", gEnabled);
+    WI(L"App", L"CloseTray", gCloseTray); WI(L"App", L"StartHidden", gStartHidden); WI(L"App", L"Anim", gAnim);
+    WI(L"App", L"Smooth", gSmooth); WI(L"App", L"HoverPrev", gHoverPrev); WI(L"App", L"Ambient", gAmbient); WI(L"App", L"Spot", gSpot);
+    WI(L"App", L"Glow", gGlow); WI(L"App", L"ReapplyS", gReapplyS); WI(L"App", L"TransSpeed", gTransSpeed); WI(L"App", L"Intensity", gIntensity);
+    WI(L"App", L"Toasts", gToasts); WI(L"App", L"HideFS", gHideFS); WI(L"App", L"Parallax", gParallax); WI(L"App", L"Compact", gWantCompact);
+    WI(L"App", L"MonMask", (int)gMonMask);
+    for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
+    for (size_t i = 0; i < P.size(); i++) {
+        std::wstring sec = L"Prof" + std::to_wstring(i);
+        WS(sec.c_str(), L"Name", P[i].name);
+        WS(sec.c_str(), L"Title", P[i].title);
+        for (int k = 0; k < NG; k++) WI(sec.c_str(), K(L"G", k).c_str(), P[i].g[k]);
+        for (int k = 0; k < NM; k++) WI(sec.c_str(), K(L"M", k).c_str(), P[i].m[k]);
+        for (int k = 0; k < 4; k++)  WI(sec.c_str(), K(L"N", k).c_str(), P[i].nv[k]);
+        WI(sec.c_str(), L"MagOn", P[i].magOn);
+    }
+    gIniBuf.insert(0, 1, (wchar_t)0xFEFF);
+    std::wstring tmp = gIni + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD wr = 0; WriteFile(f, gIniBuf.data(), (DWORD)(gIniBuf.size() * sizeof(wchar_t)), &wr, nullptr);
+    CloseHandle(f);
+    MoveFileExW(tmp.c_str(), gIni.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+static DWORD gSaveDue = 0;
+static void SaveIni() { gSaveDue = GetTickCount() + 600; if (!gSaveDue) gSaveDue = 1; }
+static void LoadIni() {
+    int n = RI(L"App", L"Count", 0);
+    for (int i = 0; i < n; i++) {
+        std::wstring sec = L"Prof" + std::to_wstring(i);
+        Profile p = NewProfile(RS(sec.c_str(), L"Name"));
+        if (p.name.empty()) p.name = L"Profile " + std::to_wstring(i + 1);
+        p.title = RS(sec.c_str(), L"Title");
+        for (int k = 0; k < NG; k++) p.g[k] = std::max(GMIN[k], std::min(GMAX[k], RI(sec.c_str(), K(L"G", k).c_str(), GDEF[k])));
+        for (int k = 0; k < NM; k++) p.m[k] = std::max(MMIN[k], std::min(MMAX[k], RI(sec.c_str(), K(L"M", k).c_str(), MDEF[k])));
+        for (int k = 0; k < 4; k++)  p.nv[k] = RI(sec.c_str(), K(L"N", k).c_str(), -1);
+        p.magOn = RI(sec.c_str(), L"MagOn", 0);
+        P.push_back(p);
+    }
+    if (P.empty()) {
+        P.push_back(NewProfile(L"Default"));
+        Profile gm = NewProfile(L"Gaming");
+        ApplyLookTo(gm, LOOKS[0]);
+        P.push_back(gm);
+    }
+    cur = std::max(0, std::min((int)P.size() - 1, RI(L"App", L"Current", 0)));
+    gAuto = RI(L"App", L"Auto", 0) != 0;   gKeep = RI(L"App", L"Keep", 1) != 0;   gEnabled = RI(L"App", L"Enabled", 1) != 0;
+    gCloseTray = RI(L"App", L"CloseTray", 1) != 0; gStartHidden = RI(L"App", L"StartHidden", 0) != 0; gAnim = RI(L"App", L"Anim", 1) != 0;
+    gSmooth = RI(L"App", L"Smooth", 1) != 0; gHoverPrev = RI(L"App", L"HoverPrev", 1) != 0; gAmbient = RI(L"App", L"Ambient", 1) != 0; gSpot = RI(L"App", L"Spot", 1) != 0;
+    gGlow = std::max(0, std::min(100, RI(L"App", L"Glow", 70)));
+    gReapplyS = std::max(1, std::min(10, RI(L"App", L"ReapplyS", 2)));
+    gTransSpeed = std::max(1, std::min(100, RI(L"App", L"TransSpeed", 55)));
+    gIntensity = std::max(0, std::min(100, RI(L"App", L"Intensity", 100)));
+    gToasts = RI(L"App", L"Toasts", 1) != 0; gHideFS = RI(L"App", L"HideFS", 1) != 0; gParallax = RI(L"App", L"Parallax", 1) != 0; gCompact = gWantCompact = RI(L"App", L"Compact", 0) != 0;
+    gMonMask = (unsigned)RI(L"App", L"MonMask", -1);
+    for (int i = 0; i < NB; i++) {
+        BINDS[i].mod = (UINT)RI(L"Keys", K(L"M", i).c_str(), (int)DEF_MOD[i]);
+        BINDS[i].vk  = (UINT)RI(L"Keys", K(L"V", i).c_str(), (int)DEF_VK[i]);
+    }
+    if (!gMagOk) for (auto& p : P) p.magOn = 0;
+}
+static const wchar_t* RUNKEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static bool GetStartup() {
+    HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, RUNKEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
+    bool r = RegQueryValueExW(k, L"Vitality", nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+    RegCloseKey(k); return r;
+}
+static void SetStartup(bool on) {
+    HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, RUNKEY, 0, KEY_SET_VALUE, &k) != ERROR_SUCCESS) return;
+    if (on) {
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring v = L"\"" + std::wstring(exe) + L"\" /min";
+        RegSetValueExW(k, L"Vitality", 0, REG_SZ, (const BYTE*)v.c_str(), (DWORD)((v.size() + 1) * sizeof(wchar_t)));
+    } else RegDeleteValueW(k, L"Vitality");
+    RegCloseKey(k);
+}
+static bool gStartup = false;
+
+// ================================================================== UI constants & state
+static const float W = 1120.f, H = 700.f, HDR = 64.f, SBW = 210.f, PRV = 72.f;
+static const float SPX = 130, SPY = 120, SPW = 860, SPH = 460;      // settings panel
+static float gS = 1.f;
+static NOTIFYICONDATAW nid;
+static HICON gIcon = nullptr, gIconSm = nullptr;
+static bool gDirty = true, gBusy = true, gWDirty = true;
+static float gTime = 0.f, gMX = -999.f, gMY = -999.f;
+
+struct Spring {
+    float x = 0, v = 0;
+    bool Step(float t, float dt, float k, float c) {
+        if (!gAnim) { bool ch = x != t || v != 0; x = t; v = 0; return ch; }
+        int n = std::max(1, (int)ceilf(dt / 0.004f)); float h = dt / n;
+        for (int i = 0; i < n; i++) { float a = k * (t - x) - c * v; v += a * h; x += v * h; }
+        if (fabsf(t - x) < 0.0015f && fabsf(v) < 0.02f) { x = t; v = 0; return false; }
+        return true;
+    }
+};
+
+static int   gPage = 0;         static float gPageT = 0.f, gPageClock = 0.f;
+static Spring gNavSp, gSetSp, gTabSp, gShareSp;
+static bool  gSettings = false; static float gSetT = 0.f, gGear = 0.f; static int gSetTab = 0; static float gTabClock = 10.f;
+static float gShowT = 0.f, gIntroT = 0.f; static int gShowTarget = 1;
+static int   gCap = -1, gHot = -1, gDown = -1, gDrag = -1;
+static float gRipX = 0, gRipY = 0, gRipW = 0, gRipH = 0, gRipPX = 0, gRipPY = 0, gRipT = 1.f;
+static int   gPreviewLook = -1, gLookHoverIdx = -1; static DWORD gLookHoverTick = 0;
+static bool  gCompare = false, gCompareHold = false; static float gCmpT = 0.f;
+static int   wDrag = -1;
+static int   gFocus = -1, gCaret = 0; static float gCaretT = 0.f; static bool gSelAll = false;
+static bool  gShare = false; static std::wstring gShareCode;
+static std::wstring gNoteTitle, gNoteValue; static float gNoteT = 0.f; static int gNoteTarget = 0; static DWORD gNoteUntil = 0;
+static const float CW = 380.f, CH = 716.f;                     // compact window
+static float gModeT = 1.f, gParOX = 0.f, gParOY = 0.f;
+static std::vector<float> gCardHov;
+static float LWd() { return gCompact ? CW : W; }
+static float LHt() { return gCompact ? CH : H; }
+struct Particle { float x, y, vy, r, a, ph, f; };
+static Particle PT[60];
+static float Rnd() { return (float)rand() / (float)RAND_MAX; }
+
+// live (displayed + applied) state, eased toward the target
+static float LG[NG], LM[NM], LNV[4]; static float LMag = 0.f; static bool gLiveInit = false, gLiveMagOn = false;
+
+// ================================================================== Direct2D / DirectWrite
+static ID2D1PathGeometry* gTri = nullptr;
+static ID2D1Factory* gD2D = nullptr; static IDWriteFactory* gDW = nullptr; static ID2D1StrokeStyle* gRound = nullptr;
+struct Ctx { ID2D1RenderTarget* rt = nullptr; ID2D1SolidColorBrush* br = nullptr; ID2D1RadialGradientBrush* rad = nullptr; ID2D1LinearGradientBrush* lin = nullptr; };
+static Ctx* C = nullptr; static Ctx gMainCtx; static ID2D1HwndRenderTarget* gHwndRT = nullptr;
+static ID2D1Factory1* gD2D1 = nullptr; static ID3D11Device* gD3D = nullptr; static IDXGISwapChain1* gSwap = nullptr; static HANDLE gSwapWait = nullptr;
+static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
+static float gA = 1.f;
+static std::wstring gFam = L"Segoe UI";
+static std::map<int, IDWriteTextFormat*> gFmt;
+static std::map<IDWriteTextFormat*, IDWriteInlineObject*> gEll;
+static std::unordered_map<std::wstring, IDWriteTextLayout*> gLay, gLayOld;
+
+static void CreateCtxRes(Ctx& c) {
+    c.rt->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &c.br);
+    D2D1_GRADIENT_STOP st[3] = { { 0.f, D2D1::ColorF(1, 1, 1, 1) }, { 0.38f, D2D1::ColorF(1, 1, 1, 0.33f) }, { 1.f, D2D1::ColorF(1, 1, 1, 0) } };
+    ID2D1GradientStopCollection* sc = nullptr;
+    if (SUCCEEDED(c.rt->CreateGradientStopCollection(st, 3, &sc))) {
+        c.rt->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 10, 10), sc, &c.rad);
+        sc->Release();
+    }
+    D2D1_GRADIENT_STOP ls[3] = { { 0.f, D2D1::ColorF(1, 1, 1, 0) }, { 0.5f, D2D1::ColorF(1, 1, 1, 1) }, { 1.f, D2D1::ColorF(1, 1, 1, 0) } };
+    if (SUCCEEDED(c.rt->CreateGradientStopCollection(ls, 3, &sc))) {
+        c.rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(1, 0)), sc, &c.lin);
+        sc->Release();
+    }
+}
+static void ReleaseCtx(Ctx& c) { SafeRelease(c.br); SafeRelease(c.rad); SafeRelease(c.lin); c.rt = nullptr; }
+
+static D2D1_COLOR_F Cc(int r, int g, int b, float a = 1.f) { return D2D1::ColorF(r / 255.f, g / 255.f, b / 255.f, Clamp01(a * gA)); }
+static D2D1_COLOR_F Mix(int a, int b, float t) { float v = (a + (b - a) * t) / 255.f; return D2D1::ColorF(v, v, v, Clamp01(gA)); }
+static D2D1_COLOR_F Wa(float a) { return D2D1::ColorF(1, 1, 1, Clamp01(a)); }
+static ID2D1Brush* B(const D2D1_COLOR_F& c) { C->br->SetColor(c); return C->br; }
+static D2D1_RECT_F Rc(float x, float y, float w, float h) { return D2D1::RectF(x, y, x + w, y + h); }
+
+struct XF {
+    D2D1::Matrix3x2F o;
+    explicit XF(const D2D1::Matrix3x2F& l) { C->rt->GetTransform(&o); C->rt->SetTransform(l * o); }
+    ~XF() { C->rt->SetTransform(o); }
+};
+static void FillRR(float x, float y, float w, float h, float r, const D2D1_COLOR_F& c) {
+    if (w <= 0 || h <= 0 || c.a <= 0.002f) return;
+    if (r <= 0.01f) C->rt->FillRectangle(Rc(x, y, w, h), B(c));
+    else C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), B(c));
+}
+static void StrokeRR(float x, float y, float w, float h, float r, const D2D1_COLOR_F& c, float pw = 1.f) {
+    if (c.a <= 0.002f) return;
+    C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1.f, h - 1.f), r, r), B(c), pw);
+}
+static void GlowRR(float x, float y, float w, float h, float r, float k) {
+    float gl = gGlow / 100.f * k * gA; if (gl < 0.01f) return;
+    for (int i = 5; i >= 1; --i)
+        C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), B(Wa(gl * 0.06f)), i * 2.4f);
+}
+static void Radial(float cx, float cy, float R, float op) {
+    if (op < 0.002f || !C->rad) return;
+    C->rad->SetCenter(D2D1::Point2F(cx, cy)); C->rad->SetGradientOriginOffset(D2D1::Point2F(0, 0));
+    C->rad->SetRadiusX(R); C->rad->SetRadiusY(R); C->rad->SetOpacity(Clamp01(op));
+    C->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), C->rad);
+}
+static void GlowCircle(float cx, float cy, float r, float k) {
+    float gl = gGlow / 100.f * k * gA; if (gl < 0.01f) return;
+    Radial(cx, cy, r * 3.0f + 6.f, gl * 0.6f);
+}
+static void Circle(float cx, float cy, float r, const D2D1_COLOR_F& c) { C->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), B(c)); }
+static void Line(float x0, float y0, float x1, float y1, const D2D1_COLOR_F& c, float w) {
+    C->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), B(c), w, gRound);
+}
+
+// ---- brand mark: ring + heartbeat pulse
+static const float MK_X[6] = { 0.15f, 0.34f, 0.43f, 0.55f, 0.64f, 0.85f };
+static const float MK_Y[6] = { 0.53f, 0.53f, 0.27f, 0.77f, 0.53f, 0.53f };
+static void MarkIcon(float x, float y, float s, bool anim, bool ring = true) {
+    float cx = x + s / 2, cy = y + s / 2;
+    GlowCircle(cx, cy, s * 0.3f, 0.35f);
+    if (ring) C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), s * 0.43f, s * 0.43f), B(Cc(255, 255, 255, 0.85f)), std::max(1.1f, s * 0.055f));
+    float lw = std::max(1.3f, s * (ring ? 0.075f : 0.11f));
+    for (int i = 0; i < 5; i++) Line(x + MK_X[i] * s, y + MK_Y[i] * s, x + MK_X[i + 1] * s, y + MK_Y[i + 1] * s, Cc(255, 255, 255), lw);
+    if (anim && gAmbient && gAnim) {
+        float ph = fmodf(gTime, 2.8f) / 1.1f;
+        if (ph < 1.f) {
+            float tx = MK_X[0] + (MK_X[5] - MK_X[0]) * ph, ty = MK_Y[0];
+            for (int i = 0; i < 5; i++) if (tx >= MK_X[i] && tx <= MK_X[i + 1]) { float k = (tx - MK_X[i]) / std::max(0.001f, MK_X[i + 1] - MK_X[i]); ty = MK_Y[i] + (MK_Y[i + 1] - MK_Y[i]) * k; }
+            Radial(x + tx * s, y + ty * s, s * 0.32f, 0.9f * gA * sinf(ph * 3.14159f));
+        }
+    }
+}
+
+// ---- text
+static IDWriteTextFormat* Fmt(float px, int style) {     // 0 regular, 1 semibold, 2 light, 3 bold
+    int key = (int)(px * 10) * 8 + style;
+    auto it = gFmt.find(key); if (it != gFmt.end()) return it->second;
+    DWRITE_FONT_WEIGHT w = style == 1 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : style == 2 ? DWRITE_FONT_WEIGHT_LIGHT : style == 3 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
+    IDWriteTextFormat* f = nullptr;
+    gDW->CreateTextFormat(gFam.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"en-us", &f);
+    gFmt[key] = f;
+    IDWriteInlineObject* e = nullptr; if (f) gDW->CreateEllipsisTrimmingSign(f, &e); gEll[f] = e;
+    return f;
+}
+static IDWriteTextLayout* Lay(const std::wstring& t, float px, int style, float w, float h, int align, int mode, float sp) {
+    wchar_t kb[96]; swprintf(kb, 96, L"\x01%d|%d|%d|%d|%d|%d|%d", (int)(px * 10), style, (int)w, (int)h, align, mode, (int)(sp * 10));
+    std::wstring key = t + kb;
+    auto it = gLay.find(key); if (it != gLay.end()) return it->second;
+    auto io = gLayOld.find(key);
+    if (io != gLayOld.end()) { IDWriteTextLayout* l = io->second; gLayOld.erase(io); gLay[key] = l; return l; }
+    if (gLay.size() > 1500) { for (auto& kv : gLayOld) SafeRelease(kv.second); gLayOld.swap(gLay); gLay.clear(); }
+    IDWriteTextFormat* f = Fmt(px, style);
+    IDWriteTextLayout* l = nullptr;
+    if (!f || FAILED(gDW->CreateTextLayout(t.c_str(), (UINT32)t.size(), f, std::max(1.f, w), std::max(1.f, h), &l))) return nullptr;
+    l->SetTextAlignment(align == 0 ? DWRITE_TEXT_ALIGNMENT_LEADING : align == 1 ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_TRAILING);
+    l->SetParagraphAlignment(mode == 1 ? DWRITE_PARAGRAPH_ALIGNMENT_NEAR : DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    l->SetWordWrapping(mode == 1 ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
+    if (mode == 0) { DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; l->SetTrimming(&tr, gEll[f]); }
+    if (sp != 0.f) {
+        IDWriteTextLayout1* l1 = nullptr;
+        if (SUCCEEDED(l->QueryInterface(__uuidof(IDWriteTextLayout1), (void**)&l1)) && l1) {
+            DWRITE_TEXT_RANGE r = { 0, (UINT32)t.size() }; l1->SetCharacterSpacing(0.f, sp, 0.f, r); l1->Release();
+        }
+    }
+    gLay[key] = l;
+    return l;
+}
+static void TxtL(IDWriteTextLayout* l, float x, float y, const D2D1_COLOR_F& c) {
+    if (l && c.a > 0.002f) C->rt->DrawTextLayout(D2D1::Point2F(x, y), l, B(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+}
+static void Txt(const std::wstring& t, float x, float y, float w, float h, float px, int style, const D2D1_COLOR_F& c, int align = 0) {
+    if (t.empty() || w <= 1) return; TxtL(Lay(t, px, style, w, h, align, 0, 0), x, y, c);
+}
+static void TxtWrap(const std::wstring& t, float x, float y, float w, float h, float px, const D2D1_COLOR_F& c) {
+    if (t.empty()) return; TxtL(Lay(t, px, 0, w, h, 0, 1, 0), x, y, c);
+}
+static float TextW(const std::wstring& t, float px, int style, float sp) {
+    IDWriteTextLayout* l = Lay(t, px, style, 1600, px * 1.4f, 0, 0, sp); if (!l) return 0;
+    DWRITE_TEXT_METRICS m; l->GetMetrics(&m); return m.widthIncludingTrailingWhitespace;
+}
+static void Tracked(const std::wstring& t, float x, float y, float px, int style, const D2D1_COLOR_F& c, float sp) {
+    if (t.empty()) return; TxtL(Lay(t, px, style, 1600, px * 1.4f, 0, 0, sp), x, y, c);
+}
+static void TrackedC(const std::wstring& t, float x, float y, float w, float h, float px, int style, const D2D1_COLOR_F& c, float sp) {
+    float tw = TextW(t, px, style, sp) - sp;
+    Tracked(t, x + (w - tw) / 2.f, y + (h - px * 1.4f) / 2.f, px, style, c, sp);
+}
+static void TrackedGlow(const std::wstring& t, float x, float y, float px, int style, float k, float sp) {
+    float gl = gGlow / 100.f * k * gA; if (gl < 0.01f) return;
+    for (int i = 0; i < 8; i++) { float a = i * 0.785398f; Tracked(t, x + cosf(a) * 1.5f, y + sinf(a) * 1.5f, px, style, Wa(gl * 0.075f), sp); }
+}
+static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
+static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
+
+// ================================================================== UI model
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD };
+struct RF { float x, y, w, h; };
+struct Item {
+    IType t; int page; RF r; std::wstring text;
+    int mn, mx, def, arg; bool prof;
+    std::function<int()> get; std::function<void(int)> set;
+    std::function<std::wstring(int)> fmt; std::function<void()> click; std::function<std::wstring()> dyn;
+    std::function<bool()> active;
+    float hov, prs, vis, flash; Spring sp; bool init; int card;
+};
+struct CardDef { int page; RF r; std::wstring title; };
+static std::vector<Item> IT;
+static std::vector<CardDef> CARDS;
+static RF gEditName, gEditTitle;
+static const int PG_S0 = 5, PG_S1 = 6, PG_S2 = 7, PG_SC = 8, PG_GLOBAL = 9, PG_COMPACT = 10, PG_SHARE = 11;
+static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
+
+static void Kick() { gDirty = true; }
+static std::wstring F(const wchar_t* f, int v) { wchar_t b[64]; swprintf(b, 64, f, v); return b; }
+static std::wstring SignedF(int v) { return F(L"%+d", v); }
+static std::wstring VibText(int d, int v) {
+    if (NV[d].vendor == 0) { int span = std::max(1, NV[d].mx - NV[d].mn); return F(L"%d%%", 50 + (v - NV[d].mn) * 50 / span); }
+    return F(L"%d", v);
+}
+static int VibLevel(int d) { return P[cur].nv[d] >= 0 ? P[cur].nv[d] : NV[d].orig; }
+
+// ---- forward declarations
+static void ShowToast(const std::wstring& t, const std::wstring& v, float frac);
+static void Identify();
+static void ToggleCompact();
+static int FirstActiveGpu();
+static int WVibGet();
+static void WVibSet(int b);
+
+// ---- undo / redo
+struct Snap { int idx; Profile p; };
+static std::vector<Snap> gUndo, gRedo; static DWORD gLastPush = 0;
+static void PushUndo(bool coalesce) {
+    DWORD t = GetTickCount();
+    if (coalesce && t - gLastPush < 700 && !gUndo.empty() && gUndo.back().idx == cur) { gLastPush = t; return; }
+    gUndo.push_back({ cur, P[cur] }); if (gUndo.size() > 150) gUndo.erase(gUndo.begin());
+    gRedo.clear(); gLastPush = t;
+}
+
+static void LoadEdits() { gSelAll = false; }
+static void PullTexts() { if (P[cur].name.empty()) P[cur].name = L"Profile " + std::to_wstring(cur + 1); }
+static std::wstring* FieldStr(int f) { return f == 0 ? &P[cur].name : &P[cur].title; }
+static void Unfocus() { if (gFocus >= 0) { gFocus = -1; PullTexts(); SaveIni(); Kick(); } }
+static void SelectProfile(int i) {
+    int n = (int)P.size(); PullTexts();
+    cur = ((i % n) + n) % n; LoadEdits(); Kick();
+}
+static void DoUndoRedo(bool redo) {
+    auto& from = redo ? gRedo : gUndo; auto& to = redo ? gUndo : gRedo;
+    if (from.empty()) return;
+    Snap s = from.back(); from.pop_back();
+    if (s.idx >= (int)P.size()) return;
+    to.push_back({ s.idx, P[s.idx] });
+    P[s.idx] = s.p;
+    if (s.idx != cur) SelectProfile(s.idx); else LoadEdits();
+    ShowToast(redo ? L"REDO" : L"UNDO", P[cur].name, -1.f);
+    Kick();
+}
+static void DoSave() { PullTexts(); SaveIni(); ShowToast(L"SAVED", P[cur].name, -1.f); Kick(); }
+static void DoNew() {
+    PullTexts();
+    Profile p = P[cur]; p.name = L"Profile " + std::to_wstring(P.size() + 1); p.title.clear();
+    P.push_back(p); cur = (int)P.size() - 1; LoadEdits(); SaveIni(); Kick();
+}
+static void DoDelete() {
+    if (P.size() > 1 && cur > 0) { PullTexts(); P.erase(P.begin() + cur); cur = 0; gUndo.clear(); gRedo.clear(); LoadEdits(); SaveIni(); Kick(); }
+}
+static void DoReset() {
+    PushUndo(false);
+    for (int i = 0; i < NG; i++) P[cur].g[i] = GDEF[i];
+    for (int i = 0; i < NM; i++) P[cur].m[i] = MDEF[i];
+    for (int i = 0; i < 4; i++) P[cur].nv[i] = -1;
+    P[cur].magOn = 0; Kick();
+}
+static void GoPage(int p) { Unfocus(); if (p != gPage) { gPage = p; gPageT = 0.f; gPageClock = 0.f; } Kick(); }
+static void ShowMain() {
+    if (!IsWindowVisible(hWnd) || gShowTarget == 0) { gShowT = 0.f; gPageClock = 0.f; gIntroT = 0.f; }
+    gShowTarget = 1;
+    ShowWindow(hWnd, IsIconic(hWnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hWnd); Kick();
+}
+static void ToggleWindow() {
+    if (IsWindowVisible(hWnd) && !IsIconic(hWnd) && gShowTarget == 1) { gShowTarget = 0; Kick(); }
+    else ShowMain();
+}
+static void Quit() { DestroyWindow(hWnd); }
+static void CloseSettings() { gSettings = false; if (gCap >= 0) { gCap = -1; RegAll(); } SaveIni(); Kick(); }
+
+// ---- share codes + files
+static const char* B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+static std::wstring B64Enc(const std::vector<unsigned char>& b) {
+    std::wstring s;
+    for (size_t i = 0; i < b.size(); i += 3) {
+        unsigned v = b[i] << 16 | (i + 1 < b.size() ? b[i + 1] << 8 : 0) | (i + 2 < b.size() ? b[i + 2] : 0);
+        s += (wchar_t)B64[(v >> 18) & 63]; s += (wchar_t)B64[(v >> 12) & 63];
+        if (i + 1 < b.size()) s += (wchar_t)B64[(v >> 6) & 63];
+        if (i + 2 < b.size()) s += (wchar_t)B64[v & 63];
+    }
+    return s;
+}
+static bool B64Dec(const std::wstring& s, size_t from, std::vector<unsigned char>& b) {
+    unsigned acc = 0; int bits = 0;
+    for (size_t i = from; i < s.size(); i++) {
+        wchar_t c = s[i]; if (c > 127) break;
+        const char* f = strchr(B64, (char)c); if (!f || !*f) break;
+        acc = (acc << 6) | (unsigned)(f - B64); bits += 6;
+        if (bits >= 8) { bits -= 8; b.push_back((unsigned char)((acc >> bits) & 0xFF)); }
+    }
+    return !b.empty();
+}
+static std::wstring ProfileCode(const Profile& p) {
+    std::vector<unsigned char> b; b.push_back(2);
+    std::wstring nm = p.name.substr(0, 24);
+    char u8[128] = {}; int n = WideCharToMultiByte(CP_UTF8, 0, nm.c_str(), (int)nm.size(), u8, 100, nullptr, nullptr);
+    n = std::max(0, std::min(n, 100));
+    b.push_back((unsigned char)n); for (int i = 0; i < n; i++) b.push_back((unsigned char)u8[i]);
+    auto put = [&](int v) { short s = (short)v; b.push_back((unsigned char)(s & 0xFF)); b.push_back((unsigned char)((s >> 8) & 0xFF)); };
+    for (int i = 0; i < NG; i++) put(p.g[i]);
+    for (int i = 0; i < NM; i++) put(p.m[i]);
+    put(p.magOn);
+    int boost = -1;
+    if (!NV.empty() && p.nv[0] >= 0) boost = (int)lroundf((p.nv[0] - NV[0].neutral) * 100.f / std::max(1, NV[0].mx - NV[0].neutral));
+    put(boost);
+    return L"VITALITY-" + B64Enc(b);
+}
+static bool ImportCode(const std::wstring& text, Profile& p) {
+    std::vector<unsigned char> b; int ver = 0;
+    size_t k = text.find(L"VITALITY-");
+    if (k != std::wstring::npos) { if (!B64Dec(text, k + 9, b)) return false; ver = 2; }
+    else if ((k = text.find(L"VP1.")) != std::wstring::npos) { if (!B64Dec(text, k + 4, b)) return false; ver = 1; }
+    else return false;
+    size_t o = 1;
+    p = NewProfile(L"Imported preset");
+    if (ver == 2) {
+        if (b.size() < 2 || b[0] != 2) return false;
+        size_t n = b[1]; o = 2;
+        if (b.size() < o + n) return false;
+        if (n) { wchar_t w[128] = {}; int m = MultiByteToWideChar(CP_UTF8, 0, (const char*)&b[o], (int)n, w, 120); if (m > 0) p.name.assign(w, (size_t)m); }
+        o += n;
+    } else if (b.empty() || b[0] != 1) return false;
+    if (b.size() < o + 2 * (NG + NM + 2)) return false;
+    auto get = [&]() { short s = (short)(b[o] | (b[o + 1] << 8)); o += 2; return (int)s; };
+    for (int i = 0; i < NG; i++) p.g[i] = std::max(GMIN[i], std::min(GMAX[i], get()));
+    for (int i = 0; i < NM; i++) p.m[i] = std::max(MMIN[i], std::min(MMAX[i], get()));
+    p.magOn = get() && gMagOk ? 1 : 0;
+    int boost = get();
+    for (size_t d = 0; d < NV.size() && d < 4; d++)
+        p.nv[d] = boost < 0 ? -1 : NV[d].neutral + (int)lroundf((NV[d].mx - NV[d].neutral) * std::min(100, boost) / 100.f);
+    return true;
+}
+static bool AddImported(Profile p) {
+    std::wstring base = p.name.empty() ? std::wstring(L"Imported preset") : p.name, nm = base;
+    for (int k = 2; ; k++) {
+        bool clash = false; for (auto& q : P) if (q.name == nm) clash = true;
+        if (!clash) break;
+        nm = base + L" " + std::to_wstring(k);
+    }
+    p.name = nm; p.title.clear();
+    PullTexts();
+    P.push_back(p); cur = (int)P.size() - 1; LoadEdits(); SaveIni(); Kick();
+    ShowToast(L"PRESET IMPORTED", p.name, -1.f);
+    return true;
+}
+static void SetClip(const std::wstring& s) {
+    if (!OpenClipboard(hWnd)) return;
+    EmptyClipboard();
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t));
+    if (hg) { memcpy(GlobalLock(hg), s.c_str(), (s.size() + 1) * sizeof(wchar_t)); GlobalUnlock(hg); SetClipboardData(CF_UNICODETEXT, hg); }
+    CloseClipboard();
+}
+static std::wstring GetClip() {
+    std::wstring s;
+    if (OpenClipboard(hWnd)) {
+        HANDLE hd = GetClipboardData(CF_UNICODETEXT);
+        if (hd) { const wchar_t* p = (const wchar_t*)GlobalLock(hd); if (p) s = p; GlobalUnlock(hd); }
+        CloseClipboard();
+    }
+    return s;
+}
+static void CopyCode() { PullTexts(); SetClip(ProfileCode(P[cur])); ShowToast(L"CODE COPIED", P[cur].name, -1.f); }
+static void PasteCode() {
+    Profile p;
+    if (!ImportCode(GetClip(), p)) { ShowToast(L"NO PRESET CODE", L"Copy a VITALITY- code first", -1.f); return; }
+    AddImported(p);
+}
+static bool ImportFile(const std::wstring& path) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    char buf[65536]; DWORD rd = 0; ReadFile(f, buf, sizeof buf - 1, &rd, nullptr); CloseHandle(f);
+    std::wstring w;
+    if (rd >= 2 && (unsigned char)buf[0] == 0xFF && (unsigned char)buf[1] == 0xFE) w.assign((const wchar_t*)(buf + 2), (rd - 2) / 2);
+    else { std::vector<wchar_t> t(rd + 1); int n = MultiByteToWideChar(CP_UTF8, 0, buf, (int)rd, t.data(), (int)rd + 1); if (n > 0) w.assign(t.data(), (size_t)n); }
+    Profile p;
+    if (!ImportCode(w, p)) { ShowToast(L"NOT A PRESET", L"That file has no Vitality code", -1.f); return false; }
+    return AddImported(p);
+}
+static void SaveFileDlg() {
+    PullTexts();
+    std::wstring nm = P[cur].name;
+    for (auto& c : nm) if (wcschr(L"\\/:*?\"<>|", c)) c = L'_';
+    wchar_t file[MAX_PATH] = {}; wcsncpy_s(file, (nm + L".vitality").c_str(), _TRUNCATE);
+    OPENFILENAMEW of; memset(&of, 0, sizeof of); of.lStructSize = sizeof of; of.hwndOwner = hWnd;
+    of.lpstrFilter = L"Vitality preset (*.vitality)\0*.vitality\0All files\0*.*\0"; of.lpstrFile = file; of.nMaxFile = MAX_PATH;
+    of.lpstrDefExt = L"vitality"; of.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&of)) return;
+    std::wstring txt = L"Vitality preset\r\nName: " + P[cur].name + L"\r\nImport: open Vitality > Profiles > Import, or drop this file on the window.\r\n\r\n" + ProfileCode(P[cur]) + L"\r\n";
+    int n = WideCharToMultiByte(CP_UTF8, 0, txt.c_str(), (int)txt.size(), nullptr, 0, nullptr, nullptr);
+    std::vector<char> u(n > 0 ? n : 1); WideCharToMultiByte(CP_UTF8, 0, txt.c_str(), (int)txt.size(), u.data(), n, nullptr, nullptr);
+    HANDLE f = CreateFileW(file, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) { ShowToast(L"SAVE FAILED", L"Could not write the file", -1.f); return; }
+    DWORD wr = 0; WriteFile(f, u.data(), (DWORD)std::max(0, n), &wr, nullptr); CloseHandle(f);
+    ShowToast(L"PRESET FILE SAVED", P[cur].name, -1.f);
+}
+static void OpenFileDlg() {
+    wchar_t file[MAX_PATH] = {};
+    OPENFILENAMEW of; memset(&of, 0, sizeof of); of.lStructSize = sizeof of; of.hwndOwner = hWnd;
+    of.lpstrFilter = L"Vitality preset (*.vitality)\0*.vitality\0Text files\0*.txt\0All files\0*.*\0"; of.lpstrFile = file; of.nMaxFile = MAX_PATH;
+    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&of)) ImportFile(file);
+}
+static void OpenShare() { PullTexts(); gFocus = -1; gShareCode = ProfileCode(P[cur]); gShare = true; Kick(); }
+static void CloseShare() { gShare = false; Kick(); }
+
+// ---- builders
+static Item MK(IType t, int page, float x, float y, float w, float h) {
+    Item it; it.t = t; it.page = page; it.r = { x, y, w, h }; it.mn = 0; it.mx = 0; it.def = INT_MIN; it.arg = 0; it.prof = false;
+    it.hov = it.prs = it.vis = it.flash = 0.f; it.init = false; it.card = -1; return it;
+}
+static void CD(int page, float x, float y, float w, float h, const std::wstring& t) { CARDS.push_back({ page, { x, y, w, h }, t }); }
+static void SL(int page, float x, float y, float w, const std::wstring& lab, int mn, int mx, int def, bool prof,
+               std::function<int()> g, std::function<void(int)> s, std::function<std::wstring(int)> f, std::function<bool()> act = nullptr) {
+    Item it = MK(T_SLIDER, page, x, y, w, 46); it.text = lab; it.mn = mn; it.mx = mx; it.def = def; it.prof = prof;
+    it.get = g; it.set = s; it.fmt = f; it.active = act; IT.push_back(it);
+}
+static void TG(int page, float x, float y, float w, const std::wstring& lab, bool prof, std::function<int()> g, std::function<void(int)> s) {
+    Item it = MK(T_TOGGLE, page, x, y, w, 34); it.text = lab; it.prof = prof; it.get = g; it.set = s; IT.push_back(it);
+}
+static void BT(int page, float x, float y, float w, float h, const std::wstring& t, std::function<void()> c, int style = 0) {
+    Item it = MK(T_BUTTON, page, x, y, w, h); it.text = t; it.click = c; it.arg = style; IT.push_back(it);
+}
+static void LB(int page, float x, float y, float w, float h, const std::wstring& t, int style, std::function<std::wstring()> dyn = nullptr) {
+    Item it = MK(T_LABEL, page, x, y, w, h); it.text = t; it.dyn = dyn; it.arg = style; IT.push_back(it);
+}
+static void AssignCards() {
+    for (auto& it : IT) {
+        it.card = -1;
+        if (it.page > 4 && it.page != PG_COMPACT) continue;
+        for (int c = 0; c < (int)CARDS.size(); c++) {
+            const CardDef& cd = CARDS[c];
+            if (cd.page != it.page) continue;
+            if (it.r.x >= cd.r.x - 1 && it.r.y >= cd.r.y - 1 && it.r.x <= cd.r.x + cd.r.w && it.r.y <= cd.r.y + cd.r.h) { it.card = c; break; }
+        }
+    }
+}
+
+static void BuildUI() {
+    IT.clear(); CARDS.clear();
+    const float cx = 238, colW = 420, c2 = 672;
+
+    // ---------- header + sidebar (global)
+    { Item it = MK(T_ICON, PG_GLOBAL, W - 150, 14, 36, 36); it.arg = 0; it.click = []() { if (gSettings) CloseSettings(); else { gSettings = true; gTabClock = 0.f; Kick(); } }; IT.push_back(it); }
+    { Item it = MK(T_ICON, PG_GLOBAL, W - 108, 14, 36, 36); it.arg = 1; it.click = []() { ShowWindow(hWnd, SW_MINIMIZE); }; IT.push_back(it); }
+    { Item it = MK(T_ICON, PG_GLOBAL, W - 66, 14, 36, 36);  it.arg = 2; it.click = []() { if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); }; IT.push_back(it); }
+    { Item it = MK(T_ICON, PG_GLOBAL, W - 462, 14, 36, 36); it.arg = 3; it.click = []() { DoUndoRedo(false); }; IT.push_back(it); }
+    { Item it = MK(T_ICON, PG_GLOBAL, W - 424, 14, 36, 36); it.arg = 4; it.click = []() { DoUndoRedo(true); }; IT.push_back(it); }
+    { Item it = MK(T_HOLD, PG_GLOBAL, W - 378, 18, 62, 28); IT.push_back(it); }
+    { Item it = MK(T_ICON, PG_GLOBAL, W - 504, 14, 36, 36); it.arg = 6; it.click = []() { ToggleCompact(); }; IT.push_back(it); }
+    TG(PG_GLOBAL, W - 300, 15, 134, L"EFFECTS", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
+    const wchar_t* nav[5] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES" };
+    for (int i = 0; i < 5; i++) {
+        Item it = MK(T_NAV, PG_GLOBAL, 0, 100 + i * 46.f, SBW, 44); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
+    }
+    SL(PG_GLOBAL, 22, 350, SBW - 44, L"Intensity", 0, 100, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+    LB(PG_GLOBAL, 22, H - PRV - 122, 160, 16, L"ACTIVE PROFILE", 2);
+    BT(PG_GLOBAL, 22, H - PRV - 98, 30, 28, L"<", []() { SelectProfile(cur - 1); });
+    LB(PG_GLOBAL, 56, H - PRV - 98, SBW - 112, 28, L"", 1, []() { return P[cur].name; });
+    BT(PG_GLOBAL, SBW - 22 - 30, H - PRV - 98, 30, 28, L">", []() { SelectProfile(cur + 1); });
+    LB(PG_GLOBAL, 22, H - PRV - 58, 180, 36, L"", 2, []() {
+        int n = 0, a = 0; for (auto& d : NV) { if (d.vendor) a++; else n++; }
+        std::wstring g = n && a ? L"NVIDIA + AMD" : (a ? L"AMD" : (n ? L"NVIDIA" : L"GAMMA ONLY"));
+        return g + L"  \u00B7  " + std::to_wstring(SelectedCount()) + L"/" + std::to_wstring(MON.size()) + L" SCREENS\n" +
+               (gMagOk ? (gLiveMagOn ? L"COLOR LAYER ON" : L"COLOR LAYER OFF") : L"COLOR LAYER N/A"); });
+
+    // ---------- page 0: screens
+    {
+        CD(0, cx, 150, 854, 196, L"SCREENS");
+        if (!MON.empty()) {
+            long mnx = LONG_MAX, mny = LONG_MAX, mxx = LONG_MIN, mxy = LONG_MIN;
+            for (auto& m : MON) { mnx = std::min(mnx, m.rc.left); mny = std::min(mny, m.rc.top); mxx = std::max(mxx, m.rc.right); mxy = std::max(mxy, m.rc.bottom); }
+            float mx0 = 256, my0 = 188, mw = 500, mh = 140;
+            float bw = (float)std::max(1L, mxx - mnx), bh = (float)std::max(1L, mxy - mny);
+            float sc = std::min(mw / bw, mh / bh), ox = mx0 + (mw - bw * sc) / 2, oy = my0 + (mh - bh * sc) / 2;
+            for (int i = 0; i < (int)MON.size(); i++) {
+                const RECT& rc = MON[i].rc;
+                Item it = MK(T_MON, 0, ox + (rc.left - mnx) * sc + 4, oy + (rc.top - mny) * sc + 4, (rc.right - rc.left) * sc - 8, (rc.bottom - rc.top) * sc - 8);
+                it.arg = i;
+                it.click = [i]() { gMonMask ^= 1u << (MON[i].num & 31); SaveIni(); Kick(); };
+                IT.push_back(it);
+            }
+        }
+        LB(0, 786, 188, 290, 24, L"", 1, []() {
+            int s = SelectedCount();
+            return s == 0 ? std::wstring(L"No screens selected") : std::to_wstring(s) + L" of " + std::to_wstring(MON.size()) + L" screens selected"; });
+        LB(0, 786, 216, 290, 76, L"Click a screen to include or exclude it. Gamma and GPU vibrance only change on selected screens. The color layer is a Windows effect that always covers every screen.", 2);
+        BT(0, 786, 300, 136, 30, L"IDENTIFY", []() { Identify(); });
+        BT(0, 932, 300, 140, 30, L"ALL SCREENS", []() { gMonMask = 0xFFFFFFFFu; SaveIni(); Kick(); });
+
+        bool hasN = false, hasA = false; for (auto& d : NV) { if (d.vendor) hasA = true; else hasN = true; }
+        std::wstring vt = hasN && hasA ? L"GPU VIBRANCE  \u00B7  NVIDIA + AMD" : (hasA ? L"GPU VIBRANCE  \u00B7  AMD RADEON SATURATION" : L"GPU VIBRANCE  \u00B7  NVIDIA DIGITAL VIBRANCE");
+        int rows = NV.empty() ? 1 : ((int)NV.size() + 1) / 2;
+        float yV = 360, hV = 40 + rows * 50.f + 8;
+        CD(0, cx, yV, 854, hV, NV.empty() ? std::wstring(L"GPU VIBRANCE") : vt);
+        if (!NV.empty()) for (size_t i = 0; i < NV.size() && i < 4; i++) {
+            int d = (int)i;
+            SL(0, (d % 2) ? c2 + 18 : cx + 18, yV + 40 + (d / 2) * 50.f, colW - 36, NV[i].name, NV[i].mn, NV[i].mx, NV[i].neutral, true,
+               [d]() { return VibLevel(d); }, [d](int v) { P[cur].nv[d] = v; },
+               [d](int v) { return MaskOn(gMonMask, NV[d].mon) ? VibText(d, v) : std::wstring(L"OFF"); },
+               [d]() { return MaskOn(gMonMask, NV[d].mon); });
+        } else LB(0, cx + 18, yV + 40, 800, 36, L"No NVIDIA or AMD driver-controlled screen found. The Display and Color pages still work on any GPU.", 2);
+        LB(0, cx, yV + hV + 14, 854, 40, L"Driver-level, the same setting NVIDIA Control Panel and AMD Software change. Works in exclusive fullscreen and never touches the game.", 2);
+    }
+    // ---------- page 1: display (gamma)
+    {
+        CD(1, cx, 150, colW, 36 + 5 * 46 + 12, L"TONE");
+        for (int i = 0; i < 5; i++)
+            SL(1, cx + 18, 186 + i * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
+               [i](int v) { return (i == 0 || i == 3 || i == 4) ? SignedF(v) : F(L"%d%%", v); });
+        CD(1, c2, 150, colW, 36 + 6 * 46 + 12, L"CHANNELS");
+        for (int i = 5; i < NG; i++)
+            SL(1, c2 + 18, 186 + (i - 5) * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
+               [](int v) { return F(L"%d%%", v); });
+        CD(1, cx, 442, colW, 170, L"RESPONSE CURVE");
+        LB(1, c2, 488, colW, 60, L"Applies to the screens selected on the Screens page. Works on any GPU and in exclusive fullscreen.", 2);
+    }
+    // ---------- page 2: color matrix
+    {
+        CD(2, cx, 150, colW, 36 + 36 + 4 * 46 + 10, L"SATURATION & HUE");
+        TG(2, cx + 18, 184, colW - 36, L"Enable color layer", true, []() { return P[cur].magOn; }, [](int v) { if (gMagOk) P[cur].magOn = v; });
+        for (int i = 0; i < 4; i++)
+            SL(2, cx + 18, 222 + i * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
+               [i](int v) { return i == 0 ? F(L"%d%%", v) : (i == 1 ? F(L"%d\u00B0", v) : SignedF(v)); }, []() { return P[cur].magOn != 0; });
+        float yB = 150 + 36 + 36 + 4 * 46 + 10 + 14;
+        CD(2, cx, yB, colW, 36 + 3 * 46 + 8, L"LIGHT");
+        for (int i = 4; i < 7; i++)
+            SL(2, cx + 18, yB + 36 + (i - 4) * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
+               [i](int v) { return i == 6 ? SignedF(v) : F(L"%d%%", v); }, []() { return P[cur].magOn != 0; });
+        CD(2, c2, 150, colW, 36 + 6 * 46 + 12, L"CHANNEL MIX");
+        for (int i = 7; i < NM; i++)
+            SL(2, c2 + 18, 186 + (i - 7) * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
+               [i](int v) { return i < 10 ? F(L"%d%%", v) : SignedF(v); }, []() { return P[cur].magOn != 0; });
+        CD(2, c2, 488, colW, 124, L"HUE MAP");
+    }
+    // ---------- page 3: looks
+    {
+        const float cw = 203, ch = 124, gp = 14;
+        for (int i = 0; i < NLOOKS + 1; i++) {
+            float x = cx + (i % 4) * (cw + gp), y = 150 + (i / 4) * (ch + gp);
+            Item it = MK(T_LOOK, 3, x, y, cw, ch); it.arg = i;
+            if (i < NLOOKS) it.click = [i]() { PushUndo(false); ApplyLookTo(P[cur], LOOKS[i]); gPreviewLook = -1; ShowToast(L"LOOK APPLIED", LOOKS[i].name, -1.f); Kick(); };
+            else it.click = DoReset;
+            IT.push_back(it);
+        }
+    }
+    // ---------- page 4: profiles
+    {
+        CD(4, cx, 150, 400, 40 + 8 * 38 + 52, L"PROFILES");
+        for (int i = 0; i < 8; i++) {
+            Item it = MK(T_PROF, 4, cx + 14, 190 + i * 38.f, 372, 36); it.arg = i; it.click = [i]() { if (i < (int)P.size()) SelectProfile(i); }; IT.push_back(it);
+        }
+        float yb = 190 + 8 * 38 + 6;
+        BT(4, cx + 14, yb, 118, 30, L"NEW", DoNew); BT(4, cx + 141, yb, 118, 30, L"DELETE", DoDelete); BT(4, cx + 268, yb, 118, 30, L"SAVE", DoSave, 1);
+        float rx = cx + 430, rw = 854 - 430;
+        CD(4, rx, 150, rw, 250, L"DETAILS");
+        LB(4, rx + 18, 192, rw - 36, 16, L"PROFILE NAME", 2);
+        gEditName = { rx + 18, 212, rw - 36, 30 };
+        LB(4, rx + 18, 262, rw - 36, 16, L"GAME WINDOW TITLE CONTAINS", 2);
+        gEditTitle = { rx + 18, 282, rw - 36, 30 };
+        { Item it = MK(T_FIELD, 4, gEditName.x, gEditName.y, gEditName.w, gEditName.h); it.arg = 0; IT.push_back(it); }
+        { Item it = MK(T_FIELD, 4, gEditTitle.x, gEditTitle.y, gEditTitle.w, gEditTitle.h); it.arg = 1; IT.push_back(it); }
+        float bw = (rw - 36 - 24) / 3.f;
+        BT(4, rx + 18, 336, bw, 30, L"RESET", DoReset);
+        BT(4, rx + 18 + bw + 12, 336, bw, 30, L"SHARE", OpenShare, 1);
+        BT(4, rx + 18 + 2 * (bw + 12), 336, bw, 30, L"IMPORT", OpenShare);
+        LB(4, rx, 414, rw, 80, L"SHARE turns this preset into a code or a .vitality file anyone can import. You can also drop a .vitality file onto the window. Auto-switch (Settings > General) loads a profile when a window title contains the text above.", 2);
+    }
+    // ---------- settings panel
+    {
+        const wchar_t* tabs[3] = { L"KEYBINDS", L"GENERAL", L"VISUALS" };
+        for (int i = 0; i < 3; i++) {
+            Item it = MK(T_TAB, PG_SC, SPX + 30 + i * 120.f, SPY + 64, 110, 32); it.text = tabs[i]; it.arg = i;
+            it.click = [i]() { if (gSetTab != i) { gSetTab = i; gTabClock = 0.f; if (gCap >= 0) { gCap = -1; RegAll(); } } Kick(); };
+            IT.push_back(it);
+        }
+        BT(PG_SC, SPX + SPW - 30 - 130, SPY + SPH - 52, 130, 30, L"DONE", CloseSettings, 1);
+        // keybinds
+        for (int i = 0; i < NB; i++) {
+            Item it = MK(T_KEY, PG_S0, SPX + 30 + (i / 5) * 420.f, SPY + 116 + (i % 5) * 42.f, 380, 34); it.arg = i;
+            it.click = [i]() { gCap = i; UnregAll(); SetFocus(hWnd); Kick(); };
+            IT.push_back(it);
+        }
+        LB(PG_S0, SPX + 30, SPY + 336, 780, 20, L"Click a key box, then press the new combo (Ctrl, Alt, Shift or Win plus a key, or an F-key alone). Esc cancels.", 2);
+        BT(PG_S0, SPX + 30, SPY + SPH - 52, 160, 30, L"RESET KEYBINDS", []() {
+            for (int i = 0; i < NB; i++) { BINDS[i].mod = DEF_MOD[i]; BINDS[i].vk = DEF_VK[i]; }
+            gCap = -1; RegAll(); SaveIni(); Kick(); });
+        // general
+        float lx = SPX + 30, rx = SPX + 450, cw = 380;
+        TG(PG_S1, lx, SPY + 116, cw, L"Close button hides to tray", false, []() { return gCloseTray ? 1 : 0; }, [](int v) { gCloseTray = v != 0; });
+        TG(PG_S1, lx, SPY + 156, cw, L"Start hidden in tray", false, []() { return gStartHidden ? 1 : 0; }, [](int v) { gStartHidden = v != 0; });
+        TG(PG_S1, lx, SPY + 196, cw, L"Start with Windows", false, []() { return gStartup ? 1 : 0; }, [](int v) { gStartup = v != 0; SetStartup(gStartup); });
+        TG(PG_S1, lx, SPY + 236, cw, L"Keep re-applying (fixes fullscreen resets)", false, []() { return gKeep ? 1 : 0; }, [](int v) { gKeep = v != 0; });
+        TG(PG_S1, lx, SPY + 276, cw, L"Auto-switch profile by window title", false, []() { return gAuto ? 1 : 0; }, [](int v) { gAuto = v != 0; });
+        TG(PG_S1, lx, SPY + 316, cw, L"Hide pop-ups over fullscreen apps", false, []() { return gHideFS ? 1 : 0; }, [](int v) { gHideFS = v != 0; });
+        SL(PG_S1, rx, SPY + 116, cw, L"Re-apply interval", 1, 10, 2, false, []() { return gReapplyS; }, [](int v) { gReapplyS = v; }, [](int v) { return F(L"%d s", v); });
+        LB(PG_S1, rx, SPY + 180, cw, 120, L"Change pop-ups are separate windows on top of the screen, which can resemble overlays that cheats draw. Keep \u201CHide pop-ups over fullscreen apps\u201D on for anti-cheat games. Nothing in this app touches a game process.", 2);
+        // visuals
+        TG(PG_S2, lx, SPY + 116, cw, L"Animations", false, []() { return gAnim ? 1 : 0; }, [](int v) { gAnim = v != 0; });
+        TG(PG_S2, lx, SPY + 154, cw, L"Smooth screen transitions", false, []() { return gSmooth ? 1 : 0; }, [](int v) { gSmooth = v != 0; });
+        TG(PG_S2, lx, SPY + 192, cw, L"Live preview when hovering looks", false, []() { return gHoverPrev ? 1 : 0; }, [](int v) { gHoverPrev = v != 0; });
+        TG(PG_S2, lx, SPY + 230, cw, L"Ambient motion (orbs, particles)", false, []() { return gAmbient ? 1 : 0; }, [](int v) { gAmbient = v != 0; });
+        TG(PG_S2, lx, SPY + 268, cw, L"Cursor spotlight", false, []() { return gSpot ? 1 : 0; }, [](int v) { gSpot = v != 0; });
+        TG(PG_S2, lx, SPY + 306, cw, L"Parallax depth", false, []() { return gParallax ? 1 : 0; }, [](int v) { gParallax = v != 0; });
+        TG(PG_S2, lx, SPY + 344, cw, L"Change pop-ups (OSD)", false, []() { return gToasts ? 1 : 0; }, [](int v) { gToasts = v != 0; });
+        SL(PG_S2, rx, SPY + 116, cw, L"Glow intensity", 0, 100, 70, false, []() { return gGlow; }, [](int v) { gGlow = v; }, [](int v) { return F(L"%d%%", v); });
+        SL(PG_S2, rx, SPY + 166, cw, L"Transition speed", 1, 100, 55, false, []() { return gTransSpeed; }, [](int v) { gTransSpeed = v; }, [](int v) { return F(L"%d", v); });
+    }
+    // ---------- compact mode
+    {
+        const int PC = PG_COMPACT; const float iw = CW - 60;
+        { Item it = MK(T_ICON, PC, CW - 122, 11, 34, 34); it.arg = 6; it.click = []() { ToggleCompact(); }; IT.push_back(it); }
+        { Item it = MK(T_ICON, PC, CW - 84, 11, 34, 34);  it.arg = 1; it.click = []() { ShowWindow(hWnd, SW_MINIMIZE); }; IT.push_back(it); }
+        { Item it = MK(T_ICON, PC, CW - 46, 11, 34, 34);  it.arg = 2; it.click = []() { if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); }; IT.push_back(it); }
+        BT(PC, 18, 70, 30, 30, L"<", []() { SelectProfile(cur - 1); });
+        LB(PC, 52, 70, CW - 104, 30, L"", 1, []() { return P[cur].name; });
+        BT(PC, CW - 48, 70, 30, 30, L">", []() { SelectProfile(cur + 1); });
+        TG(PC, 18, 114, 180, L"Effects", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
+        { Item it = MK(T_HOLD, PC, CW - 18 - 70, 117, 70, 28); IT.push_back(it); }
+        CD(PC, 12, 160, CW - 24, 186, L"ADJUST");
+        SL(PC, 30, 196, iw, L"Intensity", 0, 100, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+        SL(PC, 30, 242, iw, L"GPU vibrance", 0, 100, 0, true, []() { return WVibGet(); }, [](int v) { WVibSet(v); },
+           [](int) { int d = FirstActiveGpu(); return d >= 0 ? VibText(d, VibLevel(d)) : std::wstring(L"N/A"); }, []() { return FirstActiveGpu() >= 0; });
+        SL(PC, 30, 288, iw, L"Saturation", 0, 300, 100, true, []() { return P[cur].m[0]; }, [](int v) { if (gMagOk) { P[cur].m[0] = v; P[cur].magOn = 1; } },
+           [](int v) { return P[cur].magOn ? F(L"%d%%", v) : std::wstring(L"OFF"); }, []() { return (bool)gMagOk; });
+        CD(PC, 12, 360, CW - 24, 74, L"SCREENS");
+        for (int i = 0; i < (int)MON.size() && i < 5; i++) {
+            Item it = MK(T_MONCHIP, PC, 30 + i * 64.f, 393, 56, 28); it.arg = i;
+            it.click = [i]() { gMonMask ^= 1u << (MON[i].num & 31); SaveIni(); Kick(); };
+            IT.push_back(it);
+        }
+        CD(PC, 12, 448, CW - 24, 206, L"LOOKS");
+        float chw = (CW - 24 - 36 - 24) / 4.f;
+        for (int i = 0; i < NLOOKS + 1; i++) {
+            Item it = MK(T_LOOKCHIP, PC, 30 + (i % 4) * (chw + 8), 484 + (i / 4) * 54.f, chw, 46); it.arg = i;
+            if (i < NLOOKS) it.click = [i]() { PushUndo(false); ApplyLookTo(P[cur], LOOKS[i]); gPreviewLook = -1; ShowToast(L"LOOK APPLIED", LOOKS[i].name, -1.f); Kick(); };
+            else it.click = DoReset;
+            IT.push_back(it);
+        }
+    }
+    // ---------- share panel
+    BT(PG_SHARE, SHX + 30, SHY + 196, 150, 32, L"COPY CODE", CopyCode, 1);
+    BT(PG_SHARE, SHX + 192, SHY + 196, 150, 32, L"SAVE FILE", SaveFileDlg);
+    BT(PG_SHARE, SHX + 30, SHY + 296, 150, 32, L"PASTE CODE", []() { PasteCode(); CloseShare(); });
+    BT(PG_SHARE, SHX + 192, SHY + 296, 150, 32, L"OPEN FILE", []() { OpenFileDlg(); CloseShare(); });
+    BT(PG_SHARE, SHX + SHW - 30 - 120, SHY + SHH - 52, 120, 30, L"DONE", CloseShare);
+    AssignCards();
+    gCardHov.assign(CARDS.size(), 0.f);
+}
+
+// ================================================================== drawing
+static const int SW_COL[15][3] = {
+    { 220, 50, 50 }, { 240, 140, 40 }, { 240, 220, 60 }, { 60, 190, 80 }, { 50, 200, 210 }, { 60, 100, 230 }, { 150, 80, 220 }, { 240, 120, 170 }, { 224, 172, 140 },
+    { 30, 30, 30 }, { 80, 80, 80 }, { 130, 130, 130 }, { 180, 180, 180 }, { 225, 225, 225 }, { 255, 255, 255 } };
+static void DrawSwatchesF(float x, float y, float w, float h, const float* g, const float* m, bool useMag, float gap) {
+    MAGFX fx; BuildMatF(m, fx);
+    float sw = (w - gap * 14) / 15.f;
+    for (int i = 0; i < 15; i++) {
+        float sx = x + i * (sw + gap);
+        int o[3]; PreviewRGBF(g, useMag, fx, SW_COL[i][0], SW_COL[i][1], SW_COL[i][2], o);
+        FillRR(sx, y, sw, h * 0.28f, 3, Cc(SW_COL[i][0], SW_COL[i][1], SW_COL[i][2], 0.85f));
+        FillRR(sx, y + h * 0.28f + 3, sw, h * 0.72f - 3, 4, Cc(o[0], o[1], o[2]));
+    }
+}
+static void HsvRGB(float h, int out[3]) {
+    float r = Clamp01(fabsf(fmodf(h * 6.f, 6.f) - 3.f) - 1.f), g = Clamp01(2.f - fabsf(fmodf(h * 6.f, 6.f) - 2.f)), b = Clamp01(2.f - fabsf(fmodf(h * 6.f, 6.f) - 4.f));
+    out[0] = (int)(r * 255); out[1] = (int)(g * 255); out[2] = (int)(b * 255);
+}
+static bool ItemVisible(const Item& it) { return !(it.t == T_PROF && it.arg >= (int)P.size()); }
+
+static void ChevronIcon(float cx, float cy, bool left, const D2D1_COLOR_F& c) {
+    float s = left ? 1.f : -1.f;
+    Line(cx + 2.5f * s, cy - 5, cx - 2.5f * s, cy, c, 1.6f);
+    Line(cx - 2.5f * s, cy, cx + 2.5f * s, cy + 5, c, 1.6f);
+}
+static void Spotlight(float x, float y, float w, float h, float r) {
+    if (!gSpot || gMX < 0) return;
+    float dx = std::max(std::max(x - gMX, 0.f), gMX - (x + w)), dy = std::max(std::max(y - gMY, 0.f), gMY - (y + h));
+    float d = sqrtf(dx * dx + dy * dy); if (d > 160.f) return;
+    float k = (1.f - d / 160.f) * gA;
+    if (!C->rad) return;
+    C->rad->SetCenter(D2D1::Point2F(gMX, gMY)); C->rad->SetGradientOriginOffset(D2D1::Point2F(0, 0));
+    C->rad->SetRadiusX(240); C->rad->SetRadiusY(240);
+    C->rad->SetOpacity(0.05f * k);
+    C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), C->rad);
+    C->rad->SetOpacity(0.55f * k);
+    C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1, h - 1), r, r), C->rad, 1.f);
+}
+
+static void DrawItem(Item& it, int idx) {
+    const RF& r = it.r;
+    float hv = it.hov;
+    switch (it.t) {
+    case T_SLIDER: {
+        float saveA = gA; bool act = !it.active || it.active();
+        if (!act) gA *= 0.42f;
+        int iv = (int)lroundf(it.vis);
+        std::wstring vt = it.fmt ? it.fmt(iv) : F(L"%d", iv);
+        Txt(it.text, r.x, r.y, r.w - 96, 20, 13, 0, Mix(150, 255, hv));
+        Txt(vt, r.x + r.w - 96, r.y, 96, 20, 13, 1, Cc(255, 255, 255), 2);
+        float ty = r.y + 34, x0 = r.x + 7, x1 = r.x + r.w - 7;
+        FillRR(x0, ty - 1, x1 - x0, 2, 1, Cc(44, 44, 44));
+        if (it.def != INT_MIN) { float dx = x0 + (it.def - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn); FillRR(dx - 0.5f, ty - 4, 1, 8, 0, Cc(92, 92, 92)); }
+        float kx = std::max(x0, std::min(x1, x0 + (it.vis - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn)));
+        FillRR(x0, ty - 1, kx - x0, 2, 1, Cc(255, 255, 255));
+        bool drag = gDrag == idx;
+        GlowCircle(kx, ty, 6, 0.3f + 0.7f * hv + (drag ? 0.5f : 0.f));
+        float kr = 6.f + 1.5f * hv + (drag ? 1.2f : 0.f);
+        Circle(kx, ty, kr, Cc(255, 255, 255));
+        if (it.prs > 0.01f || drag) {                              // floating value bubble
+            float e = drag ? 1.f : it.prs;
+            float bw = std::max(54.f, TextW(vt, 11.5f, 1, 0) + 22), bh = 22, bx = kx - bw / 2, by = ty - 40 - e * 6;
+            float sA = gA; gA *= e;
+            GlowRR(bx, by, bw, bh, 7, 0.7f);
+            FillRR(bx, by, bw, bh, 7, Cc(255, 255, 255));
+            if (gTri) { XF tx(D2D1::Matrix3x2F::Translation(kx, by + bh - 0.5f)); C->rt->FillGeometry(gTri, B(Cc(255, 255, 255))); }
+            Txt(vt, bx, by, bw, bh, 11.5f, 1, Cc(0, 0, 0), 1);
+            gA = sA;
+        }
+        gA = saveA;
+        break;
+    }
+    case T_TOGGLE: {
+        Txt(it.text, r.x, r.y, r.w - 56, r.h, 13, 0, Mix(185, 255, hv));
+        float sw = 40, sh = 20, sx = r.x + r.w - sw, sy = r.y + (r.h - sh) / 2, on = Clamp01(it.sp.x);
+        if (on > 0.02f) GlowRR(sx, sy, sw, sh, sh / 2, on * 0.9f);
+        StrokeRR(sx, sy, sw, sh, sh / 2, Mix(95, 255, std::max(on, hv * 0.6f)));
+        if (on > 0.01f) FillRR(sx, sy, sw, sh, sh / 2, Cc(255, 255, 255, on));
+        float kx = sx + 10 + it.sp.x * (sw - sh), stretch = std::min(4.f, fabsf(it.sp.v) * 0.25f);
+        FillRR(kx - 6 - stretch / 2, sy + 4, 12 + stretch, 12, 6, Mix(150, 0, on));
+        break;
+    }
+    case T_BUTTON: {
+        bool prim = it.arg == 1;
+        float lift = it.prs;
+        float mgx = hv > 0.01f && gMX > -100 ? std::max(-0.5f, std::min(0.5f, (gMX - gParOX - (r.x + r.w / 2)) / r.w)) * 4.f * hv : 0.f;
+        float mgy = hv > 0.01f && gMY > -100 ? std::max(-0.5f, std::min(0.5f, (gMY - gParOY - (r.y + r.h / 2)) / r.h)) * 3.f * hv : 0.f;
+        XF mag(D2D1::Matrix3x2F::Translation(mgx, mgy));
+        if (prim) {
+            GlowRR(r.x, r.y, r.w, r.h, 7, 0.25f + 0.75f * hv);
+            FillRR(r.x, r.y + lift, r.w, r.h, 7, Mix(228, 255, hv));
+            TrackedC(it.text, r.x, r.y + lift, r.w, r.h, 11, 1, Cc(0, 0, 0), 1.6f);
+        } else {
+            if (hv > 0.02f) { GlowRR(r.x, r.y, r.w, r.h, 7, hv * 0.5f); FillRR(r.x, r.y, r.w, r.h, 7, Cc(255, 255, 255, 0.06f * hv)); }
+            StrokeRR(r.x, r.y, r.w, r.h, 7, Mix(58, 200, hv));
+            if (it.text == L"<" || it.text == L">") ChevronIcon(r.x + r.w / 2, r.y + r.h / 2 + lift, it.text == L"<", Mix(190, 255, hv));
+            else TrackedC(it.text, r.x, r.y + lift, r.w, r.h, 11, 1, Mix(190, 255, hv), 1.6f);
+        }
+        break;
+    }
+    case T_NAV: {
+        float s = it.vis;
+        Txt(F(L"%02d", it.arg + 1), 24, r.y, 30, r.h, 11, 0, Mix(78, 170, std::max(s, hv)));
+        float tx = 58 + hv * 4.f * (1.f - s), ty = r.y + (r.h - 14 * 1.4f) / 2.f;
+        if (s > 0.02f) TrackedGlow(it.text, tx, ty, 14, 1, s * 0.8f, 2.2f);
+        Tracked(it.text, tx, ty, 14, 1, Mix(115, 255, std::max(s, hv * 0.8f)), 2.2f);
+        break;
+    }
+    case T_KEY: {
+        const Bind& b = BINDS[it.arg];
+        bool cap = gCap == it.arg;
+        Txt(b.label, r.x, r.y, r.w - 190, r.h, 13, 0, Mix(185, 255, hv));
+        float bx = r.x + r.w - 184, bw = 184, by = r.y + 3, bh = r.h - 6;
+        float pulse = cap ? 0.5f + 0.5f * sinf(gTime * 7.f) : 0.f;
+        if (cap || hv > 0.02f) GlowRR(bx, by, bw, bh, 6, cap ? 0.4f + 0.6f * pulse : hv * 0.5f);
+        if (cap) FillRR(bx, by, bw, bh, 6, Cc(255, 255, 255, 0.07f));
+        StrokeRR(bx, by, bw, bh, 6, cap ? Mix(140, 255, pulse) : Mix(62, 200, hv));
+        std::wstring t = cap ? std::wstring(L"PRESS KEYS\u2026") : BindText(b);
+        TrackedC(t, bx, by, bw, bh, 10, 1, cap ? Cc(255, 255, 255) : (b.failed ? Cc(140, 140, 140) : Mix(210, 255, hv)), 1.2f);
+        if (b.failed && !cap) Txt(L"IN USE", bx - 58, r.y, 54, r.h, 9, 1, Cc(140, 140, 140), 2);
+        break;
+    }
+    case T_LOOK: {
+        bool neutral = it.arg >= NLOOKS, live = gPreviewLook == it.arg;
+        float lift = -3.f * hv;
+        float x = r.x, y = r.y + lift, w = r.w, h = r.h;
+        GlowRR(x, y, w, h, 12, hv * 0.55f + it.flash + (live ? 0.35f : 0.f));
+        int bg = 13 + (int)(10 * hv);
+        FillRR(x, y, w, h, 12, Cc(bg, bg, bg, 0.92f));
+        StrokeRR(x, y, w, h, 12, Mix(36, 235, std::max(std::max(hv, it.flash), live ? 1.f : 0.f)));
+        Spotlight(x, y, w, h, 12);
+        Txt(neutral ? L"Neutral" : LOOKS[it.arg].name, x + 14, y + 12, w - 28, 20, 14, 1, Cc(255, 255, 255));
+        TxtWrap(neutral ? L"Reset everything to default" : LOOKS[it.arg].desc, x + 14, y + 34, w - 28, 34, 11, Cc(140, 140, 140));
+        if (live) {
+            float pw = 52, px = x + w - pw - 10, py = y + 12;
+            FillRR(px, py, pw, 18, 9, Cc(255, 255, 255));
+            Circle(px + 10, py + 9, 2.5f, Cc(0, 0, 0, 0.5f + 0.5f * sinf(gTime * 6.f)));
+            Txt(L"LIVE", px + 16, py, pw - 20, 18, 9.5f, 3, Cc(0, 0, 0));
+        }
+        Profile tp = NewProfile(L"");
+        if (!neutral) ApplyLookBase(tp, LOOKS[it.arg]);
+        float g[NG], m[NM]; ProfileF(tp, g, m);
+        DrawSwatchesF(x + 14, y + h - 40, w - 28, 28, g, m, !neutral, 2.f);
+        break;
+    }
+    case T_PROF: {
+        bool act = it.arg == cur;
+        if (act || hv > 0.02f) FillRR(r.x, r.y, r.w, r.h, 7, Cc(255, 255, 255, act ? 0.08f : 0.05f * hv));
+        if (act) { GlowRR(r.x, r.y + 8, 3, r.h - 16, 1.5f, 0.8f); FillRR(r.x, r.y + 8, 3, r.h - 16, 1.5f, Cc(255, 255, 255)); }
+        Txt(P[it.arg].name, r.x + 16, r.y, r.w - 100, r.h, 13, act ? 1 : 0, Mix(150, 255, act ? 1.f : hv));
+        if (act) Txt(L"ACTIVE", r.x + r.w - 80, r.y, 70, r.h, 9, 1, Cc(170, 170, 170), 2);
+        break;
+    }
+    case T_ICON: {
+        float cx = r.x + r.w / 2, cy = r.y + r.h / 2;
+        bool dis = (it.arg == 3 && gUndo.empty()) || (it.arg == 4 && gRedo.empty());
+        if (hv > 0.02f && !dis) { FillRR(r.x, r.y, r.w, r.h, 9, Cc(255, 255, 255, 0.08f * hv)); GlowRR(r.x, r.y, r.w, r.h, 9, hv * 0.4f); }
+        D2D1_COLOR_F c = dis ? Cc(70, 70, 70) : Mix(150, 255, std::max(hv, it.arg == 0 ? gSetT : 0.f));
+        if (it.arg == 0) {
+            XF xf(D2D1::Matrix3x2F::Rotation(gGear * 90.f, D2D1::Point2F(cx, cy)));
+            C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 4.f, 4.f), B(c), 1.6f);
+            C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 7.5f, 7.5f), B(c), 1.6f);
+            for (int i = 0; i < 8; i++) { float a = i * 0.785398f; C->rt->DrawLine(D2D1::Point2F(cx + cosf(a) * 7.5f, cy + sinf(a) * 7.5f), D2D1::Point2F(cx + cosf(a) * 10.5f, cy + sinf(a) * 10.5f), B(c), 3.f); }
+        } else if (it.arg == 1) Line(cx - 6, cy + 3, cx + 6, cy + 3, c, 1.6f);
+        else if (it.arg == 2) { Line(cx - 5.5f, cy - 5.5f, cx + 5.5f, cy + 5.5f, c, 1.6f); Line(cx - 5.5f, cy + 5.5f, cx + 5.5f, cy - 5.5f, c, 1.6f); }
+        else if (it.arg == 6) {
+            C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(cx - 7.5f, cy - 6, 15, 12), 2.5f, 2.5f), B(c), 1.4f);
+            if (gCompact) { Line(cx - 2.5f, cy + 2.5f, cx + 3, cy - 2.5f, c, 1.4f); Line(cx + 3, cy - 2.5f, cx - 0.5f, cy - 2.5f, c, 1.4f); Line(cx + 3, cy - 2.5f, cx + 3, cy + 1, c, 1.4f); }
+            else FillRR(cx + 0.5f, cy - 0.5f, 4.5f, 4, 1, c);
+        }
+        else {
+            float s = it.arg == 3 ? 1.f : -1.f;
+            Line(cx + 6 * s, cy + 5, cx + 6 * s, cy - 1, c, 1.6f); Line(cx + 6 * s, cy - 1, cx - 5 * s, cy - 1, c, 1.6f);
+            Line(cx - 5 * s, cy - 1, cx - 1.5f * s, cy - 4.5f, c, 1.6f); Line(cx - 5 * s, cy - 1, cx - 1.5f * s, cy + 2.5f, c, 1.6f);
+        }
+        break;
+    }
+    case T_HOLD: {
+        float on = gCmpT;
+        GlowRR(r.x, r.y, r.w, r.h, 14, hv * 0.4f + on);
+        if (on > 0.01f) FillRR(r.x, r.y, r.w, r.h, 14, Cc(255, 255, 255, on));
+        StrokeRR(r.x, r.y, r.w, r.h, 14, Mix(70, 230, std::max(hv, on)));
+        TrackedC(L"A/B", r.x, r.y, r.w, r.h, 10.5f, 3, Mix(200, 0, on), 1.5f);
+        break;
+    }
+    case T_TAB: {
+        bool act = gSetTab == it.arg;
+        TrackedC(it.text, r.x, r.y, r.w, r.h, 11, 1, Mix(110, 255, std::max(act ? 1.f : 0.f, hv * 0.8f)), 2.f);
+        break;
+    }
+    case T_MON: {
+        const Mon& m = MON[it.arg];
+        float s = it.vis;
+        float x = r.x, y = r.y - 2.f * hv, w = r.w, h = r.h;
+        GlowRR(x, y, w, h, 8, s * 0.65f + hv * 0.3f);
+        FillRR(x, y, w, h, 8, Cc(255, 255, 255, 0.035f + 0.075f * s + 0.03f * hv));
+        StrokeRR(x, y, w, h, 8, Mix(55, 255, std::max(s, hv * 0.5f)), 1.f + s * 0.5f);
+        Spotlight(x, y, w, h, 8);
+        float np = std::min(34.f, h * 0.42f);
+        float ny = h > 64 ? y + h * 0.18f : y + (h - np * 1.3f) / 2;
+        Txt(std::to_wstring(m.num), x, ny, w, np * 1.3f, np, 2, Mix(90, 255, s), 1);
+        if (h > 64) Txt(m.name, x + 6, ny + np * 1.25f, w - 12, 16, 10.5f, 1, Mix(80, 220, s), 1);
+        if (h > 84) Txt(std::to_wstring(m.rc.right - m.rc.left) + L" \u00D7 " + std::to_wstring(m.rc.bottom - m.rc.top) + (m.hz > 1 ? L"  \u00B7  " + std::to_wstring(m.hz) + L" Hz" : L""),
+                        x + 6, ny + np * 1.25f + 15, w - 12, 15, 9.5f, 0, Cc(120, 120, 120), 1);
+        std::wstring tag = m.primary ? L"MAIN" : (m.internal ? L"LAPTOP" : L"");
+        if (!tag.empty() && w > 70) Tracked(tag, x + 8, y + 6, 8.5f, 1, Mix(80, 190, s), 1.4f);
+        Circle(x + w - 11, y + 11, 3.f, s > 0.5f ? Cc(255, 255, 255) : Cc(70, 70, 70));
+        if (s > 0.5f) GlowCircle(x + w - 11, y + 11, 2.f, 0.6f);
+        break;
+    }
+    case T_MONCHIP: {
+        float s = it.vis;
+        GlowRR(r.x, r.y, r.w, r.h, 8, s * 0.6f + hv * 0.3f);
+        FillRR(r.x, r.y, r.w, r.h, 8, Cc(255, 255, 255, s * 0.95f + 0.04f * hv));
+        StrokeRR(r.x, r.y, r.w, r.h, 8, Mix(60, 255, std::max(s, hv * 0.6f)));
+        Txt(std::to_wstring(MON[it.arg].num), r.x, r.y, r.w, r.h, 13, 3, s > 0.5f ? Cc(0, 0, 0) : Mix(120, 255, hv), 1);
+        break;
+    }
+    case T_LOOKCHIP: {
+        bool neutral = it.arg >= NLOOKS, live = gPreviewLook == it.arg;
+        float y = r.y - 2.f * hv;
+        GlowRR(r.x, y, r.w, r.h, 9, hv * 0.5f + it.flash + (live ? 0.35f : 0.f));
+        FillRR(r.x, y, r.w, r.h, 9, Cc(14 + (int)(10 * hv), 14 + (int)(10 * hv), 14 + (int)(10 * hv), 0.92f));
+        StrokeRR(r.x, y, r.w, r.h, 9, Mix(38, 235, std::max(std::max(hv, it.flash), live ? 1.f : 0.f)));
+        Txt(neutral ? L"Neutral" : LOOKS[it.arg].name, r.x + 7, y + 5, r.w - 14, 18, 10.5f, 1, Cc(255, 255, 255));
+        Profile tp = NewProfile(L"");
+        if (!neutral) ApplyLookBase(tp, LOOKS[it.arg]);
+        float g[NG], m[NM]; ProfileF(tp, g, m);
+        DrawSwatchesF(r.x + 7, y + 26, r.w - 14, 13, g, m, !neutral, 1.f);
+        break;
+    }
+    case T_FIELD: {
+        float f = it.vis; bool foc = gFocus == it.arg;
+        std::wstring& sref = *FieldStr(it.arg);
+        GlowRR(r.x, r.y, r.w, r.h, 8, 0.45f * f + 0.15f * hv);
+        FillRR(r.x, r.y, r.w, r.h, 8, Cc(16 + (int)(6 * f), 16 + (int)(6 * f), 16 + (int)(6 * f)));
+        StrokeRR(r.x, r.y, r.w, r.h, 8, Mix(60, 235, std::max(f, hv * 0.5f)));
+        float tx = r.x + 11;
+        if (sref.empty() && !foc) Txt(it.arg == 0 ? L"Profile name" : L"Part of the game's window title, e.g. valorant", tx, r.y, r.w - 22, r.h, 13, 0, Cc(85, 85, 85));
+        IDWriteTextLayout* l = sref.empty() ? nullptr : Lay(sref, 13, 0, 2000, r.h, 0, 2, 0);
+        if (foc && gSelAll && l) { DWRITE_TEXT_METRICS m; l->GetMetrics(&m); FillRR(tx - 1, r.y + 6, m.widthIncludingTrailingWhitespace + 2, r.h - 12, 3, Cc(255, 255, 255, 0.22f)); }
+        if (l) { C->rt->PushAxisAlignedClip(Rc(r.x + 4, r.y, r.w - 8, r.h), D2D1_ANTIALIAS_MODE_ALIASED); TxtL(l, tx, r.y, Cc(240, 240, 240)); C->rt->PopAxisAlignedClip(); }
+        if (foc) {
+            float cxp = 0;
+            if (l) { DWRITE_HIT_TEST_METRICS hm; float px = 0, py = 0; l->HitTestTextPosition((UINT32)std::min<size_t>((size_t)gCaret, sref.size()), FALSE, &px, &py, &hm); cxp = px; }
+            float a = 0.55f + 0.45f * cosf(gCaretT * 5.5f);
+            FillRR(tx + cxp - 0.5f, r.y + 7, 1.6f, r.h - 14, 0.8f, Cc(255, 255, 255, a));
+        }
+        break;
+    }
+    case T_LABEL: {
+        std::wstring t = it.dyn ? it.dyn() : it.text;
+        if (it.arg == 2) TxtWrap(t, r.x, r.y, r.w, r.h, 11, Cc(128, 128, 128));
+        else if (it.arg == 1) Txt(t, r.x, r.y, r.w, r.h, 13, 1, Cc(255, 255, 255), (it.page == PG_GLOBAL || it.page == PG_COMPACT) ? 1 : 0);
+        else Txt(t, r.x, r.y, r.w, r.h, 13, 0, Cc(255, 255, 255));
+        break;
+    }
+    }
+}
+
+static const wchar_t* PG_TITLE[5] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles" };
+static const wchar_t* PG_SUB[5] = {
+    L"Pick which screens change, and set driver-level GPU vibrance for each one.",
+    L"Gamma-table tone and channel control per screen. Any GPU, works in exclusive fullscreen.",
+    L"Color matrix layer: saturation up to 300%, hue, temperature and more. Borderless and windowed only.",
+    L"Hover a look to preview it live on your screen. Click to keep it.",
+    L"Per-game setups, share codes, and automatic switching by window title." };
+
+static void DrawCurveGraph(float x, float y, float w, float h) {
+    for (int i = 1; i < 4; i++) FillRR(x + w * i / 4.f, y, 1, h, 0, Cc(255, 255, 255, 0.05f));
+    for (int i = 1; i < 3; i++) FillRR(x, y + h * i / 3.f, w, 1, 0, Cc(255, 255, 255, 0.05f));
+    Line(x, y + h, x + w, y, Cc(255, 255, 255, 0.12f), 1.f);
+    static const int CL[3][3] = { { 255, 80, 80 }, { 80, 230, 120 }, { 90, 150, 255 } };
+    for (int ch = 0; ch < 3; ch++) {
+        ID2D1PathGeometry* pg = nullptr; if (FAILED(gD2D->CreatePathGeometry(&pg))) return;
+        ID2D1GeometrySink* s = nullptr;
+        if (SUCCEEDED(pg->Open(&s))) {
+            for (int i = 0; i <= 64; i++) {
+                float t = i / 64.f, v = CurveF(LG, ch, t);
+                D2D1_POINT_2F p = D2D1::Point2F(x + t * w, y + h - v * h);
+                if (i == 0) s->BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW); else s->AddLine(p);
+            }
+            s->EndFigure(D2D1_FIGURE_END_OPEN); s->Close(); s->Release();
+            C->rt->DrawGeometry(pg, B(Cc(CL[ch][0], CL[ch][1], CL[ch][2], 0.9f)), 1.6f, gRound);
+        }
+        pg->Release();
+    }
+}
+static void DrawHueMap(float x, float y, float w) {
+    MAGFX fx; BuildMatF(LM, fx);
+    const int N = 72; float sw = w / N;
+    for (int i = 0; i < N; i++) {
+        int c[3]; HsvRGB(i / (float)N, c);
+        FillRR(x + i * sw, y, sw + 0.6f, 24, 0, Cc(c[0], c[1], c[2]));
+        int o[3]; PreviewRGBF(LG, gLiveMagOn, fx, c[0], c[1], c[2], o);
+        FillRR(x + i * sw, y + 32, sw + 0.6f, 24, 0, Cc(o[0], o[1], o[2]));
+    }
+    Tracked(L"IN", x - 30, y + 5, 9, 1, Cc(120, 120, 120), 1.5f);
+    Tracked(L"OUT", x - 30, y + 37, 9, 1, Cc(120, 120, 120), 1.5f);
+}
+
+static void DrawLogo(float x, float y) {
+    {
+        float e = gAnim ? EaseBack(gIntroT / 0.55f) : 1.f, sA = gA;
+        gA = sA * (gAnim ? Clamp01(gIntroT / 0.25f) : 1.f);
+        float s = 28.f * (0.55f + 0.45f * e);
+        MarkIcon(x + 14 - s / 2, y + 14 - s / 2, s, true);
+        gA = sA;
+    }
+    const wchar_t* word = L"VITALITY"; float tx = x + 40;
+    for (int i = 0; word[i]; i++) {
+        std::wstring ch(1, word[i]);
+        float e = gAnim ? Ease((gIntroT - 0.12f - i * 0.045f) / 0.4f) : 1.f;
+        float sA = gA; gA = sA * e;
+        float ty = y + 1 + (1.f - e) * 10.f;
+        TrackedGlow(ch, tx, ty, 19, 3, 0.9f, 0);
+        Tracked(ch, tx, ty, 19, 3, Cc(255, 255, 255), 0);
+        gA = sA;
+        tx += TextW(ch, 19, 3, 0) + 3.2f;
+    }
+}
+static void DrawParticles(float x0, float y0, float w, float h) {
+    if (!gAmbient || !gAnim) return;
+    for (auto& p : PT) {
+        float px = x0 + fmodf(p.x + gParOX * 1.7f + 8000.f, w), py = y0 + fmodf(p.y + gParOY * 1.7f + 8000.f, h);
+        float tw = 0.55f + 0.45f * sinf(gTime * p.f * 2.3f + p.ph);
+        Circle(px, py, p.r, Wa(p.a * tw * gA));
+        if (p.r > 1.5f) Radial(px, py, p.r * 5.f, p.a * tw * 0.6f * gA);
+    }
+}
+static void DrawAmbient(float cx, float cy, float rx, float ry, float base) {
+    if (!gAmbient || !gAnim) return;
+    for (int i = 0; i < 3; i++) {
+        float bx = cx + sinf(gTime * 0.11f + i * 2.1f) * rx - gParOX * 2.5f, by = cy + cosf(gTime * 0.083f + i * 1.7f) * ry - gParOY * 2.5f;
+        Radial(bx, by, base + base * 0.23f * sinf(gTime * 0.13f + i), 0.05f);
+    }
+}
+static float Stag(int k) { if (!gAnim) return 1.f; return Ease((gPageClock - k * 0.05f) / 0.38f); }
+static void DrawPageContents(int page) {
+    float baseA = gA; int k = 0;
+    for (int c = 0; c < (int)CARDS.size(); c++) if (CARDS[c].page == page) {
+        const CardDef& cd = CARDS[c];
+        float e = Stag(k++), hv = c < (int)gCardHov.size() ? gCardHov[c] : 0.f;
+        XF xf(D2D1::Matrix3x2F::Translation(0, (1.f - e) * 20.f - 2.5f * hv));
+        gA = baseA * e;
+        GlowRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, 0.2f * hv);
+        FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), 0.86f));
+        StrokeRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Mix(34, 70, hv));
+        Spotlight(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14);
+        Tracked(cd.title, cd.r.x + 18, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+        if (cd.title == L"RESPONSE CURVE") DrawCurveGraph(cd.r.x + 18, cd.r.y + 40, cd.r.w - 36, cd.r.h - 56);
+        if (cd.title == L"HUE MAP") DrawHueMap(cd.r.x + 52, cd.r.y + 42, cd.r.w - 70);
+        for (int i = 0; i < (int)IT.size(); i++) if (IT[i].card == c && ItemVisible(IT[i])) DrawItem(IT[i], i);
+    }
+    for (int i = 0; i < (int)IT.size(); i++) {
+        Item& it = IT[i];
+        if (it.page != page || it.card >= 0 || !ItemVisible(it)) continue;
+        if (page == PG_COMPACT && it.r.y < 56) continue;
+        float e = Stag(it.t == T_LOOK ? it.arg / 2 + 1 : k);
+        float ss = it.t == T_LOOK ? 0.94f + 0.06f * EaseBack((gPageClock - (it.arg / 2 + 1) * 0.05f) / 0.45f) : 1.f;
+        XF xf(D2D1::Matrix3x2F::Scale(D2D1::SizeF(ss, ss), D2D1::Point2F(it.r.x + it.r.w / 2, it.r.y + it.r.h / 2)) * D2D1::Matrix3x2F::Translation(0, (1.f - e) * 20.f));
+        gA = baseA * e;
+        DrawItem(it, i);
+    }
+    gA = baseA;
+}
+
+static void HeaderSweep(float w, float y) {
+    if (!gAmbient || !gAnim || !C->lin) return;
+    float ph = fmodf(gTime, 7.f) / 1.6f;
+    if (ph >= 1.f) return;
+    float sx = -200 + ph * (w + 400);
+    C->lin->SetStartPoint(D2D1::Point2F(sx - 180, 0)); C->lin->SetEndPoint(D2D1::Point2F(sx + 180, 0)); C->lin->SetOpacity(0.55f);
+    C->rt->FillRectangle(D2D1::RectF(0, y, w, y + 1), C->lin);
+}
+static void DrawRippleAndCompare(float w) {
+    if (gRipT < 1.f) {
+        C->rt->PushAxisAlignedClip(Rc(gRipX, gRipY, gRipW, gRipH), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        float R = Ease(gRipT) * std::max(gRipW, gRipH) * 1.3f;
+        Circle(gRipPX, gRipPY, R, Wa(0.28f * (1.f - gRipT)));
+        C->rt->PopAxisAlignedClip();
+    }
+    if (gCmpT > 0.01f) {
+        float e = Ease(gCmpT), pw = 190, px = (gCompact ? 0.f : SBW) + (w - (gCompact ? 0.f : SBW) - pw) / 2, py = (gCompact ? 58.f : HDR + 12) - (1.f - e) * 10;
+        float sA = gA; gA = e;
+        GlowRR(px, py, pw, 28, 14, 0.8f);
+        FillRR(px, py, pw, 28, 14, Cc(255, 255, 255));
+        TrackedC(L"SHOWING ORIGINAL", px, py, pw, 28, 10.5f, 3, Cc(0, 0, 0), 1.8f);
+        gA = sA;
+    }
+}
+static void DrawNote(float w, float yb) {
+    if (gNoteT <= 0.01f) return;
+    float e = Ease(gNoteT), sA = gA; gA = e;
+    float tw = TextW(gNoteTitle, 9.5f, 3, 1.6f), vw = TextW(gNoteValue, 12.5f, 1, 0);
+    float pw = tw + vw + 52, ph = 32, px = (w - pw) / 2 + (gCompact ? 0.f : SBW / 2), py = yb - ph - 14 + (1.f - e) * 14.f;
+    GlowRR(px, py, pw, ph, 16, 0.8f);
+    FillRR(px, py, pw, ph, 16, Cc(255, 255, 255));
+    Circle(px + 16, py + ph / 2, 3, Cc(0, 0, 0));
+    Tracked(gNoteTitle, px + 28, py + (ph - 9.5f * 1.4f) / 2, 9.5f, 3, Cc(0, 0, 0, 0.6f), 1.6f);
+    Txt(gNoteValue, px + 28 + tw + 8, py, vw + 4, ph, 12.5f, 1, Cc(0, 0, 0));
+    gA = sA;
+}
+static void DrawShareOverlay() {
+    if (gShareSp.x <= 0.003f && !gShare) return;
+    float e = Clamp01(gShareSp.x), s = 0.93f + 0.07f * gShareSp.x;
+    FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 0.72f * e));
+    XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(SHX + SHW / 2, SHY + SHH / 2)));
+    float sA = gA; gA = e;
+    GlowRR(SHX, SHY, SHW, SHH, 16, 0.5f);
+    FillRR(SHX, SHY, SHW, SHH, 16, Cc(9, 9, 9));
+    StrokeRR(SHX, SHY, SHW, SHH, 16, Cc(68, 68, 68));
+    Txt(L"Share preset", SHX + 30, SHY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
+    Txt(P[cur].name, SHX + 260, SHY + 16, SHW - 290, 40, 14, 1, Cc(150, 150, 150), 2);
+    Tracked(L"SEND THIS CODE OR FILE", SHX + 30, SHY + 70, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+    FillRR(SHX + 30, SHY + 92, SHW - 60, 90, 10, Cc(16, 16, 16));
+    StrokeRR(SHX + 30, SHY + 92, SHW - 60, 90, 10, Cc(52, 52, 52));
+    TxtWrap(gShareCode, SHX + 46, SHY + 104, SHW - 92, 70, 12.5f, Cc(225, 225, 225));
+    Txt(L"Works with any Vitality. GPU vibrance is shared as a percentage, so it adapts to NVIDIA or AMD.", SHX + 360, SHY + 196, SHW - 390, 32, 10.5f, 0, Cc(115, 115, 115));
+    FillRR(SHX + 30, SHY + 248, SHW - 60, 1, 0, Cc(32, 32, 32));
+    Tracked(L"IMPORT A PRESET", SHX + 30, SHY + 266, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+    TxtWrap(L"Copy a friend's VITALITY- code and press Paste code, or open their .vitality file. You can also drop a .vitality file anywhere on this window.", SHX + 360, SHY + 292, SHW - 390, 48, 10.5f, Cc(115, 115, 115));
+    for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_SHARE) DrawItem(IT[i], i);
+    gA = sA;
+}
+static void DrawCompact() {
+    C->rt->PushAxisAlignedClip(D2D1::RectF(0, 56, CW, CH), D2D1_ANTIALIAS_MODE_ALIASED);
+    DrawAmbient(CW / 2, CH / 2, 140, 260, 200);
+    DrawParticles(0, 56, CW, CH - 56);
+    {
+        XF par(D2D1::Matrix3x2F::Translation(gParOX, gParOY));
+        DrawPageContents(PG_COMPACT);
+    }
+    C->rt->PopAxisAlignedClip();
+    FillRR(0, 0, CW, 56, 0, Cc(0, 0, 0));
+    FillRR(0, 55, CW, 1, 0, Cc(28, 28, 28));
+    HeaderSweep(CW, 55);
+    DrawLogo(16, 14);
+    for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_COMPACT && IT[i].r.y < 56) DrawItem(IT[i], i);
+    FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4));
+    FillRR(0, CH - 56, CW, 1, 0, Cc(28, 28, 28));
+    DrawSwatchesF(18, CH - 44, CW - 36, 32, LG, LM, gLiveMagOn, 4.f);
+    DrawRippleAndCompare(CW);
+    DrawNote(CW, CH - 56);
+}
+static void RenderMain() {
+    ID2D1RenderTarget* rt = gUseSwap ? (ID2D1RenderTarget*)gDC : (ID2D1RenderTarget*)gHwndRT;
+    if (!rt) return;
+    C = &gMainCtx;
+    rt->BeginDraw();
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+    rt->Clear(D2D1::ColorF(0, 0, 0, 1));
+    gA = 1.f;
+    float sh = Ease(gShowT) * Ease(gModeT);
+    {
+        XF win(D2D1::Matrix3x2F::Scale(D2D1::SizeF(0.975f + 0.025f * sh, 0.975f + 0.025f * sh), D2D1::Point2F(LWd() / 2, LHt() / 2)));
+        if (gCompact) DrawCompact(); else {
+
+        // sidebar
+        FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6));
+        FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, Cc(28, 28, 28));
+        float ny = gNavSp.x;
+        FillRR(0, ny, SBW - 1, 44, 0, Cc(255, 255, 255, 0.05f));
+        float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
+        GlowRR(0, ny + 8 - stretch / 2, 3, 28 + stretch, 1.5f, 0.9f);
+        FillRR(0, ny + 8 - stretch / 2, 3, 28 + stretch, 1.5f, Cc(255, 255, 255));
+        FillRR(22, 336, SBW - 44, 1, 0, Cc(30, 30, 30));
+        for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD) DrawItem(IT[i], i);
+
+        // content
+        rt->PushAxisAlignedClip(D2D1::RectF(SBW, HDR, W, H - PRV), D2D1_ANTIALIAS_MODE_ALIASED);
+        DrawAmbient(665, 390, 380, 170, 260);
+        DrawParticles(SBW, HDR, W - SBW, H - HDR - PRV);
+        {
+            float e = Ease(gPageT);
+            XF pg(D2D1::Matrix3x2F::Translation(gParOX, (1.f - e) * 10.f + gParOY));
+            gA = e;
+            Txt(PG_TITLE[gPage], 238, 72, 600, 44, 30, 2, Cc(255, 255, 255));
+            Txt(PG_SUB[gPage], 240, 116, 850, 20, 12, 0, Cc(125, 125, 125));
+            DrawPageContents(gPage);
+            gA = 1.f;
+        }
+        rt->PopAxisAlignedClip();
+
+        // header
+        FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0));
+        FillRR(0, HDR - 1, W, 1, 0, Cc(28, 28, 28));
+        HeaderSweep(W, HDR - 1);
+        DrawLogo(24, 18);
+        for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && (IT[i].t == T_ICON || IT[i].t == T_TOGGLE || IT[i].t == T_HOLD)) DrawItem(IT[i], i);
+
+        // preview strip (live, animates with screen transitions)
+        FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4));
+        FillRR(0, H - PRV, W, 1, 0, Cc(28, 28, 28));
+        Tracked(L"LIVE PREVIEW", 24, H - PRV + 15, 10.5f, 1, Cc(200, 200, 200), 2.2f);
+        TxtWrap(L"Top: original. Bottom: what your screen shows now.", 24, H - PRV + 33, 180, 30, 10, Cc(110, 110, 110));
+        DrawSwatchesF(238, H - PRV + 14, 854, 44, LG, LM, gLiveMagOn, 6.f);
+
+        DrawRippleAndCompare(W);
+        DrawNote(W, H - PRV);
+        DrawShareOverlay();
+
+        // settings overlay
+        if (gSetSp.x > 0.003f || gSettings) {
+            float e = Clamp01(gSetSp.x), s = 0.93f + 0.07f * gSetSp.x;
+            FillRR(0, 0, W, H, 0, D2D1::ColorF(0, 0, 0, 0.72f * e));
+            XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(SPX + SPW - 30, SPY)));
+            gA = e;
+            GlowRR(SPX, SPY, SPW, SPH, 16, 0.5f);
+            FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9));
+            StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
+            Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
+            Txt(L"Vitality 1.0  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
+            FillRR(SPX + 30, SPY + 98, SPW - 60, 1, 0, Cc(32, 32, 32));
+            float ux = gTabSp.x;
+            GlowRR(ux + 20, SPY + 96, 70, 3, 1.5f, 0.8f);
+            FillRR(ux + 20, SPY + 96, 70, 3, 1.5f, Cc(255, 255, 255));
+            for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_SC) DrawItem(IT[i], i);
+            float te = gAnim ? Ease(gTabClock / 0.28f) : 1.f;
+            {
+                XF tab(D2D1::Matrix3x2F::Translation((1.f - te) * 14.f, 0));
+                gA = e * te;
+                for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_S0 + gSetTab) DrawItem(IT[i], i);
+            }
+            gA = 1.f;
+        }
+        if (gSettings || gSetSp.x > 0.003f)
+            for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && IT[i].t == T_ICON && IT[i].arg == 0) DrawItem(IT[i], i);
+        }
+    }
+    StrokeRR(0, 0, LWd(), LHt(), 0, Cc(46, 46, 46));
+    if (sh < 0.999f) FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 1.f - sh));
+    HRESULT hr = rt->EndDraw();
+    if (gUseSwap) {
+        HRESULT pr = hr == D2DERR_RECREATE_TARGET ? hr : gSwap->Present(1, 0);
+        if (hr == D2DERR_RECREATE_TARGET || pr == DXGI_ERROR_DEVICE_REMOVED || pr == DXGI_ERROR_DEVICE_RESET) gUseSwap = false;
+    } else if (hr == D2DERR_RECREATE_TARGET) { ReleaseCtx(gMainCtx); SafeRelease(gHwndRT); }
+}
+
+// ================================================================== live state (smooth screen transitions)
+static void TargetState(float* tg, float* tm, float* tnv, float& tmag) {
+    for (int i = 0; i < NG; i++) tg[i] = (float)GDEF[i];
+    for (int i = 0; i < NM; i++) tm[i] = (float)MDEF[i];
+    for (int d = 0; d < 4; d++) tnv[d] = d < (int)NV.size() ? (float)NV[d].orig : 0.f;
+    tmag = 0.f;
+    if (!gEnabled || gCompare || gCompareHold) return;
+    Profile src = P[cur];
+    if (gPreviewLook >= 0 && gPreviewLook < NLOOKS) ApplyLookTo(src, LOOKS[gPreviewLook]);
+    float k = gIntensity / 100.f;
+    for (int i = 0; i < NG; i++) tg[i] = GDEF[i] + (src.g[i] - GDEF[i]) * k;
+    if (src.magOn && gMagOk) { for (int i = 0; i < NM; i++) tm[i] = MDEF[i] + (src.m[i] - MDEF[i]) * k; tmag = 1.f; }
+    for (int d = 0; d < (int)NV.size() && d < 4; d++)
+        tnv[d] = src.nv[d] >= 0 ? NV[d].neutral + (src.nv[d] - NV[d].neutral) * k : (float)NV[d].orig;
+}
+static bool UpdateLive(float dt) {
+    float tg[NG], tm[NM], tnv[4], tmag; TargetState(tg, tm, tnv, tmag);
+    bool snap = !gLiveInit || !gSmooth || !gAnim || gDrag >= 0 || wDrag >= 0;
+    float a = snap ? 1.f : 1.f - expf(-(2.f + gTransSpeed * 0.16f) * dt);
+    bool moving = false;
+    auto step = [&](float& v, float t, float eps) {
+        float d = t - v; if (fabsf(d) <= eps) { v = t; return; }
+        v += d * a; if (fabsf(t - v) <= eps) v = t; else moving = true;
+    };
+    for (int i = 0; i < NG; i++) step(LG[i], tg[i], 0.02f);
+    for (int i = 0; i < NM; i++) step(LM[i], tm[i], 0.02f);
+    for (int d = 0; d < 4; d++) step(LNV[d], tnv[d], 0.05f);
+    step(LMag, tmag, 0.002f);
+    gLiveInit = true;
+    AState s; memset(&s, 0, sizeof s);
+    bool mdef = true;
+    for (int i = 0; i < NG; i++) s.g[i] = roundf(LG[i] * 10.f) / 10.f;
+    for (int i = 0; i < NM; i++) { s.m[i] = roundf(LM[i] * 10.f) / 10.f; if (fabsf(LM[i] - MDEF[i]) > 0.05f) mdef = false; }
+    s.magOn = (tmag > 0.5f || !mdef) ? 1 : 0;
+    gLiveMagOn = s.magOn != 0;
+    for (int d = 0; d < 4; d++) s.nv[d] = d < (int)NV.size() ? (int)lroundf(LNV[d]) : -1;
+    s.mask = gMonMask;
+    PostState(s, false);
+    if (moving) gWDirty = true;
+    return moving;
+}
+
+// ================================================================== animation update
+static bool Approach(float& v, float target, float dt, float speed) {
+    if (!gAnim) { bool ch = v != target; v = target; return ch; }
+    float d = target - v;
+    if (fabsf(d) < 0.002f) { bool ch = v != target; v = target; return ch; }
+    v += d * (1.f - expf(-speed * dt));
+    return true;
+}
+static bool Eligible(const Item& it) {
+    if (!ItemVisible(it)) return false;
+    if (gShare) return it.page == PG_SHARE;
+    if (it.page == PG_SHARE) return false;
+    if (gCompact) return it.page == PG_COMPACT && gModeT > 0.5f;
+    if (it.page == PG_COMPACT) return false;
+    if (gSettings) return it.page == PG_SC || it.page == PG_S0 + gSetTab || (it.page == PG_GLOBAL && it.t == T_ICON && it.arg == 0);
+    if (it.page == PG_GLOBAL) return true;
+    if (it.page > 4) return false;
+    return it.page == gPage && gPageT > 0.35f;
+}
+static int HitTest(float x, float y) {
+    for (int i = (int)IT.size() - 1; i >= 0; i--) {
+        const Item& it = IT[i];
+        if (it.t == T_LABEL || !Eligible(it)) continue;
+        float tx = x, ty = y;
+        if (it.page <= 4 || (it.page == PG_COMPACT && it.r.y >= 56)) { tx -= gParOX; ty -= gParOY; }
+        if (tx >= it.r.x && tx <= it.r.x + it.r.w && ty >= it.r.y && ty <= it.r.y + it.r.h) return i;
+    }
+    return -1;
+}
+static void UpdateEdits() {}
+static void Update(float dt) {
+    bool busy = false;
+    busy |= Approach(gPageT, 1.f, dt, 9.f);
+    busy |= gSetSp.Step(gSettings ? 1.f : 0.f, dt, 230.f, 24.f);
+    gSetT = Clamp01(gSetSp.x);
+    busy |= Approach(gGear, gSettings ? 1.f : 0.f, dt, 7.f);
+    busy |= Approach(gShowT, (float)gShowTarget, dt, 10.f);
+    busy |= gNavSp.Step(100.f + gPage * 46.f, dt, 280.f, 24.f);
+    busy |= gTabSp.Step(SPX + 30 + gSetTab * 120.f, dt, 320.f, 28.f);
+    busy |= Approach(gCmpT, (gCompare || gCompareHold) ? 1.f : 0.f, dt, 16.f);
+    busy |= gShareSp.Step(gShare ? 1.f : 0.f, dt, 230.f, 24.f);
+    if (gNoteTarget == 1 && GetTickCount() > gNoteUntil) gNoteTarget = 0;
+    busy |= Approach(gNoteT, (float)gNoteTarget, dt, gNoteTarget ? 14.f : 9.f);
+    if (gFocus >= 0) { gCaretT += dt; busy = true; }
+    if (gAnim) {
+        gPageClock += dt; if (gPageClock < 1.4f) busy = true;
+        gTabClock += dt; if (gTabClock < 0.5f) busy = true;
+        gIntroT += dt; if (gIntroT < 1.6f) busy = true;
+    } else gPageClock = gTabClock = gIntroT = 10.f;
+    if (gRipT < 1.f) { gRipT = gAnim ? std::min(1.f, gRipT + dt * 1.7f) : 1.f; busy = true; }
+
+    // compact <-> full transition (fade out, resize, fade in)
+    if (gWantCompact != gCompact) {
+        busy = true;
+        if (gAnim) Approach(gModeT, 0.f, dt, 24.f); else gModeT = 0.f;
+        if (gModeT < 0.03f) { gCompact = gWantCompact; gModeT = 0.f; gHot = -1; gPageClock = 0.f; gIntroT = 0.f; ApplyWindowSize(); }
+    } else busy |= Approach(gModeT, 1.f, dt, 9.f);
+
+    // parallax depth + particles + card hover
+    {
+        float tx = 0.f, ty = 0.f;
+        if (gParallax && gAnim && gMX > -100 && !gSettings && !gShare && gDrag < 0) {
+            tx = -(gMX - LWd() / 2) / (LWd() / 2) * 5.f; ty = -(gMY - LHt() / 2) / (LHt() / 2) * 4.f;
+        }
+        if (gDrag < 0) { busy |= Approach(gParOX, tx, dt, 5.f); busy |= Approach(gParOY, ty, dt, 5.f); }
+        if (gAmbient && gAnim)
+            for (auto& p : PT) { p.y -= p.vy * dt; p.x += sinf(gTime * p.f + p.ph) * 5.f * dt; if (p.y < -8.f) { p.y = H + 8.f; p.x = Rnd() * W; } }
+        int pg = gCompact ? PG_COMPACT : gPage;
+        for (int c = 0; c < (int)CARDS.size() && c < (int)gCardHov.size(); c++) {
+            if (CARDS[c].page != pg) { gCardHov[c] = 0.f; continue; }
+            const RF& r = CARDS[c].r; float mx = gMX - gParOX, my = gMY - gParOY;
+            bool in = !gSettings && !gShare && mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+            busy |= Approach(gCardHov[c], in ? 1.f : 0.f, dt, 10.f);
+        }
+    }
+
+    // live hover preview on Looks
+    int lh = -1;
+    if (gHoverPrev && !gSettings && gHot >= 0 && IT[gHot].arg < NLOOKS && GetForegroundWindow() == hWnd &&
+        ((!gCompact && gPage == 3 && IT[gHot].t == T_LOOK) || (gCompact && IT[gHot].t == T_LOOKCHIP))) lh = IT[gHot].arg;
+    if (lh != gLookHoverIdx) {
+        gLookHoverIdx = lh; gLookHoverTick = GetTickCount();
+        if (lh < 0) gPreviewLook = -1; else if (gPreviewLook >= 0) gPreviewLook = lh;
+    } else if (lh >= 0 && gPreviewLook != lh && GetTickCount() - gLookHoverTick > 220) gPreviewLook = lh;
+
+    bool setVis = gSettings || gSetSp.x > 0.003f;
+    for (int i = 0; i < (int)IT.size(); i++) {
+        Item& it = IT[i];
+        bool vis = gCompact ? it.page == PG_COMPACT : (it.page == gPage || it.page == PG_GLOBAL || (setVis && it.page >= PG_S0 && it.page <= PG_SC));
+        if (it.page == PG_SHARE) vis = gShare || gShareSp.x > 0.003f;
+        if (!vis) continue;
+        bool hot = (gHot == i) && Eligible(it);
+        busy |= Approach(it.hov, hot ? 1.f : 0.f, dt, 18.f);
+        busy |= Approach(it.prs, (gDown == i) ? 1.f : 0.f, dt, gDown == i ? 30.f : 9.f);
+        busy |= Approach(it.flash, 0.f, dt, 4.f);
+        if (it.t == T_SLIDER) {
+            float tgt = (float)it.get();
+            if (!it.init || gDrag == i) { it.vis = tgt; it.init = true; }
+            else busy |= Approach(it.vis, tgt, dt, 16.f);
+        } else if (it.t == T_TOGGLE) {
+            float tgt = it.get() ? 1.f : 0.f;
+            if (!it.init) { it.sp.x = tgt; it.init = true; }
+            busy |= it.sp.Step(tgt, dt, 420.f, 24.f);
+        } else if (it.t == T_NAV) busy |= Approach(it.vis, gPage == it.arg ? 1.f : 0.f, dt, 12.f);
+        else if (it.t == T_FIELD) busy |= Approach(it.vis, gFocus == it.arg ? 1.f : 0.f, dt, 14.f);
+        else if (it.t == T_MON || it.t == T_MONCHIP) {
+            float tgt = MaskOn(gMonMask, it.arg) ? 1.f : 0.f;
+            if (!it.init) { it.vis = tgt; it.init = true; }
+            busy |= Approach(it.vis, tgt, dt, 12.f);
+        }
+    }
+    if (gCap >= 0 || gPreviewLook >= 0) busy = true;
+    gBusy = busy;
+    if (gShowTarget == 0 && gShowT < 0.02f && IsWindowVisible(hWnd) && !IsIconic(hWnd)) ShowWindow(hWnd, SW_HIDE);
+    UpdateEdits();
+}
+
+// ================================================================== actions
+static void SliderFromX(Item& it, float x) {
+    if (it.page <= 4 || it.page == PG_COMPACT) x -= gParOX;
+    float x0 = it.r.x + 7, x1 = it.r.x + it.r.w - 7;
+    float t = Clamp01((x - x0) / std::max(1.f, x1 - x0));
+    int v = it.mn + (int)(t * (it.mx - it.mn) + 0.5f);
+    if (v != it.get()) it.set(v);
+    Kick();
+}
+static std::wstring ForegroundTitle() {           // reads only the title text; never opens the game process
+    HWND f = GetForegroundWindow(); if (!f) return L"";
+    wchar_t t[256] = {}; GetWindowTextW(f, t, 256);
+    std::wstring r = t; for (auto& c : r) c = (wchar_t)towlower(c);
+    return r;
+}
+static void AutoSwitch() {
+    static std::wstring last;
+    std::wstring e = ForegroundTitle();
+    if (e.empty() || e == last) return;
+    last = e;
+    if (e.find(L"vitality") != std::wstring::npos) return;
+    int target = 0;
+    for (size_t i = 0; i < P.size(); i++) {
+        std::wstring pe = P[i].title; for (auto& c : pe) c = (wchar_t)towlower(c);
+        if (!pe.empty() && e.find(pe) != std::wstring::npos) { target = (int)i; break; }
+    }
+    if (target != cur) { SelectProfile(target); ShowToast(L"AUTO PROFILE", P[cur].name, -1.f); }
+}
+static void TrayInit() {
+    memset(&nid, 0, sizeof nid);
+    nid.cbSize = sizeof nid; nid.hWnd = hWnd; nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_APP + 1;
+    nid.hIcon = gIconSm ? gIconSm : (gIcon ? gIcon : LoadIconW(nullptr, IDI_APPLICATION));
+    wcscpy_s(nid.szTip, L"Vitality");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+static int FirstActiveGpu() {
+    for (int d = 0; d < (int)NV.size() && d < 4; d++) if (MaskOn(gMonMask, NV[d].mon)) return d;
+    return NV.empty() ? -1 : 0;
+}
+static void NudgeVibrance(int pct) {
+    PushUndo(true);
+    for (size_t d = 0; d < NV.size() && d < 4; d++) {
+        if (!MaskOn(gMonMask, NV[d].mon)) continue;
+        int span = NV[d].mx - NV[d].mn;
+        P[cur].nv[d] = std::max(NV[d].mn, std::min(NV[d].mx, VibLevel((int)d) + span * pct / 100));
+    }
+    Kick();
+}
+static void NudgeSaturation(int d) {
+    if (!gMagOk) return;
+    PushUndo(true);
+    P[cur].m[0] = std::max(MMIN[0], std::min(MMAX[0], P[cur].m[0] + d));
+    P[cur].magOn = 1; Kick();
+}
+
+// ================================================================== floating layers (per-pixel alpha, Direct2D)
+typedef HRESULT (WINAPI *PFN_GDFM)(HMONITOR, int, UINT*, UINT*);
+static PFN_GDFM pGetDpiForMonitor = nullptr;
+static float MonScale(HMONITOR hm) {
+    UINT x = 96, y = 96;
+    if (pGetDpiForMonitor && SUCCEEDED(pGetDpiForMonitor(hm, 0, &x, &y))) return x / 96.f;
+    HDC dc = GetDC(nullptr); int d = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(nullptr, dc); return d / 96.f;
+}
+struct Layer {
+    HWND h = nullptr; float lw = 0, lh = 0, s = 0; int pw = 0, ph = 0;
+    HDC mem = nullptr; HBITMAP bmp = nullptr, old = nullptr; ID2D1DCRenderTarget* dcrt = nullptr; Ctx ctx;
+    void Free() {
+        ReleaseCtx(ctx); SafeRelease(dcrt);
+        if (mem) { SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); mem = nullptr; bmp = nullptr; }
+    }
+    void Ensure(float scale) {
+        if (dcrt && fabsf(scale - s) < 0.01f) return;
+        Free(); s = scale; pw = (int)ceilf(lw * s); ph = (int)ceilf(lh * s);
+        HDC sdc = GetDC(nullptr); mem = CreateCompatibleDC(sdc);
+        BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = pw; bi.bmiHeader.biHeight = -ph;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr; bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        old = (HBITMAP)SelectObject(mem, bmp); ReleaseDC(nullptr, sdc);
+        D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f * s, 96.f * s);
+        if (FAILED(gD2D->CreateDCRenderTarget(&p, &dcrt))) { dcrt = nullptr; return; }
+        RECT rc = { 0, 0, pw, ph }; dcrt->BindDC(mem, &rc);
+        dcrt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        ctx.rt = dcrt; CreateCtxRes(ctx);
+    }
+    bool Begin() {
+        if (!dcrt) return false;
+        C = &ctx; gA = 1.f;
+        dcrt->BeginDraw(); dcrt->SetTransform(D2D1::Matrix3x2F::Identity()); dcrt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        return true;
+    }
+    void End(POINT* dst, float alpha) {
+        HRESULT hr = dcrt->EndDraw();
+        if (hr == D2DERR_RECREATE_TARGET) { float sc = s; Free(); s = 0; Ensure(sc); return; }
+        Present(dst, alpha);
+    }
+    void Present(POINT* dst, float alpha) {
+        POINT src = { 0, 0 }; SIZE sz = { pw, ph };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, (BYTE)(Clamp01(alpha) * 255.f), AC_SRC_ALPHA };
+        UpdateLayeredWindow(h, nullptr, dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+    }
+};
+static Layer LT;
+static std::vector<Layer> LI;                                  // identify, one per screen
+static const float TW = 340, TH = 110, IW = 380, IH = 270;
+static float gToastT = 0.f; static int gToastTarget = 0; static DWORD gToastUntil = 0; static bool gToastDirty = false;
+static std::wstring gToastTitle, gToastValue; static float gToastFrac = -1.f;
+static float gIdentT = 0.f; static int gIdentTarget = 0; static DWORD gIdentUntil = 0;
+static bool gFS = false;
+static HINSTANCE gInst;
+
+static bool IsFullscreenForeground() {
+    HWND f = GetForegroundWindow();
+    if (!f || f == hWnd || f == GetDesktopWindow() || f == GetShellWindow()) return false;
+    wchar_t cls[64] = {}; GetClassNameW(f, cls, 64);
+    if (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman")) return false;
+    RECT r; if (!GetWindowRect(f, &r)) return false;
+    MONITORINFO mi; mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(MonitorFromWindow(f, MONITOR_DEFAULTTONEAREST), &mi)) return false;
+    return r.left <= mi.rcMonitor.left && r.top <= mi.rcMonitor.top && r.right >= mi.rcMonitor.right && r.bottom >= mi.rcMonitor.bottom;
+}
+static void ShowToast(const std::wstring& t, const std::wstring& v, float frac) {
+    if (GetForegroundWindow() == hWnd && IsWindowVisible(hWnd) && !IsIconic(hWnd)) {
+        gNoteTitle = t; gNoteValue = v; gNoteTarget = 1; gNoteUntil = GetTickCount() + 1700; Kick();
+        return;
+    }
+    if (!gToasts || !LT.h || (gHideFS && gFS)) return;
+    gToastTitle = t; gToastValue = v; gToastFrac = frac;
+    gToastTarget = 1; gToastUntil = GetTickCount() + 1500; gToastDirty = true;
+}
+static void LayerShadow(float x, float y, float w, float h, float r) {
+    for (int i = 8; i >= 1; --i) FillRR(x - i, y - i + 5, w + i * 2, h + i * 2, r + i, D2D1::ColorF(0, 0, 0, 0.035f));
+}
+static void RenderToast() {
+    const float x = 18, y = 18, w = TW - 36, h = TH - 36;
+    LayerShadow(x, y, w, h, 14);
+    GlowRR(x, y, w, h, 14, 0.4f);
+    FillRR(x, y, w, h, 14, D2D1::ColorF(0.025f, 0.025f, 0.025f, 0.94f));
+    StrokeRR(x, y, w, h, 14, Wa(0.2f));
+    Tracked(gToastTitle, x + 18, y + 13, 10.f, 1, Cc(160, 160, 160), 2.2f);
+    Txt(gToastValue, x + 120, y + 9, w - 138, 24, 15, 1, Cc(255, 255, 255), 2);
+    if (gToastFrac >= 0.f) {
+        float f = Clamp01(gToastFrac), bx = x + 18, bw = w - 36, by = y + 40;
+        FillRR(bx, by - 1, bw, 2, 1, Cc(50, 50, 50));
+        FillRR(bx, by - 1, bw * f, 2, 1, Cc(255, 255, 255));
+        GlowCircle(bx + bw * f, by, 4, 0.8f);
+        Circle(bx + bw * f, by, 4, Cc(255, 255, 255));
+    }
+    Txt(L"PROFILE  \u00B7  " + P[cur].name, x + 18, y + h - 22, w - 36, 14, 10.5f, 0, Cc(120, 120, 120));
+}
+static int WVibGet() {
+    int d = FirstActiveGpu(); if (d < 0) return 0;
+    return (int)lroundf((VibLevel(d) - NV[d].neutral) * 100.f / std::max(1, NV[d].mx - NV[d].neutral));
+}
+static void WVibSet(int b) {
+    for (size_t i = 0; i < NV.size() && i < 4; i++)
+        if (MaskOn(gMonMask, NV[i].mon)) P[cur].nv[i] = NV[i].neutral + (int)lroundf((NV[i].mx - NV[i].neutral) * b / 100.f);
+}
+static void RenderIdentify(int i, float e) {
+    const Mon& m = MON[i];
+    bool sel = MaskOn(gMonMask, i);
+    const float x = 20, y = 20, w = IW - 40, h = IH - 40;
+    LayerShadow(x, y, w, h, 22);
+    GlowRR(x, y, w, h, 22, 0.6f);
+    FillRR(x, y, w, h, 22, D2D1::ColorF(0.02f, 0.02f, 0.02f, 0.93f));
+    StrokeRR(x, y, w, h, 22, Wa(sel ? 0.45f : 0.15f));
+    float s = 0.6f + 0.4f * EaseBack(e);
+    {
+        XF xf(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(IW / 2, 110)));
+        float gl = gGlow / 100.f;
+        for (int k = 0; k < 8; k++) { float a = k * 0.785398f; Txt(std::to_wstring(m.num), x + cosf(a) * 2.5f, 40 + sinf(a) * 2.5f, w, 130, 110, 2, Wa(0.06f * gl * (sel ? 1.f : 0.4f)), 1); }
+        Txt(std::to_wstring(m.num), x, 40, w, 130, 110, 2, sel ? Cc(255, 255, 255) : Cc(120, 120, 120), 1);
+    }
+    Txt(m.name, x, 170, w, 22, 15, 1, Cc(255, 255, 255), 1);
+    Txt(std::to_wstring(m.rc.right - m.rc.left) + L" \u00D7 " + std::to_wstring(m.rc.bottom - m.rc.top) + (m.hz > 1 ? L"  \u00B7  " + std::to_wstring(m.hz) + L" Hz" : L""),
+        x, 192, w, 18, 11, 0, Cc(140, 140, 140), 1);
+    float pw = 96, px = (IW - pw) / 2, py = 214;
+    if (sel) { FillRR(px, py, pw, 20, 10, Cc(255, 255, 255)); TrackedC(L"SELECTED", px, py, pw, 20, 9, 3, Cc(0, 0, 0), 1.4f); }
+    else { StrokeRR(px, py, pw, 20, 10, Cc(90, 90, 90)); TrackedC(L"EXCLUDED", px, py, pw, 20, 9, 3, Cc(120, 120, 120), 1.4f); }
+}
+static void Identify() {
+    if (LI.size() != MON.size()) {
+        for (auto& l : LI) { l.Free(); if (l.h) DestroyWindow(l.h); }
+        LI.clear(); LI.resize(MON.size());
+        for (size_t i = 0; i < MON.size(); i++) {
+            LI[i].lw = IW; LI[i].lh = IH;
+            LI[i].h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
+        }
+    }
+    gIdentTarget = 1; gIdentUntil = GetTickCount() + 2400;
+}
+static LRESULT CALLBACK LayerProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_DPICHANGED) return 0;
+    return DefWindowProcW(h, m, w, l);
+}
+static bool UpdateFloat(float dt) {
+    bool busy = false;
+    if (LT.h) {
+        if (gToastTarget == 1 && (GetTickCount() > gToastUntil || (gHideFS && gFS))) gToastTarget = 0;
+        bool mv = Approach(gToastT, (float)gToastTarget, dt, 12.f);
+        busy |= mv;
+        if (gToastT > 0.003f) {
+            if (mv || gToastDirty || !IsWindowVisible(LT.h)) {
+                static HMONITOR thm = nullptr;
+                if (gToastDirty || !thm) thm = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+                float ps = LT.s; LT.Ensure(MonScale(thm));
+                if ((gToastDirty || ps != LT.s) && LT.Begin()) { RenderToast(); if (LT.dcrt->EndDraw() == D2DERR_RECREATE_TARGET) { float sc = LT.s; LT.Free(); LT.s = 0; LT.Ensure(sc); } }
+                if (LT.dcrt) {
+                    MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(thm, &mi);
+                    float e = Ease(gToastT);
+                    POINT dst = { mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - LT.pw) / 2, mi.rcWork.top + (int)((10.f - (1.f - e) * 20.f) * LT.s) };
+                    LT.Present(&dst, e);
+                    if (!IsWindowVisible(LT.h)) ShowWindow(LT.h, SW_SHOWNOACTIVATE);
+                }
+                gToastDirty = false;
+            }
+        } else if (IsWindowVisible(LT.h)) ShowWindow(LT.h, SW_HIDE);
+    }
+    if (!LI.empty()) {
+        if (gIdentTarget == 1 && GetTickCount() > gIdentUntil) gIdentTarget = 0;
+        bool mv = Approach(gIdentT, (float)gIdentTarget, dt, 8.f);
+        busy |= mv || gIdentTarget == 1;
+        for (size_t i = 0; i < LI.size() && i < MON.size(); i++) {
+            Layer& L = LI[i];
+            if (gIdentT > 0.003f) {
+                HMONITOR hm = MonitorFromRect(&MON[i].rc, MONITOR_DEFAULTTONEAREST);
+                L.Ensure(MonScale(hm));
+                if (L.Begin()) {
+                    RenderIdentify((int)i, gIdentT);
+                    const RECT& rc = MON[i].rc;
+                    POINT dst = { (rc.left + rc.right - L.pw) / 2, (rc.top + rc.bottom - L.ph) / 2 };
+                    L.End(&dst, Ease(gIdentT));
+                    if (!IsWindowVisible(L.h)) ShowWindow(L.h, SW_SHOWNOACTIVATE);
+                }
+            } else if (IsWindowVisible(L.h)) ShowWindow(L.h, SW_HIDE);
+        }
+    }
+    return busy;
+}
+static HICON MakeIcon(int sz) {
+    HDC sdc = GetDC(nullptr); HDC mem = CreateCompatibleDC(sdc);
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = sz; bi.bmiHeader.biHeight = -sz;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr; HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+    if (!bmp) { DeleteDC(mem); return nullptr; }
+    HBITMAP old = (HBITMAP)SelectObject(mem, bmp);
+    D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+    ID2D1DCRenderTarget* rt = nullptr;
+    if (SUCCEEDED(gD2D->CreateDCRenderTarget(&p, &rt))) {
+        RECT rc = { 0, 0, sz, sz }; rt->BindDC(mem, &rc);
+        Ctx cx; cx.rt = rt; CreateCtxRes(cx);
+        Ctx* sv = C; float sA = gA; C = &cx; gA = 1.f;
+        rt->BeginDraw(); rt->Clear(D2D1::ColorF(0, 0, 0, 0));
+        float s = (float)sz, m = s * 0.03f, rr = s * 0.25f;
+        FillRR(m, m, s - 2 * m, s - 2 * m, rr, D2D1::ColorF(0.05f, 0.05f, 0.055f, 1));
+        Radial(s * 0.5f, s * 0.38f, s * 0.6f, 0.12f);
+        StrokeRR(m, m, s - 2 * m, s - 2 * m, rr, Wa(0.24f), std::max(1.f, s / 48.f));
+        if (sz >= 28) MarkIcon(s * 0.15f, s * 0.15f, s * 0.7f, false, true);
+        else MarkIcon(s * 0.08f, s * 0.08f, s * 0.84f, false, false);
+        rt->EndDraw();
+        C = sv; gA = sA; ReleaseCtx(cx); rt->Release();
+    }
+    DWORD* px = (DWORD*)bits;                                   // icons want straight alpha
+    for (int i = 0; i < sz * sz; i++) {
+        DWORD v = px[i]; BYTE a = (BYTE)(v >> 24);
+        if (a == 0 || a == 255) continue;
+        unsigned ua = a, ur = (unsigned)((v >> 16) & 255u), ug = (unsigned)((v >> 8) & 255u), ub = (unsigned)(v & 255u);
+        BYTE r = (BYTE)std::min(255u, ur * 255u / ua), g = (BYTE)std::min(255u, ug * 255u / ua), b = (BYTE)std::min(255u, ub * 255u / ua);
+        px[i] = ((DWORD)a << 24) | ((DWORD)r << 16) | ((DWORD)g << 8) | b;
+    }
+    SelectObject(mem, old); DeleteDC(mem);
+    HBITMAP mask = CreateBitmap(sz, sz, 1, 1, nullptr);
+    ICONINFO ii; memset(&ii, 0, sizeof ii); ii.fIcon = TRUE; ii.hbmColor = bmp; ii.hbmMask = mask;
+    HICON ic = CreateIconIndirect(&ii);
+    DeleteObject(bmp); DeleteObject(mask);
+    return ic;
+}
+
+// ================================================================== main window
+static int gPW, gPH;
+static float FitScale(HMONITOR hm) {
+    float s = MonScale(hm);
+    MONITORINFO mi; mi.cbSize = sizeof mi;
+    if (GetMonitorInfoW(hm, &mi)) {
+        s = std::min(s, (mi.rcWork.right - mi.rcWork.left - 24) / LWd());
+        s = std::min(s, (mi.rcWork.bottom - mi.rcWork.top - 24) / LHt());
+    }
+    return std::max(0.5f, s);
+}
+static void ReleaseSwap() {
+    ReleaseCtx(gMainCtx);
+    if (gDC) gDC->SetTarget(nullptr);
+    SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev);
+    if (gSwapWait) { CloseHandle(gSwapWait); gSwapWait = nullptr; }
+    SafeRelease(gSwap); SafeRelease(gD3D);
+    gUseSwap = false;
+}
+static bool CreateSwapTarget() {
+    IDXGISurface* surf = nullptr;
+    if (FAILED(gSwap->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surf))) return false;
+    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f * gS, 96.f * gS);
+    HRESULT hr = gDC->CreateBitmapFromDxgiSurface(surf, &bp, &gTarget);
+    surf->Release();
+    if (FAILED(hr)) return false;
+    gDC->SetTarget(gTarget); gDC->SetDpi(96.f * gS, 96.f * gS);
+    return true;
+}
+static bool CreateSwapChainRT() {
+    if (!gD2D1) return false;
+    UINT fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
+    if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv + 1, 3, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
+    if (FAILED(hr)) return false;
+    IDXGIDevice1* dx = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
+    hr = gD3D->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx);
+    if (SUCCEEDED(hr)) hr = dx->GetAdapter(&ad);
+    if (SUCCEEDED(hr)) hr = ad->GetParent(__uuidof(IDXGIFactory2), (void**)&fac);
+    RECT rc; GetClientRect(hWnd, &rc);
+    DXGI_SWAP_CHAIN_DESC1 d; memset(&d, 0, sizeof d);
+    d.Width = (UINT)std::max(1L, rc.right); d.Height = (UINT)std::max(1L, rc.bottom); d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2;
+    d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    if (SUCCEEDED(hr)) {
+        hr = fac->CreateSwapChainForHwnd(gD3D, hWnd, &d, nullptr, nullptr, &gSwap);
+        if (FAILED(hr)) { d.Flags = 0; hr = fac->CreateSwapChainForHwnd(gD3D, hWnd, &d, nullptr, nullptr, &gSwap); }
+        if (SUCCEEDED(hr)) fac->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
+    }
+    if (SUCCEEDED(hr) && d.Flags) {
+        IDXGISwapChain2* s2 = nullptr;
+        if (SUCCEEDED(gSwap->QueryInterface(__uuidof(IDXGISwapChain2), (void**)&s2))) { s2->SetMaximumFrameLatency(1); gSwapWait = s2->GetFrameLatencyWaitableObject(); s2->Release(); }
+    }
+    if (SUCCEEDED(hr)) hr = gD2D1->CreateDevice(dx, &gD2DDev);
+    if (SUCCEEDED(hr)) hr = gD2DDev->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &gDC);
+    SafeRelease(dx); SafeRelease(ad); SafeRelease(fac);
+    if (FAILED(hr) || !CreateSwapTarget()) { ReleaseSwap(); return false; }
+    gDC->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    gMainCtx.rt = gDC; CreateCtxRes(gMainCtx);
+    gUseSwap = true;
+    return true;
+}
+static void ResizeMain(int w, int h) {
+    if (w <= 0 || h <= 0) return;
+    if (gUseSwap && gSwap) {
+        gDC->SetTarget(nullptr); SafeRelease(gTarget);
+        HRESULT hr = gSwap->ResizeBuffers(0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, gSwapWait ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
+        if (FAILED(hr) || !CreateSwapTarget()) ReleaseSwap();
+    } else if (gHwndRT) { gHwndRT->SetDpi(96.f * gS, 96.f * gS); gHwndRT->Resize(D2D1::SizeU(w, h)); }
+    Kick();
+}
+static bool CreateMainRT() {
+    if (gSwap && !gUseSwap) ReleaseSwap();
+    if (CreateSwapChainRT()) return true;
+    RECT rc; GetClientRect(hWnd, &rc);
+    D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f * gS, 96.f * gS);
+    D2D1_HWND_RENDER_TARGET_PROPERTIES hp = D2D1::HwndRenderTargetProperties(hWnd, D2D1::SizeU(std::max(1L, rc.right), std::max(1L, rc.bottom)), D2D1_PRESENT_OPTIONS_NONE);
+    if (FAILED(gD2D->CreateHwndRenderTarget(&p, &hp, &gHwndRT))) { gHwndRT = nullptr; return false; }
+    gHwndRT->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    gMainCtx.rt = gHwndRT; CreateCtxRes(gMainCtx);
+    return true;
+}
+static void ApplyWindowSize() {
+    RECT r; GetWindowRect(hWnd, &r);
+    int cxp = (r.left + r.right) / 2, cyp = (r.top + r.bottom) / 2;
+    HMONITOR hm = MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST);
+    gS = FitScale(hm);
+    gPW = (int)(LWd() * gS + 0.5f); gPH = (int)(LHt() * gS + 0.5f);
+    MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(hm, &mi);
+    int x = std::max((int)mi.rcWork.left, std::min((int)mi.rcWork.right - gPW, cxp - gPW / 2));
+    int y = std::max((int)mi.rcWork.top, std::min((int)mi.rcWork.bottom - gPH, cyp - gPH / 2));
+    SetWindowPos(hWnd, nullptr, x, y, gPW, gPH, SWP_NOZORDER | SWP_NOACTIVATE);
+    ResizeMain(gPW, gPH);
+}
+static void ToggleCompact() {
+    if (gSettings) CloseSettings();
+    gShare = false; Unfocus();
+    gWantCompact = !gWantCompact; SaveIni(); Kick();
+}
+static void BeginSliderDrag(int i, float x) {
+    if (IT[i].prof) PushUndo(false);
+    gDrag = i; SetCapture(hWnd); SliderFromX(IT[i], x);
+}
+
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE: {
+        hWnd = h;
+        BuildUI();
+        DragAcceptFiles(h, TRUE);
+        RegAll(); TrayInit();
+        SetTimer(h, 1, 250, nullptr);
+        return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); gDirty = true; return 0; }
+    case WM_SIZE: if (w != SIZE_MINIMIZED) ResizeMain(LOWORD(l), HIWORD(l)); return 0;
+    case WM_DPICHANGED: {
+        RECT* sr = (RECT*)l;
+        gS = FitScale(MonitorFromRect(sr, MONITOR_DEFAULTTONEAREST));
+        gPW = (int)(LWd() * gS + 0.5f); gPH = (int)(LHt() * gS + 0.5f);
+        SetWindowPos(h, nullptr, sr->left, sr->top, gPW, gPH, SWP_NOZORDER | SWP_NOACTIVATE);
+        ResizeMain(gPW, gPH);
+        return 0;
+    }
+    case WM_NCHITTEST: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
+        float x = pt.x / gS, y = pt.y / gS;
+        float hh = gCompact ? 56.f : HDR;
+        if (y >= 0 && y < hh && !gSettings) {
+            for (auto& it : IT) if (it.page == (gCompact ? PG_COMPACT : PG_GLOBAL) && (it.t == T_ICON || it.t == T_TOGGLE || it.t == T_HOLD) &&
+                x >= it.r.x && x <= it.r.x + it.r.w && y >= it.r.y && y <= it.r.y + it.r.h) return HTCLIENT;
+            return HTCAPTION;
+        }
+        return HTCLIENT;
+    }
+    case WM_LBUTTONDOWN: {
+        if (GetFocus() != h) SetFocus(h);
+        float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
+        if (gShare) {
+            bool inPanel = x >= SHX && x <= SHX + SHW && y >= SHY && y <= SHY + SHH;
+            if (!inPanel && HitTest(x, y) < 0) { CloseShare(); return 0; }
+        }
+        {
+            int fi = HitTest(x, y);
+            if (fi >= 0 && IT[fi].t == T_FIELD) {
+                const Item& it = IT[fi];
+                gFocus = it.arg; gSelAll = false; gCaretT = 0.f;
+                std::wstring& fs = *FieldStr(it.arg);
+                gCaret = (int)fs.size();
+                if (!fs.empty()) {
+                    IDWriteTextLayout* lay = Lay(fs, 13, 0, 2000, it.r.h, 0, 2, 0);
+                    BOOL tr = FALSE, ins = FALSE; DWRITE_HIT_TEST_METRICS hm;
+                    if (lay && SUCCEEDED(lay->HitTestPoint(x - gParOX - (it.r.x + 11), y - gParOY - it.r.y, &tr, &ins, &hm))) gCaret = (int)hm.textPosition + (tr ? 1 : 0);
+                }
+                Kick(); return 0;
+            }
+            Unfocus();
+        }
+        if (gSettings) {
+            bool inPanel = x >= SPX && x <= SPX + SPW && y >= SPY && y <= SPY + SPH;
+            if (!inPanel && HitTest(x, y) < 0) { CloseSettings(); return 0; }
+        }
+        int i = HitTest(x, y);
+        if (i < 0) return 0;
+        Item& it = IT[i]; gDown = i;
+        if (it.t == T_SLIDER) BeginSliderDrag(i, x);
+        else if (it.t == T_TOGGLE) { if (it.prof) PushUndo(false); it.set(it.get() ? 0 : 1); }
+        else if (it.t == T_HOLD) { gCompareHold = true; SetCapture(h); }
+        else if (it.click) {
+            if (it.t != T_ICON) {
+                bool par = it.page <= 4 || (it.page == PG_COMPACT && it.r.y >= 56);
+                gRipX = it.r.x + (par ? gParOX : 0.f); gRipY = it.r.y + (par ? gParOY : 0.f); gRipW = it.r.w; gRipH = it.r.h; gRipPX = x; gRipPY = y; gRipT = 0.f;
+            }
+            if (it.t == T_LOOK) it.flash = 1.f;
+            it.click();
+        }
+        Kick(); return 0;
+    }
+    case WM_LBUTTONDBLCLK: {
+        float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
+        int i = HitTest(x, y);
+        if (i >= 0 && IT[i].t == T_FIELD) { gFocus = IT[i].arg; gSelAll = true; gCaret = (int)FieldStr(gFocus)->size(); Kick(); return 0; }
+        if (i >= 0 && IT[i].t == T_SLIDER && IT[i].def != INT_MIN) { if (IT[i].prof) PushUndo(false); IT[i].set(IT[i].def); Kick(); return 0; }
+        return WndProc(h, WM_LBUTTONDOWN, w, l);
+    }
+    case WM_MOUSEWHEEL: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
+        int i = HitTest(pt.x / gS, pt.y / gS);
+        if (i >= 0 && IT[i].t == T_SLIDER) {
+            if (IT[i].prof) PushUndo(true);
+            int step = std::max(1, (IT[i].mx - IT[i].mn) / 100);
+            IT[i].set(std::max(IT[i].mn, std::min(IT[i].mx, IT[i].get() + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? step : -step))));
+            Kick();
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
+        gMX = x; gMY = y;
+        if (gDrag >= 0) { SliderFromX(IT[gDrag], x); return 0; }
+        int i = HitTest(x, y);
+        if (i != gHot) { gHot = i; TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 }; TrackMouseEvent(&t); }
+        Kick();
+        return 0;
+    }
+    case WM_MOUSELEAVE: gHot = -1; gMX = gMY = -999.f; Kick(); return 0;
+    case WM_LBUTTONUP:
+        if (gDrag >= 0 || gCompareHold) ReleaseCapture();
+        gDrag = -1; gCompareHold = false; gDown = -1; Kick(); return 0;
+    case WM_CAPTURECHANGED: if ((HWND)l != h) { gDrag = -1; gCompareHold = false; } return 0;
+    case WM_SETCURSOR:
+        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, gHot >= 0 ? (IT[gHot].t == T_FIELD ? IDC_IBEAM : IDC_HAND) : IDC_ARROW)); return TRUE; }
+        break;
+    case WM_KEYDOWN: case WM_SYSKEYDOWN: {
+        UINT vk = (UINT)w;
+        if (gCap >= 0) {
+            if (vk == VK_ESCAPE) { gCap = -1; RegAll(); Kick(); return 0; }
+            if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) return 0;
+            UINT mod = 0;
+            if (GetKeyState(VK_CONTROL) & 0x8000) mod |= MOD_CONTROL;
+            if (GetKeyState(VK_MENU) & 0x8000)    mod |= MOD_ALT;
+            if (GetKeyState(VK_SHIFT) & 0x8000)   mod |= MOD_SHIFT;
+            if ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) mod |= MOD_WIN;
+            if (!mod && !(vk >= VK_F1 && vk <= VK_F24)) return 0;
+            BINDS[gCap].mod = mod; BINDS[gCap].vk = vk; gCap = -1; RegAll(); SaveIni(); Kick();
+            return 0;
+        }
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (gFocus >= 0) {
+            std::wstring& fs = *FieldStr(gFocus);
+            gCaret = std::max(0, std::min(gCaret, (int)fs.size())); gCaretT = 0.f;
+            if (vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_TAB) { if (vk == VK_TAB && gFocus == 0) { gFocus = 1; gCaret = (int)P[cur].title.size(); gSelAll = false; } else Unfocus(); Kick(); return 0; }
+            if (vk == VK_LEFT)  { gSelAll = false; if (gCaret > 0) gCaret--; Kick(); return 0; }
+            if (vk == VK_RIGHT) { gSelAll = false; if (gCaret < (int)fs.size()) gCaret++; Kick(); return 0; }
+            if (vk == VK_HOME)  { gSelAll = false; gCaret = 0; Kick(); return 0; }
+            if (vk == VK_END)   { gSelAll = false; gCaret = (int)fs.size(); Kick(); return 0; }
+            if (vk == VK_DELETE) { if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; } else if (gCaret < (int)fs.size()) fs.erase((size_t)gCaret, 1); SaveIni(); Kick(); return 0; }
+            if (ctrl && vk == 'A') { gSelAll = true; gCaret = (int)fs.size(); Kick(); return 0; }
+            if (ctrl && vk == 'C') { SetClip(fs); return 0; }
+            if (ctrl && vk == 'V') {
+                std::wstring c = GetClip(); std::wstring t;
+                for (wchar_t ch : c) if (ch >= 32 && ch != 127) t += ch;
+                if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; }
+                t = t.substr(0, std::max<size_t>(0, 48 - std::min<size_t>(48, fs.size())));
+                fs.insert((size_t)gCaret, t); gCaret += (int)t.size(); SaveIni(); Kick(); return 0;
+            }
+            if (ctrl) return 0;
+            return 0;
+        }
+        if (vk == VK_ESCAPE && gShare) { CloseShare(); return 0; }
+        if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
+        if (ctrl && vk == 'Z' && !gShare) { DoUndoRedo(false); return 0; }
+        if (ctrl && (vk == 'Y' || (vk == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000)))) { DoUndoRedo(true); return 0; }
+        if (ctrl && vk >= '1' && vk <= '5' && !gSettings && !gCompact) { GoPage((int)(vk - '1')); return 0; }
+        break;
+    }
+    case WM_CHAR: case WM_SYSCHAR:
+        if (gCap >= 0) return 0;
+        if (gFocus >= 0 && m == WM_CHAR) {
+            std::wstring& fs = *FieldStr(gFocus);
+            wchar_t ch = (wchar_t)w;
+            gCaret = std::max(0, std::min(gCaret, (int)fs.size())); gCaretT = 0.f;
+            if (ch == 8) { if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; } else if (gCaret > 0) { fs.erase((size_t)gCaret - 1, 1); gCaret--; } }
+            else if (ch >= 32 && ch != 127) {
+                if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; }
+                if (fs.size() < 48) { fs.insert(fs.begin() + gCaret, ch); gCaret++; }
+            }
+            SaveIni(); Kick();
+            return 0;
+        }
+        break;
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)w; UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < n && i < 16; i++) { wchar_t f[MAX_PATH] = {}; if (DragQueryFileW(hd, i, f, MAX_PATH)) ImportFile(f); }
+        DragFinish(hd);
+        ShowMain();
+        return 0;
+    }
+    case WM_COPYDATA: {
+        const COPYDATASTRUCT* cd = (const COPYDATASTRUCT*)l;
+        if (cd && cd->dwData == 0x5654 && cd->cbData >= sizeof(wchar_t)) {
+            std::wstring p((const wchar_t*)cd->lpData, cd->cbData / sizeof(wchar_t));
+            while (!p.empty() && p.back() == 0) p.pop_back();
+            ImportFile(p); ShowMain();
+        }
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(w)) {
+        case 9001: ShowMain(); break;
+        case 9002: gEnabled = !gEnabled; Kick(); break;
+        case 9004: ToggleCompact(); break;
+        case 9005: Identify(); break;
+        case 9006: gCompare = !gCompare; Kick(); break;
+        case 9003: Quit(); break;
+        }
+        return 0;
+    case WM_HOTKEY:
+        switch (w) {
+        case 1: ToggleWindow(); break;
+        case 2: gEnabled = !gEnabled; Kick(); ShowToast(L"EFFECTS", gEnabled ? L"ON" : L"OFF", -1.f); break;
+        case 3: case 4: {
+            NudgeVibrance(w == 3 ? 5 : -5);
+            int d = FirstActiveGpu();
+            if (d >= 0) ShowToast(L"GPU VIBRANCE", VibText(d, VibLevel(d)), (float)(VibLevel(d) - NV[d].mn) / std::max(1, NV[d].mx - NV[d].mn));
+            break;
+        }
+        case 5: case 6:
+            NudgeSaturation(w == 5 ? 10 : -10);
+            if (gMagOk) ShowToast(L"SATURATION", F(L"%d%%", P[cur].m[0]), P[cur].m[0] / 300.f);
+            break;
+        case 7: case 8: SelectProfile(w == 7 ? cur + 1 : cur - 1); ShowToast(L"PROFILE", P[cur].name, -1.f); break;
+        case 9: ToggleCompact(); break;
+        case 10: gCompare = !gCompare; Kick(); ShowToast(L"COMPARE", gCompare ? L"ORIGINAL" : L"FILTERED", -1.f); break;
+        }
+        return 0;
+    case WM_TIMER: {
+        static int ms = 0; ms += 250;
+        if (gSaveDue && (int)(GetTickCount() - gSaveDue) >= 0) { gSaveDue = 0; WriteIniNow(); }
+        { bool fs = IsFullscreenForeground(); if (fs != gFS) { gFS = fs; gWDirty = true; } }
+        if (gAuto) AutoSwitch();
+        if (gKeep && gEnabled && ms >= gReapplyS * 1000) { ms = 0; if (gPostedOnce) PostState(gLastPosted, true); }
+        return 0;
+    }
+    case WM_DISPLAYCHANGE: if (gPostedOnce) PostState(gLastPosted, true); return 0;
+    case WM_APP + 1:
+        if (l == WM_LBUTTONDBLCLK) ShowMain();
+        else if (l == WM_RBUTTONUP) {
+            HMENU mn = CreatePopupMenu();
+            AppendMenuW(mn, MF_STRING, 9001, L"Show");
+            AppendMenuW(mn, MF_STRING | (gEnabled ? MF_CHECKED : 0), 9002, L"Effects");
+            AppendMenuW(mn, MF_STRING | (gCompare ? MF_CHECKED : 0), 9006, L"Compare (show original)");
+            AppendMenuW(mn, MF_STRING | (gWantCompact ? MF_CHECKED : 0), 9004, L"Compact mode");
+            AppendMenuW(mn, MF_STRING, 9005, L"Identify screens");
+            AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(mn, MF_STRING, 9003, L"Exit");
+            POINT pt; GetCursorPos(&pt); SetForegroundWindow(h);
+            TrackPopupMenu(mn, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+            DestroyMenu(mn);
+        }
+        return 0;
+    case WM_CLOSE: if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); return 0;
+    case WM_DESTROY:
+        PullTexts(); WriteIniNow();
+        EnterCriticalSection(&gCS); gQuit = true; LeaveCriticalSection(&gCS);
+        SetEvent(gEvt);
+        if (gWorker) WaitForSingleObject(gWorker, 3000);          // worker restores vibrance, gamma, color layer
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        UnregAll();
+        PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
+    gInst = hi;
+    std::wstring argFile;
+    {
+        int ac = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &ac);
+        for (int i = 1; av && i < ac; i++) { DWORD at = GetFileAttributesW(av[i]); if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) argFile = av[i]; }
+        if (av) LocalFree(av);
+    }
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Vitality.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND ex = FindWindowW(L"VitalityWnd", nullptr);
+        if (ex && !argFile.empty()) {
+            COPYDATASTRUCT cd; cd.dwData = 0x5654; cd.cbData = (DWORD)((argFile.size() + 1) * sizeof(wchar_t)); cd.lpData = (void*)argFile.c_str();
+            SendMessageW(ex, WM_COPYDATA, 0, (LPARAM)&cd);
+        } else if (ex) PostMessageW(ex, WM_COMMAND, 9001, 0);
+        return 0;
+    }
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    {
+        typedef BOOL (WINAPI *PFN_SPDAC)(HANDLE);
+        PFN_SPDAC spdac = (PFN_SPDAC)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+        if (!spdac || !spdac((HANDLE)(LONG_PTR)-4)) SetProcessDPIAware();
+        HMODULE shc = LoadLibraryW(L"shcore.dll");
+        if (shc) pGetDpiForMonitor = (PFN_GDFM)GetProcAddress(shc, "GetDpiForMonitor");
+    }
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D)) ||
+        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gDW))) {
+        MessageBoxW(nullptr, L"Direct2D is not available on this PC.", L"Vitality", MB_ICONERROR); return 1;
+    }
+    if (SUCCEEDED(gD2D->CreatePathGeometry(&gTri))) {
+        ID2D1GeometrySink* sk = nullptr;
+        if (SUCCEEDED(gTri->Open(&sk))) {
+            sk->BeginFigure(D2D1::Point2F(-5, 0), D2D1_FIGURE_BEGIN_FILLED);
+            sk->AddLine(D2D1::Point2F(5, 0)); sk->AddLine(D2D1::Point2F(0, 5.5f));
+            sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
+        }
+    }
+    gD2D->QueryInterface(__uuidof(ID2D1Factory1), (void**)&gD2D1);
+    gD2D->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &gRound);
+    {
+        IDWriteFontCollection* sys = nullptr;
+        if (SUCCEEDED(gDW->GetSystemFontCollection(&sys, FALSE)) && sys) {
+            UINT32 idx = 0; BOOL ex = FALSE;
+            if (SUCCEEDED(sys->FindFamilyName(L"Segoe UI Variable Display", &idx, &ex)) && ex) gFam = L"Segoe UI Variable Display";
+            sys->Release();
+        }
+    }
+
+    for (int i = 0; i < NB; i++) { DEF_MOD[i] = BINDS[i].mod; DEF_VK[i] = BINDS[i].vk; }
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    gIni = exe; gIni = gIni.substr(0, gIni.find_last_of(L"\\/") + 1) + L"vitality.ini";
+
+    InitMonitors(); InitNvapi(); InitAdl(); LoadMag();
+    InitializeCriticalSection(&gCS);
+    gEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    gWorkerReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    gWorker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+    if (gWorker) WaitForSingleObject(gWorkerReady, 3000);
+    LoadIni();
+    gStartup = GetStartup();
+    gNavSp.x = 100.f + gPage * 46.f; gTabSp.x = SPX + 30;
+
+    {
+        POINT o0 = { 0, 0 }; float ps = MonScale(MonitorFromPoint(o0, MONITOR_DEFAULTTOPRIMARY));
+        int big = std::max(32, (int)lroundf(32.f * ps)), sm = std::max(16, (int)lroundf(16.f * ps));
+        gIcon = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, big, big, 0);
+        gIconSm = (HICON)LoadImageW(hi, MAKEINTRESOURCEW(1), IMAGE_ICON, sm, sm, 0);
+        if (!gIcon) gIcon = MakeIcon(64);
+        if (!gIconSm) gIconSm = MakeIcon(sm);
+    }
+    srand(GetTickCount());
+    for (auto& p : PT) { p.x = Rnd() * W; p.y = Rnd() * H; p.vy = 5.f + Rnd() * 13.f; p.r = 0.6f + Rnd() * 1.5f; p.a = 0.05f + Rnd() * 0.16f; p.ph = Rnd() * 6.28f; p.f = 0.3f + Rnd() * 0.8f; }
+
+    WNDCLASSEXW wc; memset(&wc, 0, sizeof wc); wc.cbSize = sizeof wc;
+    wc.style = CS_DROPSHADOW | CS_DBLCLKS; wc.lpfnWndProc = WndProc; wc.hInstance = hi; wc.lpszClassName = L"VitalityWnd";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = nullptr;
+    wc.hIcon = gIcon ? gIcon : LoadIconW(nullptr, IDI_APPLICATION); wc.hIconSm = gIconSm ? gIconSm : wc.hIcon;
+    RegisterClassExW(&wc);
+    WNDCLASSW lc; memset(&lc, 0, sizeof lc);
+    lc.lpfnWndProc = LayerProc; lc.hInstance = hi; lc.lpszClassName = L"VitalityLayer"; lc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&lc);
+
+    POINT origin = { 0, 0 };
+    HMONITOR pm = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    gS = FitScale(pm);
+    MONITORINFO pmi; pmi.cbSize = sizeof pmi; GetMonitorInfoW(pm, &pmi);
+    RECT wa = pmi.rcWork;
+    gPW = (int)(LWd() * gS + 0.5f); gPH = (int)(LHt() * gS + 0.5f);
+    int x = wa.left + ((wa.right - wa.left) - gPW) / 2, y = wa.top + ((wa.bottom - wa.top) - gPH) / 2;
+    HWND win = CreateWindowExW(0, L"VitalityWnd", L"Vitality", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
+        x, y, gPW, gPH, nullptr, nullptr, hi, nullptr);
+    CreateMainRT();
+    for (int st = 0; st < 4; st++) { IDWriteTextLayout* l = Lay(L"Vitality 0123456789% Aa", 13, st, 400, 20, 0, 0, 0); if (l) { DWRITE_TEXT_METRICS mt; l->GetMetrics(&mt); } }
+    {   // render every page once off-screen so first visits are instant
+        bool c0 = gCompact;
+        gCompact = false;
+        for (int p = 0; p < 5; p++) { gPage = p; gPageT = 1.f; gPageClock = 10.f; RenderMain(); }
+        gSettings = true; gSetSp.x = 1.f;
+        for (int t = 0; t < 3; t++) { gSetTab = t; gTabClock = 10.f; RenderMain(); }
+        gSettings = false; gSetSp.x = 0.f; gSetTab = 0; gPage = 0; gPageT = 0.f;
+        gCompact = true; RenderMain();
+        gCompact = c0; gPageClock = 0.f; gIntroT = 0.f;
+    }
+
+    LT.lw = TW; LT.lh = TH;
+    LT.h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
+
+    HMODULE dw = LoadLibraryW(L"dwmapi.dll");
+    typedef HRESULT (WINAPI *PFN_Dwm)(HWND, DWORD, LPCVOID, DWORD);
+    typedef HRESULT (WINAPI *PFN_Flush)();
+    PFN_Dwm dwmSet = dw ? (PFN_Dwm)GetProcAddress(dw, "DwmSetWindowAttribute") : nullptr;
+    PFN_Flush dwmFlush = dw ? (PFN_Flush)GetProcAddress(dw, "DwmFlush") : nullptr;
+    if (dwmSet) { int round = 2; dwmSet(win, 33, &round, sizeof round); }
+
+    bool hidden = ((cmd && wcsstr(cmd, L"/min")) || gStartHidden) && argFile.empty();
+    if (!argFile.empty()) ImportFile(argFile);
+    if (hidden) { gShowTarget = 0; gShowT = 0.f; }
+    else { ShowWindow(win, SW_SHOW); SetForegroundWindow(win); }
+
+    LARGE_INTEGER fq, last, now; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&last);
+    MSG msg;
+    bool wantFrame = true;
+    for (;;) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) goto done;
+            TranslateMessage(&msg); DispatchMessageW(&msg);
+        }
+        bool vis = IsWindowVisible(win) && !IsIconic(win);
+        if (vis && wantFrame && gUseSwap && gSwapWait) {
+            WaitForSingleObjectEx(gSwapWait, 100, TRUE);        // paced exactly one frame per refresh
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) goto done;
+                TranslateMessage(&msg); DispatchMessageW(&msg);
+            }
+            vis = IsWindowVisible(win) && !IsIconic(win);
+        }
+        QueryPerformanceCounter(&now);
+        float dt = std::min(0.05f, (float)((double)(now.QuadPart - last.QuadPart) / (double)fq.QuadPart)); last = now;
+        gTime += dt;
+        bool liveBusy = UpdateLive(dt);
+        if (vis) Update(dt);
+        bool fbusy = UpdateFloat(dt);
+        bool ambient = vis && gAmbient && gAnim && GetForegroundWindow() == win;
+        bool rendered = false;
+        if (vis && (gDirty || gBusy || ambient || liveBusy)) {
+            if (!gHwndRT && !gUseSwap) CreateMainRT();
+            gDirty = false;
+            LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
+            RenderMain();
+            QueryPerformanceCounter(&t1);
+            rendered = true;
+            bool paced = gUseSwap && gSwapWait;
+            if (!paced && (double)(t1.QuadPart - t0.QuadPart) / (double)fq.QuadPart < 0.002) { if (dwmFlush) dwmFlush(); else Sleep(8); }
+        }
+        wantFrame = vis && (gDirty || gBusy || ambient || liveBusy);
+        if (!rendered) {
+            if (liveBusy || fbusy) { if (dwmFlush) dwmFlush(); else Sleep(8); }
+            else { WaitMessage(); QueryPerformanceCounter(&last); wantFrame = true; }
+        }
+    }
+done:
+    if (mtx) CloseHandle(mtx);
+    return 0;
+}

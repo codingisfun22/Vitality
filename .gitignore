@@ -1,0 +1,19 @@
+# Visual Studio
+.vs/
+x64/
+x86/
+Debug/
+Release/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+*.ipch
+*.pdb
+*.ilk
+*.obj
+*.exe
+
+# Runtime files
+vitality.ini
+vitality.ini.tmp
