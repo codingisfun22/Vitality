@@ -9,6 +9,9 @@
 //   2) Display gamma table, 11 controls, per selected monitor (any GPU, works in exclusive fullscreen)
 //   3) Color matrix layer, 13 controls (Windows Magnification; covers all screens; borderless/windowed)
 
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -770,7 +773,13 @@ static void LoadIni() {
         while (p < cs.size() && gCustom.size() < 24) {
             size_t e = cs.find(L';', p); if (e == std::wstring::npos) e = cs.size();
             int w = 0, h = 0, hz = 0;
-            if (swscanf(cs.substr(p, e - p).c_str(), L"%dx%d@%d", &w, &h, &hz) >= 2 && w >= 320 && h >= 240 && w <= 15360 && h <= 8640) gCustom.push_back({ w, h, std::max(0, hz) });
+            {   // "WIDTHxHEIGHT@HZ"
+                std::wstring item = cs.substr(p, e - p);
+                const wchar_t* q = item.c_str(); wchar_t* end = nullptr;
+                w = (int)wcstol(q, &end, 10);
+                if (end && *end == L'x') { h = (int)wcstol(end + 1, &end, 10); if (end && *end == L'@') hz = (int)wcstol(end + 1, &end, 10); }
+            }
+            if (w >= 320 && h >= 240 && w <= 15360 && h <= 8640) gCustom.push_back({ w, h, std::max(0, hz) });
             p = e + 1;
         }
     }
