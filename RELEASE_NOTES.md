@@ -2,7 +2,7 @@
 
 By **slep** · built with **Claude** by Anthropic
 
-Driver-level color for gamers: GPU vibrance per monitor (NVIDIA + AMD), display tone curves, a saturation layer up to 300%, live-preview looks (incl. Realistic and OLED), per-game profiles, shareable presets, compact mode and rebindable hotkeys.
+Driver-level color for gamers: GPU vibrance per monitor (NVIDIA + AMD), display tone curves, a saturation layer up to 300%, a Match screens wizard to make all your monitors look alike, live-preview looks (incl. Realistic and OLED), per-game profiles, shareable presets, compact mode and rebindable hotkeys.
 
 ## Download
 - **Vitality.exe** - run it, no installer. If SmartScreen appears: More info > Run anyway.

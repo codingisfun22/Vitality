@@ -342,8 +342,29 @@ static void ProfileF(const Profile& p, float* g, float* m) {
     for (int i = 0; i < NM; i++) m[i] = (float)p.m[i];
 }
 
+// ================================================================== per-screen matching (calibration)
+static const int MAXMON = 8, NCAL = 5;                          // warmth, tint, white level, gamma, black level
+static const wchar_t* CALN[NCAL] = { L"Warmth", L"Tint", L"White level", L"Gamma", L"Black level" };
+static const int CMIN[NCAL] = { -100, -100,  60,  70, -10 };
+static const int CMAX[NCAL] = {  100,  100, 100, 130,  15 };
+static const int CDEF[NCAL] = {    0,    0, 100, 100,   0 };
+static int gCal[MAXMON][NCAL]; static bool gCalOn = true;
+static void CalResetAll() { for (int i = 0; i < MAXMON; i++) for (int k = 0; k < NCAL; k++) gCal[i][k] = CDEF[k]; }
+static bool CalDefault(const float* c) { for (int k = 0; k < NCAL; k++) if (fabsf(c[k] - CDEF[k]) > 0.01f) return false; return true; }
+static float CalF(const float* c, int ch, float x) {
+    float t = c[0] / 100.f, ti = c[1] / 100.f;
+    float g[3] = { 1.f + 0.22f * t + 0.05f * ti, 1.f - 0.16f * ti, 1.f - 0.22f * t + 0.05f * ti };
+    float mx = std::max(g[0], std::max(g[1], g[2]));
+    float gain = g[ch] / mx * (c[2] / 100.f);
+    x = Clamp01(x);
+    x = powf(x, 100.f / std::max(10.f, c[3]));
+    float bl = c[4] / 100.f;
+    x = bl >= 0.f ? bl + (1.f - bl) * x : std::max(0.f, (x + bl) / (1.f + bl));
+    return Clamp01(x * gain);
+}
+
 // ================================================================== hardware worker thread
-struct AState { float g[NG]; float m[NM]; int magOn; int nv[4]; unsigned mask; };
+struct AState { float g[NG]; float m[NM]; int magOn; int nv[4]; unsigned mask; float cal[MAXMON][NCAL]; int calOn; };
 static CRITICAL_SECTION gCS;
 static HANDLE gEvt = nullptr, gWorkerReady = nullptr, gWorker = nullptr;
 static AState gPending; static bool gPendingForce = false, gQuit = false;
@@ -379,6 +400,8 @@ static DWORD WINAPI Worker(LPVOID) {
                 float g[NG]; for (int k = 0; k < NG; k++) g[k] = on ? s.g[k] : (float)GDEF[k];
                 for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(CurveF(g, c, v / 255.f) * 65535.f + 0.5f);
             }
+            if (en && s.calOn && i < MAXMON && !CalDefault(s.cal[i]))      // screen matching sits under every profile
+                for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(CalF(s.cal[i], c, r[c][v] / 65535.f) * 65535.f + 0.5f);
             if (!force && last[i].size() == 768 && !memcmp(last[i].data(), r, sizeof r)) continue;
             if (!dcs[i]) dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr);
             if (dcs[i] && !SetDeviceGammaRamp(dcs[i], r)) {
@@ -484,8 +507,10 @@ static void WriteIniNow() {
     WI(L"App", L"Smooth", gSmooth); WI(L"App", L"HoverPrev", gHoverPrev); WI(L"App", L"Ambient", gAmbient); WI(L"App", L"Spot", gSpot);
     WI(L"App", L"Glow", gGlow); WI(L"App", L"ReapplyS", gReapplyS); WI(L"App", L"TransSpeed", gTransSpeed); WI(L"App", L"Intensity", gIntensity);
     WI(L"App", L"Toasts", gToasts); WI(L"App", L"HideFS", gHideFS); WI(L"App", L"Parallax", gParallax); WI(L"App", L"Compact", gWantCompact);
-    WI(L"App", L"MonMask", (int)gMonMask);
+    WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
+    for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
+        for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
     for (size_t i = 0; i < P.size(); i++) {
         std::wstring sec = L"Prof" + std::to_wstring(i);
         WS(sec.c_str(), L"Name", P[i].name);
@@ -534,6 +559,11 @@ static void LoadIni() {
     gIntensity = std::max(0, std::min(100, RI(L"App", L"Intensity", 100)));
     gToasts = RI(L"App", L"Toasts", 1) != 0; gHideFS = RI(L"App", L"HideFS", 1) != 0; gParallax = RI(L"App", L"Parallax", 1) != 0; gCompact = gWantCompact = RI(L"App", L"Compact", 0) != 0;
     gMonMask = (unsigned)RI(L"App", L"MonMask", -1);
+    gCalOn = RI(L"App", L"CalOn", 1) != 0;
+    CalResetAll();
+    for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
+        for (int k = 0; k < NCAL; k++)
+            gCal[i][k] = std::max(CMIN[k], std::min(CMAX[k], RI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), CDEF[k])));
     for (int i = 0; i < NB; i++) {
         BINDS[i].mod = (UINT)RI(L"Keys", K(L"M", i).c_str(), (int)DEF_MOD[i]);
         BINDS[i].vk  = (UINT)RI(L"Keys", K(L"V", i).c_str(), (int)DEF_VK[i]);
@@ -578,7 +608,10 @@ struct Spring {
 };
 
 static int   gPage = 0;         static float gPageT = 0.f, gPageClock = 0.f;
-static Spring gNavSp, gSetSp, gTabSp, gShareSp;
+static Spring gNavSp, gSetSp, gTabSp, gShareSp, gWizSp, gWizProg;
+static bool  gWiz = false, gWizBackupOn = true, gPatchDirty = true; static int gWizStep = 0, gWizRef = 0, gWizTgt = -1;
+static int   gWizBackup[MAXMON][NCAL]; static float gWizStepT = 10.f, gPatchT = 0.f;
+static const float WZX = 150, WZY = 96, WZW = 820, WZH = 508;     // match-screens wizard panel
 static bool  gSettings = false; static float gSetT = 0.f, gGear = 0.f; static int gSetTab = 0; static float gTabClock = 10.f;
 static float gShowT = 0.f, gIntroT = 0.f; static int gShowTarget = 1;
 static int   gCap = -1, gHot = -1, gDown = -1, gDrag = -1;
@@ -751,7 +784,7 @@ static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
 static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
 
 // ================================================================== UI model
-enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD };
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON };
 struct RF { float x, y, w, h; };
 struct Item {
     IType t; int page; RF r; std::wstring text;
@@ -759,13 +792,13 @@ struct Item {
     std::function<int()> get; std::function<void(int)> set;
     std::function<std::wstring(int)> fmt; std::function<void()> click; std::function<std::wstring()> dyn;
     std::function<bool()> active;
-    float hov, prs, vis, flash; Spring sp; bool init; int card;
+    float hov, prs, vis, flash; Spring sp; bool init; int card; int smask;
 };
 struct CardDef { int page; RF r; std::wstring title; };
 static std::vector<Item> IT;
 static std::vector<CardDef> CARDS;
 static RF gEditName, gEditTitle;
-static const int PG_S0 = 5, PG_S1 = 6, PG_S2 = 7, PG_SC = 8, PG_GLOBAL = 9, PG_COMPACT = 10, PG_SHARE = 11;
+static const int PG_S0 = 5, PG_S1 = 6, PG_S2 = 7, PG_SC = 8, PG_GLOBAL = 9, PG_COMPACT = 10, PG_SHARE = 11, PG_WIZ = 12;
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
 
 static void Kick() { gDirty = true; }
@@ -978,11 +1011,30 @@ static void OpenFileDlg() {
 }
 static void OpenShare() { PullTexts(); gFocus = -1; gShareCode = ProfileCode(P[cur]); gShare = true; Kick(); }
 static void CloseShare() { gShare = false; Kick(); }
+static void WizPickTarget() {
+    if (gWizTgt >= 0 && gWizTgt < (int)MON.size() && gWizTgt != gWizRef) return;
+    gWizTgt = gWizRef;
+    for (int i = 0; i < (int)MON.size() && i < MAXMON; i++) if (i != gWizRef) { gWizTgt = i; break; }
+}
+static void OpenWizard() {
+    if (MON.empty()) return;
+    gShare = false; if (gSettings) CloseSettings(); Unfocus();
+    memcpy(gWizBackup, gCal, sizeof gCal); gWizBackupOn = gCalOn; gCalOn = true;
+    gWizRef = 0; for (int i = 0; i < (int)MON.size() && i < MAXMON; i++) if (MON[i].primary) gWizRef = i;
+    gWizTgt = -1; WizPickTarget();
+    gWizStep = 0; gWizStepT = 0.f; gWiz = true; gPatchDirty = true; Kick();
+}
+static void CloseWizard(bool keep) {
+    if (!keep) { memcpy(gCal, gWizBackup, sizeof gCal); gCalOn = gWizBackupOn; }
+    gWiz = false; SaveIni(); Kick();
+    if (keep) ShowToast(L"SCREENS MATCHED", gCalOn ? L"Matching on" : L"Matching off", -1.f);
+}
+static void WizGo(int d) { gWizStep = std::max(0, std::min(4, gWizStep + d)); gWizStepT = 0.f; gPatchDirty = true; Kick(); }
 
 // ---- builders
 static Item MK(IType t, int page, float x, float y, float w, float h) {
     Item it; it.t = t; it.page = page; it.r = { x, y, w, h }; it.mn = 0; it.mx = 0; it.def = INT_MIN; it.arg = 0; it.prof = false;
-    it.hov = it.prs = it.vis = it.flash = 0.f; it.init = false; it.card = -1; return it;
+    it.hov = it.prs = it.vis = it.flash = 0.f; it.init = false; it.card = -1; it.smask = 0; return it;
 }
 static void CD(int page, float x, float y, float w, float h, const std::wstring& t) { CARDS.push_back({ page, { x, y, w, h }, t }); }
 static void SL(int page, float x, float y, float w, const std::wstring& lab, int mn, int mx, int def, bool prof,
@@ -1059,9 +1111,10 @@ static void BuildUI() {
         LB(0, 786, 188, 290, 24, L"", 1, []() {
             int s = SelectedCount();
             return s == 0 ? std::wstring(L"No screens selected") : std::to_wstring(s) + L" of " + std::to_wstring(MON.size()) + L" screens selected"; });
-        LB(0, 786, 216, 290, 76, L"Click a screen to include or exclude it. Gamma and GPU vibrance only change on selected screens. The color layer is a Windows effect that always covers every screen.", 2);
-        BT(0, 786, 300, 136, 30, L"IDENTIFY", []() { Identify(); });
-        BT(0, 932, 300, 140, 30, L"ALL SCREENS", []() { gMonMask = 0xFFFFFFFFu; SaveIni(); Kick(); });
+        LB(0, 786, 214, 290, 52, L"Click a screen to include or exclude it. Gamma and GPU vibrance only change on selected screens; the color layer covers every screen.", 2);
+        BT(0, 786, 268, 136, 30, L"IDENTIFY", []() { Identify(); });
+        BT(0, 932, 268, 140, 30, L"ALL SCREENS", []() { gMonMask = 0xFFFFFFFFu; SaveIni(); Kick(); });
+        BT(0, 786, 306, 286, 30, L"MATCH SCREENS", OpenWizard, 1);
 
         bool hasN = false, hasA = false; for (auto& d : NV) { if (d.vendor) hasA = true; else hasN = true; }
         std::wstring vt = hasN && hasA ? L"GPU VIBRANCE  \u00B7  NVIDIA + AMD" : (hasA ? L"GPU VIBRANCE  \u00B7  AMD RADEON SATURATION" : L"GPU VIBRANCE  \u00B7  NVIDIA DIGITAL VIBRANCE");
@@ -1168,6 +1221,7 @@ static void BuildUI() {
         TG(PG_S1, lx, SPY + 236, cw, L"Keep re-applying (fixes fullscreen resets)", false, []() { return gKeep ? 1 : 0; }, [](int v) { gKeep = v != 0; });
         TG(PG_S1, lx, SPY + 276, cw, L"Auto-switch profile by window title", false, []() { return gAuto ? 1 : 0; }, [](int v) { gAuto = v != 0; });
         TG(PG_S1, lx, SPY + 316, cw, L"Hide pop-ups over fullscreen apps", false, []() { return gHideFS ? 1 : 0; }, [](int v) { gHideFS = v != 0; });
+        TG(PG_S1, lx, SPY + 356, cw, L"Screen matching (from Match screens)", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; });
         SL(PG_S1, rx, SPY + 116, cw, L"Re-apply interval", 1, 10, 2, false, []() { return gReapplyS; }, [](int v) { gReapplyS = v; }, [](int v) { return F(L"%d s", v); });
         LB(PG_S1, rx, SPY + 180, cw, 120, L"Change pop-ups are separate windows on top of the screen, which can resemble overlays that cheats draw. Keep \u201CHide pop-ups over fullscreen apps\u201D on for anti-cheat games. Nothing in this app touches a game process.", 2);
         // visuals
@@ -1212,6 +1266,39 @@ static void BuildUI() {
             else it.click = DoReset;
             IT.push_back(it);
         }
+    }
+    // ---------- match-screens wizard
+    {
+        const int PWZ = PG_WIZ;
+        for (int i = 0; i < (int)MON.size() && i < 6; i++) {
+            Item it = MK(T_WIZMON, PWZ, WZX + 30 + i * 128.f, WZY + 132, 118, 60); it.arg = i;
+            it.click = [i]() {
+                if (gWizStep == 0) { gWizRef = i; if (gWizTgt == i) gWizTgt = -1; WizPickTarget(); }
+                else if (i != gWizRef || MON.size() == 1) gWizTgt = i;
+                gPatchDirty = true; Kick(); };
+            IT.push_back(it);
+        }
+        const int stepOf[NCAL] = { 1, 1, 2, 2, 3 };
+        const int rowOf[NCAL]  = { 0, 1, 0, 1, 0 };
+        for (int k = 0; k < NCAL; k++) {
+            SL(PWZ, WZX + 30, WZY + 240 + rowOf[k] * 56.f, 400, CALN[k], CMIN[k], CMAX[k], CDEF[k], false,
+               [k]() { return gWizTgt >= 0 && gWizTgt < MAXMON ? gCal[gWizTgt][k] : CDEF[k]; },
+               [k](int v) { if (gWizTgt >= 0 && gWizTgt < MAXMON) gCal[gWizTgt][k] = v; },
+               [k](int v) {
+                   if (k == 0) return v == 0 ? std::wstring(L"Neutral") : (v > 0 ? L"Warmer +" + std::to_wstring(v) : L"Cooler " + std::to_wstring(v));
+                   if (k == 1) return v == 0 ? std::wstring(L"Neutral") : (v > 0 ? L"Pink +" + std::to_wstring(v) : L"Green " + std::to_wstring(v));
+                   if (k == 4) return SignedF(v);
+                   return F(L"%d%%", v); });
+            IT.back().smask = 1 << stepOf[k];
+        }
+        BT(PWZ, WZX + 30, WZY + WZH - 54, 110, 32, L"CANCEL", []() { CloseWizard(false); }); IT.back().smask = 1 << 0;
+        BT(PWZ, WZX + 30, WZY + WZH - 54, 110, 32, L"BACK", []() { WizGo(-1); });          IT.back().smask = 0x1E;
+        BT(PWZ, WZX + 152, WZY + WZH - 54, 150, 32, L"RESET SCREEN", []() { if (gWizTgt >= 0 && gWizTgt < MAXMON) for (int k = 0; k < NCAL; k++) gCal[gWizTgt][k] = CDEF[k]; Kick(); });
+        IT.back().smask = 0x0E;
+        BT(PWZ, WZX + WZW - 30 - 130, WZY + WZH - 54, 130, 32, L"NEXT", []() { WizGo(1); }, 1); IT.back().smask = 0x0F;
+        BT(PWZ, WZX + WZW - 30 - 130, WZY + WZH - 54, 130, 32, L"FINISH", []() { CloseWizard(true); }, 1); IT.back().smask = 1 << 4;
+        TG(PWZ, WZX + 30, WZY + 240, 400, L"Screen matching on", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; }); IT.back().smask = 1 << 4;
+        BT(PWZ, WZX + 30, WZY + 292, 190, 32, L"RESET ALL SCREENS", []() { CalResetAll(); Kick(); }); IT.back().smask = 1 << 4;
     }
     // ---------- share panel
     BT(PG_SHARE, SHX + 30, SHY + 196, 150, 32, L"COPY CODE", CopyCode, 1);
@@ -1454,6 +1541,20 @@ static void DrawItem(Item& it, int idx) {
         DrawSwatchesF(r.x + 7, y + 26, r.w - 14, 13, g, m, !neutral, 1.f);
         break;
     }
+    case T_WIZMON: {
+        const Mon& m = MON[it.arg];
+        bool ref = it.arg == gWizRef, tgt = gWizStep > 0 && it.arg == gWizTgt && it.arg != gWizRef;
+        bool sel = gWizStep == 0 ? ref : tgt;
+        float y = r.y - 2.f * hv;
+        GlowRR(r.x, y, r.w, r.h, 10, (sel ? 0.7f : 0.f) + hv * 0.3f);
+        FillRR(r.x, y, r.w, r.h, 10, Cc(255, 255, 255, sel ? 0.1f : 0.03f + 0.04f * hv));
+        StrokeRR(r.x, y, r.w, r.h, 10, sel ? Cc(255, 255, 255) : Mix(55, 200, hv), sel ? 1.5f : 1.f);
+        Txt(std::to_wstring(m.num), r.x + 12, y + 6, 40, 30, 24, 2, sel || ref ? Cc(255, 255, 255) : Cc(150, 150, 150));
+        Txt(m.name, r.x + 12, y + 36, r.w - 20, 16, 10, 1, Cc(150, 150, 150));
+        if (ref) { FillRR(r.x + r.w - 44, y + 9, 34, 16, 8, Cc(255, 255, 255)); TrackedC(L"REF", r.x + r.w - 44, y + 9, 34, 16, 8.5f, 3, Cc(0, 0, 0), 1.2f); }
+        else if (tgt) TrackedC(L"ADJUST", r.x + r.w - 62, y + 9, 54, 16, 8.5f, 3, Cc(255, 255, 255), 1.2f);
+        break;
+    }
     case T_FIELD: {
         float f = it.vis; bool foc = gFocus == it.arg;
         std::wstring& sref = *FieldStr(it.arg);
@@ -1626,6 +1727,58 @@ static void DrawNote(float w, float yb) {
     Txt(gNoteValue, px + 28 + tw + 8, py, vw + 4, ph, 12.5f, 1, Cc(0, 0, 0));
     gA = sA;
 }
+static bool WizItemOn(const Item& it) { return it.smask == 0 || ((it.smask >> gWizStep) & 1); }
+static void DrawWizardOverlay() {
+    if (gWizSp.x <= 0.003f && !gWiz) return;
+    float e = Clamp01(gWizSp.x), s = 0.93f + 0.07f * gWizSp.x;
+    FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 0.78f * e));
+    XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(WZX + WZW / 2, WZY + WZH / 2)));
+    float sA = gA; gA = e;
+    GlowRR(WZX, WZY, WZW, WZH, 18, 0.5f);
+    FillRR(WZX, WZY, WZW, WZH, 18, Cc(9, 9, 9));
+    StrokeRR(WZX, WZY, WZW, WZH, 18, Cc(68, 68, 68));
+    static const wchar_t* STEPN[5] = { L"REFERENCE", L"WHITE", L"BRIGHTNESS", L"SHADOWS", L"DONE" };
+    Txt(L"Match screens", WZX + 30, WZY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
+    Tracked(L"STEP " + std::to_wstring(std::min(gWizStep + 1, 5)) + L" OF 5  \u00B7  " + STEPN[gWizStep], WZX + 32, WZY + 60, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+    // progress: five nodes joined by a line that fills with a spring
+    {
+        float x0 = WZX + WZW - 330, x1 = WZX + WZW - 40, y = WZY + 40;
+        FillRR(x0, y - 1, x1 - x0, 2, 1, Cc(45, 45, 45));
+        float f = Clamp01(gWizProg.x / 4.f);
+        FillRR(x0, y - 1, (x1 - x0) * f, 2, 1, Cc(255, 255, 255));
+        for (int i = 0; i < 5; i++) {
+            float cx = x0 + (x1 - x0) * i / 4.f; bool done = i <= gWizStep;
+            if (i == gWizStep) GlowCircle(cx, y, 6, 0.8f);
+            Circle(cx, y, i == gWizStep ? 6.f : 4.5f, done ? Cc(255, 255, 255) : Cc(60, 60, 60));
+            Tracked(STEPN[i], cx - TextW(STEPN[i], 8, 1, 1.2f) / 2, y + 12, 8, 1, done ? Cc(170, 170, 170) : Cc(80, 80, 80), 1.2f);
+        }
+    }
+    Tracked(gWizStep == 0 ? L"CHOOSE YOUR REFERENCE SCREEN" : (gWizStep < 4 ? L"SCREEN TO ADJUST" : L"YOUR SCREENS"), WZX + 30, WZY + 106, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+    for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_WIZ && IT[i].t == T_WIZMON) DrawItem(IT[i], i);
+    FillRR(WZX + 30, WZY + 214, WZW - 60, 1, 0, Cc(32, 32, 32));
+    static const wchar_t* HELP[5] = {
+        L"Pick the screen that looks best to you. The other screens will be matched to it.\n\nBefore you start, set every monitor's own brightness to a similar level in its on-screen menu. Profiles are paused while the wizard is open, and a test panel appears on each screen.",
+        L"Every screen shows a white panel. Move Warmth until the adjusted screen's white has the same yellow or blue tint as the reference. Then use Tint to remove any green or pink cast.\n\nLook from your normal seat, and glance back and forth rather than staring.",
+        L"Left half white, right half gray. Lower White level until both whites look equally bright as the reference, then set Gamma so the grays match.\n\nA screen can only be dimmed to match, so match to the dimmest whites.",
+        L"Dark gray bars on black. Adjust Black level until the same number of bars is visible as on the reference, and the darkest bar looks equally faint.",
+        L"Done. Matching sits under every profile and works in exclusive fullscreen. Each screen keeps its own correction.\n\nTurn it off any time here or in Settings, or run the wizard again to fine-tune." };
+    float te = gAnim ? Ease(gWizStepT / 0.3f) : 1.f;
+    {
+        XF st(D2D1::Matrix3x2F::Translation((1.f - te) * 16.f, 0));
+        gA = e * te;
+        if (gWizStep >= 1 && gWizStep <= 3 && MON.size() > 1 && gWizTgt == gWizRef)
+            TxtWrap(L"Pick a screen other than the reference above.", WZX + 30, WZY + 236, 400, 40, 12, Cc(200, 200, 200));
+        if (gWizStep == 0) TxtWrap(MON.size() > 1 ? L"Click a screen above to make it the reference." : L"Only one screen is connected, so you can still use the steps to correct its white balance and shadows.", WZX + 30, WZY + 240, 400, 60, 12.5f, Cc(210, 210, 210));
+        TxtWrap(HELP[gWizStep], WZX + 470, WZY + 236, WZW - 500, 200, 11.5f, Cc(140, 140, 140));
+        for (int i = 0; i < (int)IT.size(); i++) {
+            const Item& it = IT[i];
+            if (it.page != PG_WIZ || it.t == T_WIZMON || !WizItemOn(it)) continue;
+            if (it.t == T_SLIDER && (gWizTgt < 0 || (gWizTgt == gWizRef && MON.size() > 1))) continue;
+            DrawItem(IT[i], i);
+        }
+    }
+    gA = sA;
+}
 static void DrawShareOverlay() {
     if (gShareSp.x <= 0.003f && !gShare) return;
     float e = Clamp01(gShareSp.x), s = 0.93f + 0.07f * gShareSp.x;
@@ -1724,6 +1877,7 @@ static void RenderMain() {
         DrawRippleAndCompare(W);
         DrawNote(W, H - PRV);
         DrawShareOverlay();
+        DrawWizardOverlay();
 
         // settings overlay
         if (gSetSp.x > 0.003f || gSettings) {
@@ -1768,7 +1922,7 @@ static void TargetState(float* tg, float* tm, float* tnv, float& tmag) {
     for (int i = 0; i < NM; i++) tm[i] = (float)MDEF[i];
     for (int d = 0; d < 4; d++) tnv[d] = d < (int)NV.size() ? (float)NV[d].orig : 0.f;
     tmag = 0.f;
-    if (!gEnabled || gCompare || gCompareHold) return;
+    if (!gEnabled || gCompare || gCompareHold || gWiz) return;          // wizard compares the bare screens
     Profile src = P[cur];
     if (gPreviewLook >= 0 && gPreviewLook < NLOOKS) ApplyLookTo(src, LOOKS[gPreviewLook]);
     float k = gIntensity / 100.f;
@@ -1799,6 +1953,8 @@ static bool UpdateLive(float dt) {
     gLiveMagOn = s.magOn != 0;
     for (int d = 0; d < 4; d++) s.nv[d] = d < (int)NV.size() ? (int)lroundf(LNV[d]) : -1;
     s.mask = gMonMask;
+    for (int i = 0; i < MAXMON; i++) for (int k = 0; k < NCAL; k++) s.cal[i][k] = (float)gCal[i][k];
+    s.calOn = gCalOn ? 1 : 0;
     PostState(s, false);
     if (moving) gWDirty = true;
     return moving;
@@ -1814,6 +1970,12 @@ static bool Approach(float& v, float target, float dt, float speed) {
 }
 static bool Eligible(const Item& it) {
     if (!ItemVisible(it)) return false;
+    if (gWiz) {
+        if (it.page != PG_WIZ || !WizItemOn(it)) return false;
+        if (it.t == T_SLIDER && (gWizTgt < 0 || (gWizTgt == gWizRef && MON.size() > 1))) return false;
+        return true;
+    }
+    if (it.page == PG_WIZ) return false;
     if (gShare) return it.page == PG_SHARE;
     if (it.page == PG_SHARE) return false;
     if (gCompact) return it.page == PG_COMPACT && gModeT > 0.5f;
@@ -1845,6 +2007,9 @@ static void Update(float dt) {
     busy |= gTabSp.Step(SPX + 30 + gSetTab * 120.f, dt, 320.f, 28.f);
     busy |= Approach(gCmpT, (gCompare || gCompareHold) ? 1.f : 0.f, dt, 16.f);
     busy |= gShareSp.Step(gShare ? 1.f : 0.f, dt, 230.f, 24.f);
+    busy |= gWizSp.Step(gWiz ? 1.f : 0.f, dt, 230.f, 24.f);
+    busy |= gWizProg.Step((float)gWizStep, dt, 160.f, 20.f);
+    if (gAnim) { gWizStepT += dt; if (gWizStepT < 0.5f) busy = true; } else gWizStepT = 10.f;
     if (gNoteTarget == 1 && GetTickCount() > gNoteUntil) gNoteTarget = 0;
     busy |= Approach(gNoteT, (float)gNoteTarget, dt, gNoteTarget ? 14.f : 9.f);
     if (gFocus >= 0) { gCaretT += dt; busy = true; }
@@ -1865,7 +2030,7 @@ static void Update(float dt) {
     // parallax depth + particles + card hover
     {
         float tx = 0.f, ty = 0.f;
-        if (gParallax && gAnim && gMX > -100 && !gSettings && !gShare && gDrag < 0) {
+        if (gParallax && gAnim && gMX > -100 && !gSettings && !gShare && !gWiz && gDrag < 0) {
             tx = -(gMX - LWd() / 2) / (LWd() / 2) * 5.f; ty = -(gMY - LHt() / 2) / (LHt() / 2) * 4.f;
         }
         if (gDrag < 0) { busy |= Approach(gParOX, tx, dt, 5.f); busy |= Approach(gParOY, ty, dt, 5.f); }
@@ -1875,7 +2040,7 @@ static void Update(float dt) {
         for (int c = 0; c < (int)CARDS.size() && c < (int)gCardHov.size(); c++) {
             if (CARDS[c].page != pg) { gCardHov[c] = 0.f; continue; }
             const RF& r = CARDS[c].r; float mx = gMX - gParOX, my = gMY - gParOY;
-            bool in = !gSettings && !gShare && mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
+            bool in = !gSettings && !gShare && !gWiz && mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h;
             busy |= Approach(gCardHov[c], in ? 1.f : 0.f, dt, 10.f);
         }
     }
@@ -1894,6 +2059,7 @@ static void Update(float dt) {
         Item& it = IT[i];
         bool vis = gCompact ? it.page == PG_COMPACT : (it.page == gPage || it.page == PG_GLOBAL || (setVis && it.page >= PG_S0 && it.page <= PG_SC));
         if (it.page == PG_SHARE) vis = gShare || gShareSp.x > 0.003f;
+        if (it.page == PG_WIZ) vis = gWiz || gWizSp.x > 0.003f;
         if (!vis) continue;
         bool hot = (gHot == i) && Eligible(it);
         busy |= Approach(it.hov, hot ? 1.f : 0.f, dt, 18.f);
@@ -1994,8 +2160,9 @@ struct Layer {
         if (mem) { SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); mem = nullptr; bmp = nullptr; }
     }
     void Ensure(float scale) {
-        if (dcrt && fabsf(scale - s) < 0.01f) return;
-        Free(); s = scale; pw = (int)ceilf(lw * s); ph = (int)ceilf(lh * s);
+        int npw = (int)ceilf(lw * scale), nph = (int)ceilf(lh * scale);
+        if (dcrt && fabsf(scale - s) < 0.01f && npw == pw && nph == ph) return;
+        Free(); s = scale; pw = npw; ph = nph;
         HDC sdc = GetDC(nullptr); mem = CreateCompatibleDC(sdc);
         BITMAPINFO bi; memset(&bi, 0, sizeof bi);
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = pw; bi.bmiHeader.biHeight = -ph;
@@ -2028,6 +2195,8 @@ struct Layer {
 };
 static Layer LT;
 static std::vector<Layer> LI;                                  // identify, one per screen
+static std::vector<Layer> gPatch;                                  // match-screens test patches, one per screen
+static std::vector<POINT> gPatchPos;
 static const float TW = 340, TH = 110, IW = 380, IH = 270;
 static float gToastT = 0.f; static int gToastTarget = 0; static DWORD gToastUntil = 0; static bool gToastDirty = false;
 static std::wstring gToastTitle, gToastValue; static float gToastFrac = -1.f;
@@ -2081,6 +2250,59 @@ static int WVibGet() {
 static void WVibSet(int b) {
     for (size_t i = 0; i < NV.size() && i < 4; i++)
         if (MaskOn(gMonMask, NV[i].mon)) P[cur].nv[i] = NV[i].neutral + (int)lroundf((NV[i].mx - NV[i].neutral) * b / 100.f);
+}
+static void RenderPatch(int i) {
+    const Mon& m = MON[i];
+    float w = gPatch[i].lw, h = gPatch[i].lh;
+    bool ref = i == gWizRef, tgt = i == gWizTgt && !ref;
+    FillRR(0, 0, w, h, 16, D2D1::ColorF(0.03f, 0.03f, 0.03f, 1.f));
+    StrokeRR(0, 0, w, h, 16, ref ? Wa(0.9f) : (tgt ? Wa(0.6f) : Wa(0.2f)), ref || tgt ? 2.f : 1.f);
+    float px = 14, py = 14, pw = w - 28, ph = h - 54;
+    D2D1_RECT_F pr = Rc(px, py, pw, ph);
+    auto fill = [&](float x, float y, float ww, float hh, float v) { C->rt->FillRectangle(Rc(x, y, ww, hh), B(D2D1::ColorF(v, v, v, 1.f))); };
+    C->rt->PushAxisAlignedClip(pr, D2D1_ANTIALIAS_MODE_ALIASED);
+    switch (gWizStep) {
+    case 0: fill(px, py, pw, ph, 128 / 255.f);
+            Txt(std::to_wstring(m.num), px, py, pw, ph, std::min(ph * 0.55f, 120.f), 2, D2D1::ColorF(1, 1, 1, 0.95f), 1); break;
+    case 1: fill(px, py, pw, ph, 1.f); break;
+    case 2: fill(px, py, pw / 2, ph, 1.f); fill(px + pw / 2, py, pw - pw / 2, ph, 128 / 255.f); break;
+    case 3: {
+        fill(px, py, pw, ph, 0.f);
+        static const int LV[4] = { 5, 10, 20, 40 };
+        float bw = pw / 9.f;
+        for (int k = 0; k < 4; k++) fill(px + bw * (1 + k * 2), py + ph * 0.2f, bw, ph * 0.6f, LV[k] / 255.f);
+        break;
+    }
+    }
+    C->rt->PopAxisAlignedClip();
+    std::wstring role = ref ? L"REFERENCE" : (tgt ? L"ADJUSTING" : L"");
+    Txt(L"Display " + std::to_wstring(m.num) + L"  \u00B7  " + m.name, 18, h - 38, w - 140, 26, 11.5f, 1, D2D1::ColorF(0.85f, 0.85f, 0.85f, 1.f));
+    if (!role.empty()) {
+        float rw = TextW(role, 9, 3, 1.4f) + 18;
+        if (ref) FillRR(w - 18 - rw, h - 34, rw, 18, 9, D2D1::ColorF(1, 1, 1, 1)); else StrokeRR(w - 18 - rw, h - 34, rw, 18, 9, Wa(0.8f));
+        TrackedC(role, w - 18 - rw, h - 34, rw, 18, 9, 3, ref ? D2D1::ColorF(0, 0, 0, 1) : D2D1::ColorF(1, 1, 1, 1), 1.4f);
+    }
+}
+static void PlacePatch(int i, float& lw, float& lh, POINT& pos, float& sc) {
+    const RECT& rc = MON[i].rc;
+    HMONITOR hm = MonitorFromRect(&rc, MONITOR_DEFAULTTONEAREST);
+    sc = MonScale(hm);
+    RECT mw; GetWindowRect(hWnd, &mw);
+    RECT inter; bool overlap = IntersectRect(&inter, &rc, &mw) != 0;
+    float want = 560.f * sc, wantH = 400.f * sc;
+    RECT area = rc;
+    if (overlap) {                                             // use the largest free strip beside the app window
+        RECT cand[4] = { { rc.left, rc.top, mw.left, rc.bottom }, { mw.right, rc.top, rc.right, rc.bottom },
+                         { rc.left, rc.top, rc.right, mw.top }, { rc.left, mw.bottom, rc.right, rc.bottom } };
+        long best = -1;
+        for (auto& c : cand) { long a = std::max(0L, c.right - c.left) * std::max(0L, c.bottom - c.top); if (a > best) { best = a; area = c; } }
+    }
+    float aw = (float)(area.right - area.left) - 40.f * sc, ah = (float)(area.bottom - area.top) - 40.f * sc;
+    float k = std::min(1.f, std::min(aw / want, ah / wantH));
+    k = std::max(k, 0.35f);
+    lw = 560.f * k; lh = 400.f * k;
+    int pw = (int)ceilf(lw * sc), ph = (int)ceilf(lh * sc);
+    pos.x = (area.left + area.right - pw) / 2; pos.y = (area.top + area.bottom - ph) / 2;
 }
 static void RenderIdentify(int i, float e) {
     const Mon& m = MON[i];
@@ -2144,6 +2366,34 @@ static bool UpdateFloat(float dt) {
                 gToastDirty = false;
             }
         } else if (IsWindowVisible(LT.h)) ShowWindow(LT.h, SW_HIDE);
+    }
+    if (gWiz && gPatch.size() != MON.size()) {
+        for (auto& l : gPatch) { l.Free(); if (l.h) DestroyWindow(l.h); }
+        gPatch.clear(); gPatch.resize(MON.size()); gPatchPos.assign(MON.size(), POINT{ INT_MIN, INT_MIN });
+        for (size_t i = 0; i < MON.size(); i++)
+            gPatch[i].h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
+        gPatchDirty = true;
+    }
+    if (!gPatch.empty()) {
+        bool want = gWiz && gWizStep < 4;
+        bool mv = Approach(gPatchT, want ? 1.f : 0.f, dt, 10.f);
+        busy |= mv;
+        for (size_t i = 0; i < gPatch.size() && i < MON.size(); i++) {
+            Layer& L = gPatch[i];
+            if (gPatchT > 0.003f) {
+                float lw, lh, sc; POINT pos; PlacePatch((int)i, lw, lh, pos, sc);
+                bool resized = fabsf(lw - L.lw) > 0.5f || fabsf(lh - L.lh) > 0.5f || fabsf(sc - L.s) > 0.01f || !L.dcrt;
+                L.lw = lw; L.lh = lh; L.Ensure(sc);
+                if ((resized || gPatchDirty) && L.Begin()) { RenderPatch((int)i); if (L.dcrt->EndDraw() == D2DERR_RECREATE_TARGET) { L.Free(); L.s = 0; } }
+                bool moved = pos.x != gPatchPos[i].x || pos.y != gPatchPos[i].y;
+                if (L.dcrt && (mv || resized || gPatchDirty || moved)) {
+                    L.Present(&pos, Ease(gPatchT)); gPatchPos[i] = pos;
+                    if (!IsWindowVisible(L.h)) ShowWindow(L.h, SW_SHOWNOACTIVATE);
+                }
+            } else if (IsWindowVisible(L.h)) ShowWindow(L.h, SW_HIDE);
+        }
+        gPatchDirty = false;
     }
     if (!LI.empty()) {
         if (gIdentTarget == 1 && GetTickCount() > gIdentUntil) gIdentTarget = 0;
@@ -2307,6 +2557,7 @@ static void ApplyWindowSize() {
     ResizeMain(gPW, gPH);
 }
 static void ToggleCompact() {
+    if (gWiz) return;
     if (gSettings) CloseSettings();
     gShare = false; Unfocus();
     gWantCompact = !gWantCompact; SaveIni(); Kick();
@@ -2462,11 +2713,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (ctrl) return 0;
             return 0;
         }
+        if (vk == VK_ESCAPE && gWiz) { CloseWizard(false); return 0; }
         if (vk == VK_ESCAPE && gShare) { CloseShare(); return 0; }
         if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
-        if (ctrl && vk == 'Z' && !gShare) { DoUndoRedo(false); return 0; }
+        if (ctrl && vk == 'Z' && !gShare && !gWiz) { DoUndoRedo(false); return 0; }
         if (ctrl && (vk == 'Y' || (vk == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000)))) { DoUndoRedo(true); return 0; }
-        if (ctrl && vk >= '1' && vk <= '5' && !gSettings && !gCompact) { GoPage((int)(vk - '1')); return 0; }
+        if (ctrl && vk >= '1' && vk <= '5' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
         break;
     }
     case WM_CHAR: case WM_SYSCHAR:
@@ -2616,6 +2868,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     }
 
     for (int i = 0; i < NB; i++) { DEF_MOD[i] = BINDS[i].mod; DEF_VK[i] = BINDS[i].vk; }
+    CalResetAll();
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     gIni = exe; gIni = gIni.substr(0, gIni.find_last_of(L"\\/") + 1) + L"vitality.ini";
 

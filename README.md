@@ -11,6 +11,7 @@ Vitality is a small, single-file Windows app (C++, Direct2D) that controls the s
 ## Features
 
 - **GPU vibrance per monitor.** NVIDIA Digital Vibrance and AMD Radeon Saturation, set at the driver level. Works in exclusive fullscreen.
+- **Match screens.** A guided wizard puts the same test panels on every monitor at once (white, grays, shadows) so you can match warmth, tint, brightness, gamma and black level to a reference screen. The correction sits under every profile and works in exclusive fullscreen.
 - **Pick your screens.** A live map of your monitor layout. Click a screen to include or exclude it. **Identify** shows a big number on every display.
 - **Display tone.** Brightness, contrast, gamma, shadows, highlights and per-channel gain/gamma through the display gamma table, on any GPU, with a live response curve.
 - **Color layer.** Saturation up to 300%, hue shift, temperature, tint, exposure and channel mixing (Windows Magnification color effect).
