@@ -2534,32 +2534,85 @@ static void RenderIdentify(int i, float e) {
     if (sel) { FillRR(px, py, pw, 20, 10, Cc(255, 255, 255)); TrackedC(L"SELECTED", px, py, pw, 20, 9, 3, Cc(0, 0, 0), 1.4f); }
     else { StrokeRR(px, py, pw, 20, 10, Cc(90, 90, 90)); TrackedC(L"EXCLUDED", px, py, pw, 20, 9, 3, Cc(120, 120, 120), 1.4f); }
 }
-// ---- zoom lens (Windows magnifier control in a click-through window)
-static HWND gZHost = nullptr, gZMag = nullptr; static bool gZInit = false, gZFail = false;
+// ---- zoom lens: Desktop Duplication capture -> scaled into a click-through, capture-excluded window
+struct ZCap {
+    ID3D11Device* dev = nullptr; ID3D11DeviceContext* ctx = nullptr; IDXGIOutputDuplication* dup = nullptr;
+    ID3D11Texture2D* full = nullptr; ID3D11Texture2D* stage = nullptr;
+    HMONITOR mon = nullptr; RECT out = { 0, 0, 0, 0 }; int sw = 0, sh = 0; bool have = false, haveFull = false;
+    std::vector<BYTE> px; DWORD retryAt = 0;
+};
+static ZCap gZC;
 static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
-static Layer LZ; static int gZLastW = 0, gZLastH = 0, gZLastCircle = -1, gZLastBorder = -1; static BYTE gZLastAlpha = 0;
-static LRESULT CALLBACK ZoomHostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_NCHITTEST) return HTTRANSPARENT;
-    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
-    return DefWindowProcW(h, m, w, l);
-}
+static Layer LZ; static bool gZShown = false;
+static ID2D1Bitmap* gZBmp = nullptr; static ID2D1BitmapBrush* gZBrush = nullptr; static void* gZBmpRT = nullptr; static int gZBmpW = 0, gZBmpH = 0;
 static void SetTimerZoom() { if (gZoomOn) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
-static bool ZoomInit() {
-    if (gZInit) return true;
-    if (gZFail || !magInitP || !magSrcP || !magXfP) { gZFail = true; return false; }
-    if (!magInitP()) { gZFail = true; return false; }
-    WNDCLASSW zc; memset(&zc, 0, sizeof zc); zc.lpfnWndProc = ZoomHostProc; zc.hInstance = gInst; zc.lpszClassName = L"VitalityZoom";
-    RegisterClassW(&zc);
-    gZHost = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"VitalityZoom", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
-    if (gZHost) gZMag = CreateWindowExW(0, L"Magnifier", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, gZHost, nullptr, gInst, nullptr);
-    if (!gZHost || !gZMag) { gZFail = true; return false; }
-    SetLayeredWindowAttributes(gZHost, 0, 0, LWA_ALPHA);
-    LZ.lw = 100; LZ.lh = 100;
-    LZ.h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-        L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
-    if (magFilterP) { HWND ex[2] = { gZHost, LZ.h }; magFilterP(gZMag, 0 /* MW_FILTERMODE_EXCLUDE */, LZ.h ? 2 : 1, ex); }
-    gZInit = true;
+static void ZCapFree() {
+    SafeRelease(gZC.stage); SafeRelease(gZC.full); SafeRelease(gZC.dup); SafeRelease(gZC.ctx); SafeRelease(gZC.dev);
+    gZC.mon = nullptr; gZC.have = gZC.haveFull = false; gZC.sw = gZC.sh = 0;
+}
+static bool ZCapInit(HMONITOR hm) {
+    ZCapFree();
+    IDXGIFactory1* f = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**)&f))) return false;
+    IDXGIAdapter1* ad = nullptr; IDXGIOutput* out = nullptr; bool found = false;
+    for (UINT a = 0; !found && f->EnumAdapters1(a, &ad) != DXGI_ERROR_NOT_FOUND; a++) {
+        for (UINT o = 0; ad->EnumOutputs(o, &out) != DXGI_ERROR_NOT_FOUND; o++) {
+            DXGI_OUTPUT_DESC d; out->GetDesc(&d);
+            if (d.Monitor == hm) { gZC.out = d.DesktopCoordinates; found = true; break; }
+            out->Release(); out = nullptr;
+        }
+        if (!found) { ad->Release(); ad = nullptr; }
+    }
+    f->Release();
+    if (!found) return false;
+    D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
+    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
+    IDXGIOutput1* o1 = nullptr;
+    if (SUCCEEDED(hr)) hr = out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1);
+    if (SUCCEEDED(hr)) hr = o1->DuplicateOutput(gZC.dev, &gZC.dup);
+    SafeRelease(o1); out->Release(); ad->Release();
+    if (FAILED(hr)) { ZCapFree(); return false; }
+    gZC.mon = hm;
+    return true;
+}
+static bool ZCapGrab(int sx, int sy, int sw, int sh) {      // desktop coordinates, physical pixels
+    if (!gZC.dup) return false;
+    DXGI_OUTDUPL_FRAME_INFO fi; IDXGIResource* res = nullptr;
+    HRESULT hr = gZC.dup->AcquireNextFrame(0, &fi, &res);
+    if (hr == DXGI_ERROR_ACCESS_LOST) { HMONITOR m = gZC.mon; ZCapInit(m); return false; }
+    if (SUCCEEDED(hr)) {
+        ID3D11Texture2D* tex = nullptr;
+        if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) && tex) {
+            if (!gZC.full) {
+                D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td);
+                td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = 0; td.CPUAccessFlags = 0; td.MiscFlags = 0; td.MipLevels = 1; td.ArraySize = 1;
+                gZC.dev->CreateTexture2D(&td, nullptr, &gZC.full);
+            }
+            if (gZC.full) { gZC.ctx->CopyResource(gZC.full, tex); gZC.haveFull = true; }
+            tex->Release();
+        }
+        res->Release(); gZC.dup->ReleaseFrame();
+    }
+    if (!gZC.haveFull) return false;                          // keep the newest full frame so static screens still work
+    if (!gZC.stage || gZC.sw != sw || gZC.sh != sh) {
+        SafeRelease(gZC.stage);
+        D3D11_TEXTURE2D_DESC td; memset(&td, 0, sizeof td);
+        td.Width = (UINT)sw; td.Height = (UINT)sh; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(gZC.dev->CreateTexture2D(&td, nullptr, &gZC.stage))) return false;
+        gZC.sw = sw; gZC.sh = sh;
+    }
+    const RECT& o = gZC.out;
+    int x0 = std::max(sx, (int)o.left), y0 = std::max(sy, (int)o.top), x1 = std::min(sx + sw, (int)o.right), y1 = std::min(sy + sh, (int)o.bottom);
+    if (x1 <= x0 || y1 <= y0) return false;
+    D3D11_BOX bx = { (UINT)(x0 - o.left), (UINT)(y0 - o.top), 0, (UINT)(x1 - o.left), (UINT)(y1 - o.top), 1 };
+    gZC.ctx->CopySubresourceRegion(gZC.stage, 0, (UINT)(x0 - sx), (UINT)(y0 - sy), 0, gZC.full, 0, &bx);
+    D3D11_MAPPED_SUBRESOURCE ms;
+    if (FAILED(gZC.ctx->Map(gZC.stage, 0, D3D11_MAP_READ, 0, &ms))) return false;
+    gZC.px.resize((size_t)sw * sh * 4);
+    for (int y = 0; y < sh; y++) memcpy(&gZC.px[(size_t)y * sw * 4], (const BYTE*)ms.pData + (size_t)y * ms.RowPitch, (size_t)sw * 4);
+    gZC.ctx->Unmap(gZC.stage, 0);
+    gZC.have = true;
     return true;
 }
 static bool ZoomKeyActive() {
@@ -2578,19 +2631,24 @@ static void RenderZoomRing(float w, float h, float rr) {
         C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(pad, pad, w, h), rr, rr), B(Wa(0.35f + 0.6f * a)), 1.6f);
     }
 }
+static void ZoomHide() {
+    if (LZ.h && IsWindowVisible(LZ.h)) ShowWindow(LZ.h, SW_HIDE);
+    gZShown = false;
+}
 static bool ZoomUpdate(float dt) {
     if (gZoomTest && GetTickCount() > gZoomTestUntil) gZoomTest = false;
     bool want = ZoomKeyActive() || gZoomTest;
-    if (!want && gZoomT <= 0.f && !gZInit) return false;
-    if (want && !ZoomInit()) return false;
-    if (!gZInit) return false;
-    if (gZoomSmooth && gAnim) Approach(gZoomT, want ? 1.f : 0.f, dt, want ? 16.f : 24.f); else gZoomT = want ? 1.f : 0.f;
-    if (gZoomT <= 0.002f) {
-        if (IsWindowVisible(gZHost)) ShowWindow(gZHost, SW_HIDE);
-        if (LZ.h && IsWindowVisible(LZ.h)) ShowWindow(LZ.h, SW_HIDE);
-        gZLastAlpha = 0;
-        return false;
+    if (!want && gZoomT <= 0.f) { if (gZC.dev && !gZoomOn) ZCapFree(); return false; }
+    if (!LZ.h) {
+        LZ.lw = 100; LZ.lh = 100;
+        LZ.h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
+        if (!LZ.h) return false;
+        SetWindowDisplayAffinity(LZ.h, 0x00000011);           // WDA_EXCLUDEFROMCAPTURE: the lens never sees itself
     }
+    if (gZoomSmooth && gAnim) Approach(gZoomT, want ? 1.f : 0.f, dt, want ? 16.f : 24.f); else gZoomT = want ? 1.f : 0.f;
+    if (gZoomT <= 0.002f) { ZoomHide(); return false; }
+
     HWND fg = GetForegroundWindow();
     HMONITOR hm = MonitorFromWindow(fg ? fg : hWnd, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(hm, &mi);
@@ -2600,33 +2658,41 @@ static bool ZoomUpdate(float dt) {
     int x = cxp - w / 2, y = cyp - h / 2;
     float e = gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f;
     float f = 1.f + (gZoomLvl / 10.f - 1.f) * e;
-    if (w != gZLastW || h != gZLastH || (int)gZoomCircle != gZLastCircle) {
-        SetWindowPos(gZMag, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        HRGN rg = gZoomCircle ? CreateEllipticRgn(0, 0, w + 1, h + 1) : CreateRoundRectRgn(0, 0, w + 1, h + 1, (int)(14 * sc), (int)(14 * sc));
-        SetWindowRgn(gZHost, rg, TRUE);
-    }
-    SetWindowPos(gZHost, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    MAGXF mx; memset(&mx, 0, sizeof mx); mx.v[0][0] = f; mx.v[1][1] = f; mx.v[2][2] = 1.f;
-    magXfP(gZMag, &mx);
-    float sw = w / f, sh = h / f;
-    RECT src; src.left = (LONG)(cxp - sw / 2); src.top = (LONG)(cyp - sh / 2); src.right = (LONG)(src.left + sw); src.bottom = (LONG)(src.top + sh);
-    magSrcP(gZMag, src);
-    InvalidateRect(gZMag, nullptr, TRUE);
-    BYTE a = (BYTE)(255.f * (gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f));
-    if (a != gZLastAlpha) { SetLayeredWindowAttributes(gZHost, 0, a, LWA_ALPHA); gZLastAlpha = a; }
-    if (LZ.h) {                                                // glowing border drawn just around the lens
-        float lw = w / sc, lh = h / sc, rr = gZoomCircle ? std::min(lw, lh) / 2.f : 7.f;
-        bool redraw = w != gZLastW || h != gZLastH || (int)gZoomCircle != gZLastCircle || gZoomBorder != gZLastBorder || fabsf(LZ.s - sc) > 0.01f;
-        LZ.lw = lw + 28; LZ.lh = lh + 28; LZ.Ensure(sc);
-        if (redraw && LZ.Begin()) { RenderZoomRing(lw, lh, rr); if (LZ.dcrt->EndDraw() == D2DERR_RECREATE_TARGET) { LZ.Free(); LZ.s = 0; } }
-        if (LZ.dcrt) {
-            POINT pos = { x - (int)(14 * sc), y - (int)(14 * sc) };
-            LZ.Present(&pos, a / 255.f);
-            SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    if ((gZC.mon != hm || !gZC.dup) && GetTickCount() >= gZC.retryAt) { if (!ZCapInit(hm)) gZC.retryAt = GetTickCount() + 700; }
+    int sw = std::max(8, (int)lroundf(w / f)), sh = std::max(8, (int)lroundf(h / f));
+    bool ok = gZC.mon == hm && ZCapGrab(cxp - sw / 2, cyp - sh / 2, sw, sh);
+
+    float lw = w / sc, lh = h / sc, rr = gZoomCircle ? std::min(lw, lh) / 2.f : 8.f;
+    void* prevRT = LZ.dcrt;
+    LZ.lw = lw + 28; LZ.lh = lh + 28; LZ.Ensure(sc);
+    if (LZ.dcrt != prevRT) { SafeRelease(gZBrush); SafeRelease(gZBmp); gZBmpRT = nullptr; }
+    if (!LZ.Begin()) return true;
+    D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(Rc(14, 14, lw, lh), rr, rr);
+    if (ok) {
+        if (!gZBmp || gZBmpRT != (void*)LZ.dcrt || gZBmpW != sw || gZBmpH != sh) {
+            SafeRelease(gZBrush); SafeRelease(gZBmp);
+            D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
+            if (SUCCEEDED(LZ.dcrt->CreateBitmap(D2D1::SizeU(sw, sh), bp, &gZBmp)))
+                LZ.dcrt->CreateBitmapBrush(gZBmp, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR), &gZBrush);
+            gZBmpRT = LZ.dcrt; gZBmpW = sw; gZBmpH = sh;
         }
+        if (gZBmp && gZBrush) {
+            gZBmp->CopyFromMemory(nullptr, gZC.px.data(), (UINT32)sw * 4);
+            D2D1_SIZE_F bs = gZBmp->GetSize();                  // DIPs of the bitmap at 96 dpi
+            gZBrush->SetTransform(D2D1::Matrix3x2F::Scale(D2D1::SizeF(lw / bs.width, lh / bs.height)) * D2D1::Matrix3x2F::Translation(14, 14));
+            LZ.dcrt->FillRoundedRectangle(shape, gZBrush);
+        }
+    } else {
+        LZ.dcrt->FillRoundedRectangle(shape, B(D2D1::ColorF(0.04f, 0.04f, 0.04f, 0.92f)));
+        Txt(L"Can't capture this screen", 14, 14 + lh / 2 - 12, lw, 24, 12, 1, Wa(0.8f), 1);
     }
-    gZLastW = w; gZLastH = h; gZLastCircle = gZoomCircle; gZLastBorder = gZoomBorder;
-    return true;                                               // keep updating every frame while the lens is up
+    RenderZoomRing(lw, lh, rr);
+    if (LZ.dcrt->EndDraw() == D2DERR_RECREATE_TARGET) { LZ.Free(); LZ.s = 0; SafeRelease(gZBrush); SafeRelease(gZBmp); return true; }
+    POINT pos = { x - (int)(14 * sc), y - (int)(14 * sc) };
+    LZ.Present(&pos, gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f);
+    if (!gZShown) { SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); gZShown = true; }
+    return true;                                               // update every frame while the lens is up
 }
 static void Identify() {
     if (LI.size() != MON.size()) {
