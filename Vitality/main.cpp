@@ -255,7 +255,7 @@ static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,
 static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
 static bool gExt = false, gRebuild = false;
 static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true;
-static int  gZoomSharp = 35;
+static int  gZoomSharp = 15; static bool gZoomCrisp = true;
 static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
 static std::vector<Profile> P;
@@ -547,7 +547,7 @@ static void WriteIniNow() {
     WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn); WI(L"App", L"MaxRanges", gExt);
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
-    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomSharp", gZoomSharp); WI(L"App", L"ZoomOffY", gZoomOffY);
+    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomSharp", gZoomSharp); WI(L"App", L"ZoomCrisp", gZoomCrisp); WI(L"App", L"ZoomOffY", gZoomOffY);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -605,7 +605,7 @@ static void LoadIni() {
     gZoomKey = std::max(2, std::min(254, RI(L"App", L"ZoomKey", VK_XBUTTON2)));
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(160, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(100, std::min(900, RI(L"App", L"ZoomH", 300)));
-    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomSharp = std::max(0, std::min(100, RI(L"App", L"ZoomSharp", 35))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
+    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomSharp = std::max(0, std::min(100, RI(L"App", L"ZoomSharp", 15))); gZoomCrisp = RI(L"App", L"ZoomCrisp", 1) != 0; gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
@@ -1264,24 +1264,26 @@ static void BuildUI() {
     }
     // ---------- page 5: zoom
     {
-        CD(5, cx, 150, colW, 300, L"ZOOM LENS");
+        CD(5, cx, 150, colW, 306, L"ZOOM LENS");
         TG(5, cx + 18, 186, colW - 36, L"Enable zoom", false, []() { return gZoomOn ? 1 : 0; }, [](int v) { gZoomOn = v != 0; SetTimerZoom(); SaveIni(); });
         { Item it = MK(T_ZKEY, 5, cx + 18, 226, colW - 36, 34); it.click = []() {
             gZoomCap = true; for (int k = 0; k < 256; k++) gZCapDown[k] = (GetAsyncKeyState(k) & 0x8000) != 0; Kick(); }; IT.push_back(it); }
         TG(5, cx + 18, 266, colW - 36, L"Hold to zoom (off = press to toggle)", false, []() { return gZoomHold ? 1 : 0; }, [](int v) { gZoomHold = v != 0; SaveIni(); });
         TG(5, cx + 18, 306, colW - 36, L"Smooth zoom-in animation", false, []() { return gZoomSmooth ? 1 : 0; }, [](int v) { gZoomSmooth = v != 0; SaveIni(); });
         SL(5, cx + 18, 348, colW - 36, L"Zoom level", 12, 80, 25, false, []() { return gZoomLvl; }, [](int v) { gZoomLvl = v; SaveIni(); },
-           [](int v) { wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
+           [](int v) { if (gZoomCrisp) return F(L"%dx  crisp", std::max(2, (int)lroundf(v / 10.f))); wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
         IT.back().toDisp = [](int v) { return v * 10; }; IT.back().fromDisp = [](int p) { return (int)lroundf(p / 10.f); };
-        SL(5, cx + 18, 398, colW - 36, L"Sharpness", 0, 100, 35, false, []() { return gZoomSharp; }, [](int v) { gZoomSharp = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); });
-        CD(5, c2, 150, colW, 300, L"LENS");
+        SL(5, cx + 18, 398, colW - 36, L"Sharpness (smooth mode)", 0, 100, 15, false, []() { return gZoomSharp; }, [](int v) { gZoomSharp = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); },
+           []() { return !gZoomCrisp; });
+        CD(5, c2, 150, colW, 306, L"LENS");
         SL(5, c2 + 18, 186, colW - 36, L"Lens width", 160, 1200, 420, false, []() { return gZoomW; }, [](int v) { gZoomW = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
         SL(5, c2 + 18, 234, colW - 36, L"Lens height", 100, 900, 300, false, []() { return gZoomH; }, [](int v) { gZoomH = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
         TG(5, c2 + 18, 282, colW - 36, L"Circle lens", false, []() { return gZoomCircle ? 1 : 0; }, [](int v) { gZoomCircle = v != 0; SaveIni(); });
         SL(5, c2 + 18, 322, colW - 36, L"Border glow", 0, 100, 60, false, []() { return gZoomBorder; }, [](int v) { gZoomBorder = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); });
+        TG(5, c2 + 18, 418, colW - 36, L"Crisp pixels (whole zoom steps, zero blur)", false, []() { return gZoomCrisp ? 1 : 0; }, [](int v) { gZoomCrisp = v != 0; SaveIni(); });
         SL(5, c2 + 18, 370, colW - 36, L"Vertical offset", -400, 400, 0, false, []() { return gZoomOffY; }, [](int v) { gZoomOffY = v; SaveIni(); }, [](int v) { return F(L"%+d px", v); });
-        CD(5, cx, 464, 854, 148, L"LENS PREVIEW");
-        BT(5, cx + 854 - 18 - 150, 464 + 100, 150, 32, L"TEST LENS", []() { gZoomTest = true; gZoomTestUntil = GetTickCount() + 2600; Kick(); }, 1);
+        CD(5, cx, 468, 854, 144, L"LENS PREVIEW");
+        BT(5, cx + 854 - 18 - 150, 468 + 96, 150, 32, L"TEST LENS", []() { gZoomTest = true; gZoomTestUntil = GetTickCount() + 2600; Kick(); }, 1);
     }
     // ---------- page 4: profiles
     {
@@ -2669,7 +2671,7 @@ static bool ZEnsureBmp(ID2D1Bitmap1*& b, int w, int h, D2D1_BITMAP_OPTIONS opt, 
     cw = w; ch = h; return true;
 }
 // Renders the lens (cubic upscale, optional sharpen, shaped mask, glow ring) on the GPU and copies it into LZ's pixels.
-static bool ZoomRenderGPU(int w, int h, float pad, float rr, float sc, const D2D1_RECT_F& src) {
+static bool ZoomRenderGPU(int w, int h, float pad, float rr, float sc, const D2D1_RECT_F& src, const D2D1_RECT_F& dst, bool crisp) {
     if (!gZDC || !gZSrc || !LZ.bits) return false;
     int pw = LZ.pw, ph = LZ.ph;
     if (!ZEnsureBmp(gZMid, w, h, D2D1_BITMAP_OPTIONS_TARGET, gZMidW, gZMidH)) return false;
@@ -2680,14 +2682,14 @@ static bool ZoomRenderGPU(int w, int h, float pad, float rr, float sc, const D2D
     gZDC->BeginDraw();
     gZDC->SetTransform(D2D1::Matrix3x2F::Identity());
     gZDC->Clear(D2D1::ColorF(0, 0, 0, 1));
-    gZDC->DrawBitmap(gZSrc, D2D1::RectF(0, 0, (float)w, (float)h), 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
+    gZDC->DrawBitmap(gZSrc, dst, 1.f, crisp ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
     if (FAILED(gZDC->EndDraw())) return false;
     // pass 2: sharpen, mask to the lens shape, glow ring
     ID2D1Image* img = gZMid; img->AddRef();
-    if (gZSharpFx && gZoomSharp > 0) {
+    if (!crisp && gZSharpFx && gZoomSharp > 0) {
         gZSharpFx->SetInput(0, gZMid);
-        gZSharpFx->SetValue(0 /* SHARPNESS */, gZoomSharp / 10.f);
-        gZSharpFx->SetValue(1 /* THRESHOLD */, 0.f);
+        gZSharpFx->SetValue(0 /* SHARPNESS */, gZoomSharp / 100.f * 3.f);
+        gZSharpFx->SetValue(1 /* THRESHOLD */, 0.04f);          // leave fine noise and aliasing alone
         img->Release(); gZSharpFx->GetOutput(&img);
     }
     gZDC->SetTarget(gZTgt);
@@ -2756,12 +2758,17 @@ static bool ZoomUpdate(float dt) {
     LZ.lw = lw + 28; LZ.lh = lh + 28; LZ.Ensure(sc);
     if (ok && gZSrc && gZDC) {
         const RECT& o = gZC.out;
-        float fx = (float)(cxp - o.left) - sw / 2.f, fy = (float)(cyp - o.top) - sh / 2.f;
+        bool crisp = gZoomCrisp;
+        float fz = crisp ? std::max(2.f, roundf(gZoomLvl / 10.f)) : f;            // crisp: whole steps, every game pixel an exact square
+        int sw2 = std::max(4, (int)ceilf(w / fz)), sh2 = std::max(4, (int)ceilf(h / fz));
         float ow = (float)(o.right - o.left), oh = (float)(o.bottom - o.top);
-        fx = std::max(0.f, std::min(ow - sw, fx)); fy = std::max(0.f, std::min(oh - sh, fy));
-        D2D1_RECT_F srcR = D2D1::RectF(fx, fy, fx + sw, fy + sh);
-        float pad = 14.f * sc, rrp = gZoomCircle ? std::min(w, h) / 2.f : 8.f * sc;
-        if (ZoomRenderGPU(w, h, pad, rrp, sc, srcR)) {
+        float fx = floorf((float)(cxp - o.left) - sw2 / 2.f), fy = floorf((float)(cyp - o.top) - sh2 / 2.f);   // pixel-aligned: no shimmer
+        fx = std::max(0.f, std::min(ow - sw2, fx)); fy = std::max(0.f, std::min(oh - sh2, fy));
+        D2D1_RECT_F srcR = D2D1::RectF(fx, fy, fx + sw2, fy + sh2);
+        float dw = sw2 * fz, dh = sh2 * fz, dx = floorf((w - dw) / 2.f), dy = floorf((h - dh) / 2.f);
+        D2D1_RECT_F dstR = D2D1::RectF(dx, dy, dx + dw, dy + dh);
+        float pad = roundf(14.f * sc), rrp = gZoomCircle ? std::min(w, h) / 2.f : 8.f * sc;
+        if (ZoomRenderGPU(w, h, pad, rrp, sc, srcR, dstR, crisp)) {
             POINT pos = { x - (int)pad, y - (int)pad };
             LZ.Present(&pos, gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f);
             if (!gZShown) { SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); gZShown = true; }
