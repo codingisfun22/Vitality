@@ -20,6 +20,7 @@
 #include <d2d1_1.h>
 #include <d2d1_1helper.h>
 #include <commdlg.h>
+#include <winhttp.h>
 #include <dwrite.h>
 #include <dwrite_1.h>
 #include <algorithm>
@@ -34,6 +35,7 @@
 #include <cwchar>
 #include <cwctype>
 #include <cmath>
+#include <ctime>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -44,6 +46,7 @@
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "winhttp.lib")
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -105,6 +108,76 @@ static int MonIndexByDev(const std::wstring& d) {
     for (int i = 0; i < (int)MON.size(); i++) if (!_wcsicmp(MON[i].dev.c_str(), d.c_str())) return i;
     return -1;
 }
+static BOOL CALLBACK MonRefreshEnum(HMONITOR hm, HDC, LPRECT, LPARAM) {
+    MONITORINFOEXW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi;
+    if (!GetMonitorInfoW(hm, &mi)) return TRUE;
+    int i = MonIndexByDev(mi.szDevice);
+    if (i < 0) return TRUE;
+    MON[i].rc = mi.rcMonitor; MON[i].primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) MON[i].hz = (int)dm.dmDisplayFrequency;
+    return TRUE;
+}
+static void RefreshMons() { EnumDisplayMonitors(nullptr, nullptr, MonRefreshEnum, 0); }
+
+// ================================================================== HDR (Windows advanced color)
+struct VAdvGet  { DISPLAYCONFIG_DEVICE_INFO_HEADER header; UINT32 value; UINT32 colorEncoding; UINT32 bitsPerColorChannel; };
+struct VAdvGet2 { DISPLAYCONFIG_DEVICE_INFO_HEADER header; UINT32 value; UINT32 colorEncoding; UINT32 bitsPerColorChannel; UINT32 activeColorMode; };
+struct VAdvSet  { DISPLAYCONFIG_DEVICE_INFO_HEADER header; UINT32 value; };
+static volatile LONG gHdrMask = 0, gHdrSupMask = 0;            // bit per screen index: HDR on / HDR capable
+static LUID gHdrAdp[32]; static UINT32 gHdrTid[32]; static bool gHdrNewApi[32];
+static bool ScanHdr() {                                          // returns true when anything changed
+    LONG on = 0, sup = 0;
+    UINT32 np = 0, nm = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &np, &nm) == ERROR_SUCCESS && np) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(np); std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm ? nm : 1);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &np, paths.data(), &nm, modes.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < np; i++) {
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME sn; memset(&sn, 0, sizeof sn);
+                sn.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME; sn.header.size = sizeof sn;
+                sn.header.adapterId = paths[i].sourceInfo.adapterId; sn.header.id = paths[i].sourceInfo.id;
+                if (DisplayConfigGetDeviceInfo(&sn.header) != ERROR_SUCCESS) continue;
+                int mi = MonIndexByDev(sn.viewGdiDeviceName);
+                if (mi < 0 || mi >= 32) continue;
+                gHdrAdp[mi] = paths[i].targetInfo.adapterId; gHdrTid[mi] = paths[i].targetInfo.id;
+                bool s2 = false, e2 = false, ok2 = false;
+                {   // Windows 11 24H2+: tells HDR apart from auto color management
+                    VAdvGet2 a; memset(&a, 0, sizeof a);
+                    a.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)15; a.header.size = sizeof a;
+                    a.header.adapterId = paths[i].targetInfo.adapterId; a.header.id = paths[i].targetInfo.id;
+                    if (DisplayConfigGetDeviceInfo(&a.header) == ERROR_SUCCESS) { ok2 = true; s2 = (a.value >> 4) & 1; e2 = a.activeColorMode == 2; }
+                }
+                if (!ok2) {
+                    VAdvGet a; memset(&a, 0, sizeof a);
+                    a.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)9; a.header.size = sizeof a;
+                    a.header.adapterId = paths[i].targetInfo.adapterId; a.header.id = paths[i].targetInfo.id;
+                    if (DisplayConfigGetDeviceInfo(&a.header) != ERROR_SUCCESS) continue;
+                    bool wide = (a.value >> 2) & 1;                  // wide color on an SDR screen, not HDR
+                    s2 = (a.value & 1) && !wide && !((a.value >> 3) & 1);
+                    e2 = ((a.value >> 1) & 1) && !wide;
+                }
+                gHdrNewApi[mi] = ok2;
+                if (s2 || e2) sup |= 1L << mi;
+                if (e2) on |= 1L << mi;
+            }
+        }
+    }
+    bool ch = on != gHdrMask || sup != gHdrSupMask;
+    InterlockedExchange(&gHdrMask, on); InterlockedExchange(&gHdrSupMask, sup);
+    return ch;
+}
+static bool HdrOn(int i)  { return i >= 0 && i < 32 && ((gHdrMask >> i) & 1); }
+static bool HdrSup(int i) { return i >= 0 && i < 32 && ((gHdrSupMask >> i) & 1); }
+static bool SetHdr(int i, bool on) {
+    if (i < 0 || i >= 32) return false;
+    VAdvSet s; memset(&s, 0, sizeof s);
+    s.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)(gHdrNewApi[i] ? 16 : 10); s.header.size = sizeof s;
+    s.header.adapterId = gHdrAdp[i]; s.header.id = gHdrTid[i]; s.value = on ? 1u : 0u;
+    if (DisplayConfigSetDeviceInfo(&s.header) == ERROR_SUCCESS) return true;
+    s.header.type = (DISPLAYCONFIG_DEVICE_INFO_TYPE)10;
+    return DisplayConfigSetDeviceInfo(&s.header) == ERROR_SUCCESS;
+}
+static std::wstring HdrList(bool selectedOnly);
 
 // ================================================================== GPU displays (NVIDIA + AMD)
 struct GpuDisp { int vendor; void* h; int ai, di; int orig, mn, mx, neutral; int mon; std::wstring name; };   // vendor 0 NVIDIA, 1 AMD
@@ -413,6 +486,7 @@ static DWORD WINAPI Worker(LPVOID) {
         bool gDefault = true;
         for (int i = 0; i < NG; i++) if (fabsf(s.g[i] - GDEF[i]) > 0.01f) gDefault = false;
         for (int i = 0; i < (int)MON.size(); i++) {
+            if (i < 32 && ((gHdrMask >> i) & 1)) { pct[i] = 100; last[i].clear(); continue; }   // Windows ignores gamma tables in HDR
             bool on = en && MaskOn(s.mask, i) && !gDefault;
             WORD r[3][256];
             if (!on && MON[i].ok) memcpy(r, MON[i].orig, sizeof r);
@@ -480,6 +554,78 @@ static void PostState(const AState& s, bool force) {
     SetEvent(gEvt);
 }
 
+// ================================================================== safe exit watchdog
+// A tiny copy of Vitality waits in the background. If Vitality ends without a clean exit
+// (crash, Task Manager), it puts every screen's gamma and GPU vibrance back to how they were.
+// The color layer needs nothing: Windows removes it when the process ends.
+struct GuardShm {
+    LONG clean, nMon, nGpu, pad;
+    wchar_t dev[MAXMON][32]; WORD ramp[MAXMON][3][256]; BYTE rampOk[MAXMON];
+    int gpuVendor[4], gpuOrig[4]; wchar_t gpuName[4][96];
+};
+static HANDLE gGuardMap = nullptr, gGuardProc = nullptr; static GuardShm* gGuardShm = nullptr; static bool gGuardOn = true;
+static void CopyW(wchar_t* dst, size_t cap, const std::wstring& s) {
+    size_t n = std::min(cap - 1, s.size()); memcpy(dst, s.c_str(), n * sizeof(wchar_t)); dst[n] = 0;
+}
+static std::wstring GuardName(DWORD pid) { return L"Local\\VitalityGuard" + std::to_wstring(pid); }
+static void GuardArm() {
+    if (!gGuardShm) {
+        gGuardMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(GuardShm), GuardName(GetCurrentProcessId()).c_str());
+        if (!gGuardMap) return;
+        gGuardShm = (GuardShm*)MapViewOfFile(gGuardMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GuardShm));
+        if (!gGuardShm) return;
+        memset(gGuardShm, 0, sizeof(GuardShm));
+        int n = std::min((int)MON.size(), MAXMON);
+        for (int i = 0; i < n; i++) {
+            CopyW(gGuardShm->dev[i], 32, MON[i].dev);
+            memcpy(gGuardShm->ramp[i], MON[i].orig, sizeof MON[i].orig);
+            gGuardShm->rampOk[i] = MON[i].ok ? 1 : 0;
+        }
+        gGuardShm->nMon = n;
+        int g = std::min((int)NV.size(), 4);
+        for (int d = 0; d < g; d++) { gGuardShm->gpuVendor[d] = NV[d].vendor; gGuardShm->gpuOrig[d] = NV[d].orig; CopyW(gGuardShm->gpuName[d], 96, NV[d].name); }
+        gGuardShm->nGpu = g;
+    }
+    InterlockedExchange(&gGuardShm->clean, 0);
+    if (gGuardProc && WaitForSingleObject(gGuardProc, 0) == WAIT_TIMEOUT) return;
+    if (gGuardProc) { CloseHandle(gGuardProc); gGuardProc = nullptr; }
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cl = L"\"" + std::wstring(exe) + L"\" --guard " + std::to_wstring(GetCurrentProcessId());
+    std::vector<wchar_t> buf(cl.begin(), cl.end()); buf.push_back(0);
+    STARTUPINFOW si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    PROCESS_INFORMATION pi; memset(&pi, 0, sizeof pi);
+    if (CreateProcessW(exe, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread); gGuardProc = pi.hProcess;
+    }
+}
+static void GuardDisarm() { if (gGuardShm) InterlockedExchange(&gGuardShm->clean, 1); }
+static void InitNvapi(); static void InitAdl(); static void InitMonitors();
+static int GuardMain(DWORD pid) {
+    HANDLE pr = OpenProcess(SYNCHRONIZE, FALSE, pid);
+    HANDLE mp = OpenFileMappingW(FILE_MAP_READ, FALSE, GuardName(pid).c_str());
+    const GuardShm* g = mp ? (const GuardShm*)MapViewOfFile(mp, FILE_MAP_READ, 0, 0, sizeof(GuardShm)) : nullptr;
+    if (!pr || !g) return 0;
+    WaitForSingleObject(pr, INFINITE);
+    if (g->clean) return 0;
+    for (int i = 0; i < g->nMon && i < MAXMON; i++) {
+        WORD r[3][256];
+        if (g->rampOk[i]) memcpy(r, g->ramp[i], sizeof r);
+        else for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(v * 257);
+        HDC dc = CreateDCW(g->dev[i], nullptr, nullptr, nullptr);
+        if (dc) { SetDeviceGammaRamp(dc, r); DeleteDC(dc); }
+    }
+    if (g->nGpu > 0) {
+        InitMonitors(); InitNvapi(); InitAdl();
+        for (size_t d = 0; d < NV.size(); d++) {
+            int k = -1;
+            for (int j = 0; j < g->nGpu && j < 4; j++) if (g->gpuVendor[j] == NV[d].vendor && NV[d].name == g->gpuName[j]) { k = j; break; }
+            if (k < 0 && (int)d < g->nGpu && g->gpuVendor[d] == NV[d].vendor) k = (int)d;
+            if (k >= 0) SetVib(NV[d], std::max(NV[d].mn, std::min(NV[d].mx, g->gpuOrig[k])));
+        }
+    }
+    return 0;
+}
+
 // ================================================================== key binds
 struct Bind { UINT mod, vk; const wchar_t* label; bool failed; };
 static const int NB = 10;
@@ -522,6 +668,10 @@ static std::wstring BindText(const Bind& b) {
 }
 
 // ================================================================== INI + startup
+static const wchar_t* APP_VER = L"1.1.0";
+static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2 update available, 3 failed, 4 checking
+static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
+static bool gResStretch = false;
 static std::wstring gIniBuf, gIniSec;
 static void WS(const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
     if (gIniSec != sec) { gIniSec = sec; gIniBuf += L"["; gIniBuf += sec; gIniBuf += L"]\r\n"; }
@@ -548,6 +698,8 @@ static void WriteIniNow() {
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
     WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY);
+    WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
+    WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -606,6 +758,8 @@ static void LoadIni() {
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(160, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(100, std::min(900, RI(L"App", L"ZoomH", 300)));
     gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
+    gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gHzSeen = RS(L"App", L"HzSeen");
+    gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0;
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
@@ -841,14 +995,17 @@ struct Item {
     std::function<std::wstring(int)> fmt; std::function<void()> click; std::function<std::wstring()> dyn;
     std::function<bool()> active;
     std::function<int(int)> toDisp, fromDisp; int amn, amx;
+    std::function<bool()> shown;
     float hov, prs, vis, flash; Spring sp; bool init; int card; int smask;
 };
 struct CardDef { int page; RF r; std::wstring title; };
 static std::vector<Item> IT;
 static std::vector<CardDef> CARDS;
 static RF gEditName, gEditTitle;
-static const int NPAGES = 6;
-static const int PG_S0 = 6, PG_S1 = 7, PG_S2 = 8, PG_SC = 9, PG_GLOBAL = 10, PG_COMPACT = 11, PG_SHARE = 12, PG_WIZ = 13;
+static const int NPAGES = 7;
+static const int PG_S0 = 7, PG_S1 = 8, PG_S2 = 9, PG_S3 = 10, PG_SC = 11, PG_GLOBAL = 12, PG_COMPACT = 13, PG_SHARE = 14, PG_WIZ = 15, PG_RESC = 16;
+static const float NAVY = 100.f, NAVS = 42.f;
+static const float RCX = 340, RCY = 220, RCW = 440, RCH = 240;     // display-mode confirm panel
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
 
 static void Kick() { gDirty = true; }
@@ -1112,6 +1269,209 @@ static void CloseWizard(bool keep) {
 }
 static void WizGo(int d) { gWizStep = std::max(0, std::min(4, gWizStep + d)); gWizStepT = 0.f; gPatchDirty = true; Kick(); }
 
+// ---- update checker (asks GitHub for the latest release tag only)
+struct UpdRes { int state; bool manual; std::wstring tag; };
+static int VerCmp(const std::wstring& a, const std::wstring& b) {
+    int va[3] = { 0, 0, 0 }, vb[3] = { 0, 0, 0 };
+    auto parse = [](const std::wstring& t, int* v) {
+        size_t i = 0; int k = 0;
+        while (i < t.size() && !iswdigit(t[i])) i++;
+        for (; i < t.size() && k < 3; i++) {
+            if (iswdigit(t[i])) { if (v[k] < 100000) v[k] = v[k] * 10 + (t[i] - L'0'); }
+            else if (t[i] == L'.') k++;
+            else break;
+        }
+    };
+    parse(a, va); parse(b, vb);
+    for (int k = 0; k < 3; k++) if (va[k] != vb[k]) return va[k] < vb[k] ? -1 : 1;
+    return 0;
+}
+static DWORD WINAPI UpdThread(LPVOID p) {
+    UpdRes* r = new UpdRes(); r->manual = p != nullptr; r->state = 3;
+    HINTERNET ses = WinHttpOpen(L"Vitality-UpdateCheck", 4 /* automatic proxy */, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = WinHttpOpen(L"Vitality-UpdateCheck", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (ses) {
+        WinHttpSetTimeouts(ses, 6000, 6000, 6000, 8000);
+        HINTERNET con = WinHttpConnect(ses, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0);
+        HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", L"/repos/codingisfun22/Vitality/releases/latest", nullptr, WINHTTP_NO_REFERER,
+                                                 WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+        if (req && WinHttpSendRequest(req, L"Accept: application/vnd.github+json\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+            WinHttpReceiveResponse(req, nullptr)) {
+            DWORD code = 0, len = sizeof code;
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX);
+            if (code == 404) r->state = 1;                       // no release published yet
+            else if (code == 200) {
+                std::string body; DWORD avail = 0;
+                while (body.size() < (1u << 20) && WinHttpQueryDataAvailable(req, &avail) && avail) {
+                    std::string chunk(avail, '\0'); DWORD got = 0;
+                    if (!WinHttpReadData(req, &chunk[0], avail, &got) || !got) break;
+                    body.append(chunk.data(), got);
+                }
+                size_t k = body.find("\"tag_name\"");
+                size_t col = k == std::string::npos ? k : body.find(':', k);
+                size_t a = col == std::string::npos ? col : body.find('"', col + 1);
+                size_t b = a == std::string::npos ? a : body.find('"', a + 1);
+                if (b != std::string::npos && b - a > 1 && b - a < 40) {
+                    for (size_t i = a + 1; i < b; i++) if (body[i] > 32 && body[i] < 127) r->tag += (wchar_t)body[i];
+                    r->state = VerCmp(APP_VER, r->tag) < 0 ? 2 : 1;
+                }
+            }
+        }
+        if (req) WinHttpCloseHandle(req);
+        if (con) WinHttpCloseHandle(con);
+        WinHttpCloseHandle(ses);
+    }
+    if (!hWnd || !PostMessageW(hWnd, WM_APP + 5, 0, (LPARAM)r)) delete r;
+    return 0;
+}
+static void StartUpdateCheck(bool manual) {
+    if (gUpdThread) {
+        if (WaitForSingleObject(gUpdThread, 0) == WAIT_TIMEOUT) return;
+        CloseHandle(gUpdThread); gUpdThread = nullptr;
+    }
+    if (manual) ShowToast(L"UPDATES", L"Checking...", -1.f);
+    int prev = gUpdState; gUpdState = 4;
+    gUpdThread = CreateThread(nullptr, 0, UpdThread, manual ? (LPVOID)1 : nullptr, 0, nullptr);
+    if (!gUpdThread) gUpdState = prev == 4 ? 3 : prev;
+    Kick();
+}
+static void OpenUpdatePage() { ShellExecuteW(nullptr, L"open", L"https://github.com/codingisfun22/Vitality/releases/latest", nullptr, nullptr, SW_SHOWNORMAL); }
+static void TrayBalloon(const std::wstring& title, const std::wstring& text) {
+    NOTIFYICONDATAW n = nid; n.uFlags = NIF_INFO; n.dwInfoFlags = NIIF_INFO;
+    CopyW(n.szInfoTitle, 64, title); CopyW(n.szInfo, 256, text);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+static std::wstring UpdText() {
+    if (gUpdState == 1) return L"You're up to date";
+    if (gUpdState == 2) return L"Update available: " + gUpdTag;
+    if (gUpdState == 3) return L"Couldn't reach GitHub";
+    if (gUpdState == 4) return L"Checking for updates...";
+    return L"Not checked yet";
+}
+
+// ---- resolution, refresh rate, HDR
+struct DMode { int w, h, hz; };
+static int gResMon = 0; static std::vector<DMode> gRM; static DMode gRCur = { 0, 0, 0 };
+static bool gResConfirm = false; static DWORD gResUntil = 0; static std::wstring gResDev, gResDesc; static float gResT = 0.f;
+static DEVMODEW gResOld, gResNew;
+static DMode CurMode(int mi) {
+    DMode m = { 0, 0, 0 };
+    if (mi < 0 || mi >= (int)MON.size()) return m;
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    if (EnumDisplaySettingsW(MON[mi].dev.c_str(), ENUM_CURRENT_SETTINGS, &dm)) { m.w = (int)dm.dmPelsWidth; m.h = (int)dm.dmPelsHeight; m.hz = (int)dm.dmDisplayFrequency; }
+    return m;
+}
+static std::vector<DMode> ModesOf(int mi) {
+    std::vector<DMode> v;
+    if (mi < 0 || mi >= (int)MON.size()) return v;
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    DWORD bpp = EnumDisplaySettingsW(MON[mi].dev.c_str(), ENUM_CURRENT_SETTINGS, &dm) ? dm.dmBitsPerPel : 0;
+    for (DWORD k = 0; k < 6000; k++) {
+        memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+        if (!EnumDisplaySettingsExW(MON[mi].dev.c_str(), k, &dm, 0)) break;
+        if (bpp && dm.dmBitsPerPel != bpp) continue;
+        if (dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480 || dm.dmDisplayFrequency < 24) continue;
+        DMode m = { (int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency };
+        bool dup = false; for (auto& e : v) if (e.w == m.w && e.h == m.h && e.hz == m.hz) { dup = true; break; }
+        if (!dup) v.push_back(m);
+    }
+    return v;
+}
+static DMode NativeOf(const std::vector<DMode>& v) {
+    DMode b = { 0, 0, 0 };
+    for (auto& m : v) {
+        long long a = (long long)m.w * m.h, ab = (long long)b.w * b.h;
+        if (a > ab || (a == ab && m.hz > b.hz)) b = m;
+    }
+    return b;
+}
+static int MaxHzAt(const std::vector<DMode>& v, int w, int h) { int b = 0; for (auto& m : v) if (m.w == w && m.h == h) b = std::max(b, m.hz); return b; }
+static void ResRefresh() {
+    if (MON.empty()) { gRM.clear(); gRCur = { 0, 0, 0 }; return; }
+    gResMon = std::max(0, std::min((int)MON.size() - 1, gResMon));
+    gRM = ModesOf(gResMon); gRCur = CurMode(gResMon);
+}
+static std::wstring ModeText(int w, int h, int hz) {
+    return std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h) + (hz > 0 ? L"  \u00B7  " + std::to_wstring(hz) + L" Hz" : L"");
+}
+static void ResApply(int w, int h, int hz) {
+    if (gResConfirm || gResMon < 0 || gResMon >= (int)MON.size() || w <= 0 || h <= 0 || hz <= 0) return;
+    const std::wstring& dev = MON[gResMon].dev;
+    DEVMODEW old; memset(&old, 0, sizeof old); old.dmSize = sizeof old;
+    if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &old)) return;
+    DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
+    dm.dmPelsWidth = (DWORD)w; dm.dmPelsHeight = (DWORD)h; dm.dmDisplayFrequency = (DWORD)hz;
+    dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYFIXEDOUTPUT;
+    DMode n = NativeOf(gRM);
+    dm.dmDisplayFixedOutput = (gResStretch && !(w == n.w && h == n.h)) ? DMDFO_STRETCH : DMDFO_DEFAULT;
+    LONG rc = ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr, 0, nullptr);          // trial only: not saved until you keep it
+    if (rc != DISP_CHANGE_SUCCESSFUL) { dm.dmFields &= ~(DWORD)DM_DISPLAYFIXEDOUTPUT; rc = ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr, 0, nullptr); }
+    if (rc != DISP_CHANGE_SUCCESSFUL) { ShowToast(L"DISPLAY", L"Mode refused", -1.f); return; }
+    old.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYFIXEDOUTPUT;
+    gResOld = old; gResNew = dm; gResDev = dev;
+    gResDesc = L"Screen " + std::to_wstring(MON[gResMon].num) + L"  \u00B7  " + ModeText(w, h, hz);
+    gResConfirm = true; gResUntil = GetTickCount() + 15000;
+    Kick();
+}
+static void ResKeep() {
+    if (!gResConfirm) return;
+    gResConfirm = false;
+    if (ChangeDisplaySettingsExW(gResDev.c_str(), &gResNew, nullptr, CDS_UPDATEREGISTRY, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+        gResNew.dmFields &= ~(DWORD)DM_DISPLAYFIXEDOUTPUT;
+        ChangeDisplaySettingsExW(gResDev.c_str(), &gResNew, nullptr, CDS_UPDATEREGISTRY, nullptr);
+    }
+    ShowToast(L"DISPLAY", L"Mode kept", -1.f); Kick();
+}
+static void ResRevert() {
+    if (!gResConfirm) return;
+    gResConfirm = false;
+    if (ChangeDisplaySettingsExW(gResDev.c_str(), &gResOld, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL) {
+        gResOld.dmFields &= ~(DWORD)DM_DISPLAYFIXEDOUTPUT;
+        if (ChangeDisplaySettingsExW(gResDev.c_str(), &gResOld, nullptr, 0, nullptr) != DISP_CHANGE_SUCCESSFUL)
+            ChangeDisplaySettingsExW(gResDev.c_str(), nullptr, nullptr, 0, nullptr);       // back to the saved mode
+    }
+    ShowToast(L"DISPLAY", L"Changed back", -1.f); Kick();
+}
+static void ResPreset(int w, int h) {
+    int hz = MaxHzAt(gRM, w, h);
+    if (!hz) { ShowToast(L"DISPLAY", L"Not supported", -1.f); return; }
+    ResApply(w, h, hz);
+}
+static void ResMaxHz() {
+    int hz = MaxHzAt(gRM, gRCur.w, gRCur.h);
+    if (hz <= gRCur.hz) { ShowToast(L"REFRESH", F(L"Already max %d Hz", gRCur.hz), -1.f); return; }
+    ResApply(gRCur.w, gRCur.h, hz);
+}
+static void ResNative() { DMode n = NativeOf(gRM); ResPreset(n.w, n.h); }
+static void ToggleHdr() {
+    bool to = !HdrOn(gResMon);
+    if (!SetHdr(gResMon, to)) { ShowToast(L"HDR", L"Windows refused", -1.f); return; }
+    ShowToast(L"HDR", to ? L"Turning on" : L"Turning off", -1.f);
+    SetTimer(hWnd, 3, 900, nullptr);
+}
+static std::wstring HdrList(bool selectedOnly) {
+    std::wstring h;
+    for (int i = 0; i < (int)MON.size(); i++)
+        if (HdrOn(i) && (!selectedOnly || MaskOn(gMonMask, i))) h += (h.empty() ? L"" : L", ") + std::to_wstring(MON[i].num);
+    return h;
+}
+static void CheckRefreshHint() {                     // one-time tip when a screen runs below its best refresh rate
+    for (int i = 0; i < (int)MON.size(); i++) {
+        DMode c = CurMode(i); std::vector<DMode> v = ModesOf(i);
+        int mx = MaxHzAt(v, c.w, c.h);
+        if (c.hz > 0 && mx >= c.hz + 10) {
+            std::wstring key = MON[i].dev + L":" + std::to_wstring(c.hz) + L":" + std::to_wstring(mx);
+            if (gHzSeen.find(key) != std::wstring::npos) continue;
+            gHzSeen += L"|" + key; if (gHzSeen.size() > 220) gHzSeen.erase(0, gHzSeen.size() - 220); SaveIni();
+            ShowToast(L"REFRESH", std::to_wstring(c.hz) + L" of " + std::to_wstring(mx) + L" Hz", -1.f);
+            gNoteTitle = L"SCREEN " + std::to_wstring(MON[i].num) + L" RUNS AT " + std::to_wstring(c.hz) + L" HZ";
+            gNoteValue = L"It can do " + std::to_wstring(mx) + L" Hz. Open Resolution and press Max refresh rate.";
+            gNoteTarget = 1; gNoteUntil = GetTickCount() + 7000; Kick();
+            return;
+        }
+    }
+}
+
 // ---- builders
 static Item MK(IType t, int page, float x, float y, float w, float h) {
     Item it; it.t = t; it.page = page; it.r = { x, y, w, h }; it.mn = 0; it.mx = 0; it.def = INT_MIN; it.arg = 0; it.prof = false;
@@ -1162,11 +1522,13 @@ static void BuildUI() {
     { Item it = MK(T_HOLD, PG_GLOBAL, W - 378, 18, 62, 28); IT.push_back(it); }
     { Item it = MK(T_ICON, PG_GLOBAL, W - 504, 14, 36, 36); it.arg = 6; it.click = []() { ToggleCompact(); }; IT.push_back(it); }
     TG(PG_GLOBAL, W - 300, 15, 134, L"EFFECTS", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
-    const wchar_t* nav[NPAGES] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES", L"ZOOM" };
+    BT(PG_GLOBAL, W - 660, 18, 140, 28, L"", OpenUpdatePage, 1);
+    IT.back().dyn = []() { return L"UPDATE  " + gUpdTag; }; IT.back().shown = []() { return gUpdState == 2; };
+    const wchar_t* nav[NPAGES] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES", L"ZOOM", L"RESOLUTION" };
     for (int i = 0; i < NPAGES; i++) {
-        Item it = MK(T_NAV, PG_GLOBAL, 0, 100 + i * 46.f, SBW, 44); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
+        Item it = MK(T_NAV, PG_GLOBAL, 0, NAVY + i * NAVS, SBW, NAVS - 2); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
     }
-    SLA(PG_GLOBAL, 22, 396, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+    SLA(PG_GLOBAL, 22, 414, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
     LB(PG_GLOBAL, 22, H - PRV - 122, 160, 16, L"ACTIVE PROFILE", 2);
     BT(PG_GLOBAL, 22, H - PRV - 98, 30, 28, L"<", []() { SelectProfile(cur - 1); });
     LB(PG_GLOBAL, 56, H - PRV - 98, SBW - 112, 28, L"", 1, []() { return P[cur].name; });
@@ -1231,7 +1593,10 @@ static void BuildUI() {
             SLA(1, c2 + 18, 186 + (i - 5) * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GXMIN[i], GXMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
                [](int v) { return F(L"%d%%", v); });
         CD(1, cx, 442, colW, 170, L"RESPONSE CURVE");
-        LB(1, c2, 488, colW, 60, L"Applies to the screens selected on the Screens page. Works on any GPU and in exclusive fullscreen.", 2);
+        LB(1, c2, 488, colW, 110, L"", 2, []() {
+            std::wstring h = HdrList(true);
+            if (h.empty()) return std::wstring(L"Applies to the screens selected on the Screens page. Works on any GPU and in exclusive fullscreen.");
+            return L"HDR is on for screen " + h + L". Windows ignores gamma tables in HDR, so this page pauses there and comes back by itself when HDR is off. GPU vibrance and the color layer still work in HDR."; });
     }
     // ---------- page 2: color matrix
     {
@@ -1282,6 +1647,66 @@ static void BuildUI() {
         CD(5, cx, 440, 854, 172, L"LENS PREVIEW");
         BT(5, cx + 854 - 18 - 150, 440 + 124, 150, 32, L"TEST LENS", []() { gZoomTest = true; gZoomTestUntil = GetTickCount() + 2600; Kick(); }, 1);
     }
+    // ---------- page 6: resolution, refresh rate, HDR
+    {
+        ResRefresh();
+        CD(6, cx, 150, colW, 168, L"SCREEN");
+        BT(6, cx + 18, 184, 30, 28, L"<", []() { if (!MON.empty()) { gResMon = (gResMon + (int)MON.size() - 1) % (int)MON.size(); gRebuild = true; } });
+        LB(6, cx + 52, 184, colW - 104, 28, L"", 4, []() { return MON.empty() ? std::wstring(L"No screens") : L"Screen " + std::to_wstring(MON[gResMon].num) + L"  \u00B7  " + MON[gResMon].name; });
+        BT(6, cx + colW - 18 - 30, 184, 30, 28, L">", []() { if (!MON.empty()) { gResMon = (gResMon + 1) % (int)MON.size(); gRebuild = true; } });
+        LB(6, cx + 18, 220, colW - 36, 30, L"", 5, []() { return gRCur.w ? ModeText(gRCur.w, gRCur.h, gRCur.hz) : std::wstring(L"Unknown mode"); });
+        LB(6, cx + 18, 252, colW - 36, 18, L"", 2, []() {
+            DMode n = NativeOf(gRM); int mx = MaxHzAt(gRM, gRCur.w, gRCur.h);
+            if (mx > gRCur.hz + 1) return L"Running below max: this resolution can do " + std::to_wstring(mx) + L" Hz";
+            return n.w ? L"Native " + std::to_wstring(n.w) + L" \u00D7 " + std::to_wstring(n.h) + L"  \u00B7  up to " + std::to_wstring(MaxHzAt(gRM, n.w, n.h)) + L" Hz" : std::wstring(); });
+        float hb2 = (colW - 36 - 12) / 2;
+        BT(6, cx + 18, 278, hb2, 30, L"MAX REFRESH RATE", ResMaxHz, 1);
+        BT(6, cx + 18 + hb2 + 12, 278, hb2, 30, L"NATIVE RESOLUTION", ResNative);
+        CD(6, c2, 150, colW, 168, L"HDR");
+        LB(6, c2 + 18, 184, colW - 36, 24, L"", 1, []() {
+            return std::wstring(HdrOn(gResMon) ? L"HDR is on" : (HdrSup(gResMon) ? L"HDR is off" : L"This screen doesn't support HDR")); });
+        LB(6, c2 + 18, 212, colW - 36, 62, L"", 2, []() {
+            return std::wstring(HdrOn(gResMon)
+                ? L"Vitality adjusts automatically: gamma (Display page, screen matching) pauses on this screen while HDR is on. GPU vibrance and the color layer keep working."
+                : L"Vitality detects HDR by itself. If you turn HDR on, gamma pauses on this screen while GPU vibrance and the color layer keep working."); });
+        BT(6, c2 + 18, 278, colW - 36, 30, L"", ToggleHdr);
+        IT.back().dyn = []() { return std::wstring(HdrOn(gResMon) ? L"TURN HDR OFF" : L"TURN HDR ON"); };
+        IT.back().active = []() { return HdrSup(gResMon) || HdrOn(gResMon); };
+
+        CD(6, cx, 332, 854, 180, L"RESOLUTION PRESETS");
+        struct PR { int w, h; const wchar_t* tag; };
+        static const PR PRE[12] = {
+            { 0, 0, L"NATIVE" }, { 3840, 2160, L"4K" }, { 2560, 1440, L"1440P" }, { 1920, 1080, L"1080P" }, { 1600, 900, L"900P" }, { 1280, 720, L"720P" },
+            { 1440, 1080, L"4:3 STRETCHED" }, { 1280, 960, L"4:3 STRETCHED" }, { 1024, 768, L"4:3 CLASSIC" }, { 1280, 1024, L"5:4" }, { 1680, 1050, L"16:10" }, { 1920, 1200, L"16:10" } };
+        float pbw = (854 - 36 - 50) / 6.f;
+        for (int k = 0; k < 12; k++) {
+            int pw = PRE[k].w, ph = PRE[k].h; const wchar_t* tg = PRE[k].tag;
+            BT(6, cx + 18 + (k % 6) * (pbw + 10), 368 + (k / 6) * 48.f, pbw, 40, L"", [pw, ph]() {
+                DMode n = NativeOf(gRM); ResPreset(pw ? pw : n.w, pw ? ph : n.h); });
+            IT.back().dyn = [pw, ph, tg]() { DMode n = NativeOf(gRM); int w = pw ? pw : n.w, h = pw ? ph : n.h;
+                return std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h) + L"\n" + tg; };
+            IT.back().active = [pw, ph]() { DMode n = NativeOf(gRM); int w = pw ? pw : n.w, h = pw ? ph : n.h; return w > 0 && MaxHzAt(gRM, w, h) > 0; };
+            IT.back().get = [pw, ph]() { DMode n = NativeOf(gRM); int w = pw ? pw : n.w, h = pw ? ph : n.h; return (gRCur.w == w && gRCur.h == h) ? 1 : 0; };
+        }
+        TG(6, cx + 18, 466, 400, L"Stretch to fill (no black bars)", false, []() { return gResStretch ? 1 : 0; }, [](int v) { gResStretch = v != 0; SaveIni(); });
+        LB(6, c2 + 18, 462, colW - 36, 44, L"Lower resolution = more FPS. For stretched 4:3, set the game to borderless so it uses this resolution.", 2);
+
+        CD(6, cx, 526, 854, 86, L"REFRESH RATE");
+        std::vector<int> hzs;
+        for (auto& m : gRM) if (m.w == gRCur.w && m.h == gRCur.h && std::find(hzs.begin(), hzs.end(), m.hz) == hzs.end()) hzs.push_back(m.hz);
+        std::sort(hzs.begin(), hzs.end());
+        if (hzs.size() > 8) hzs.erase(hzs.begin(), hzs.end() - 8);
+        float hbw = (854 - 36 - 70) / 8.f;
+        for (size_t k = 0; k < hzs.size(); k++) {
+            int hz = hzs[k];
+            BT(6, cx + 18 + k * (hbw + 10), 562, hbw, 32, std::to_wstring(hz) + L" HZ", [hz]() { ResApply(gRCur.w, gRCur.h, hz); });
+            IT.back().get = [hz]() { return gRCur.hz == hz ? 1 : 0; };
+        }
+        if (hzs.empty()) LB(6, cx + 18, 562, 800, 32, L"This screen didn't report any refresh rates.", 2);
+    }
+    // ---------- display-mode confirm panel
+    BT(PG_RESC, RCX + 30, RCY + RCH - 60, 170, 34, L"CHANGE BACK", ResRevert);
+    BT(PG_RESC, RCX + RCW - 30 - 170, RCY + RCH - 60, 170, 34, L"KEEP", ResKeep, 1);
     // ---------- page 4: profiles
     {
         CD(4, cx, 150, 400, 40 + 8 * 38 + 52, L"PROFILES");
@@ -1306,8 +1731,8 @@ static void BuildUI() {
     }
     // ---------- settings panel
     {
-        const wchar_t* tabs[3] = { L"KEYBINDS", L"GENERAL", L"VISUALS" };
-        for (int i = 0; i < 3; i++) {
+        const wchar_t* tabs[4] = { L"KEYBINDS", L"GENERAL", L"VISUALS", L"ABOUT" };
+        for (int i = 0; i < 4; i++) {
             Item it = MK(T_TAB, PG_SC, SPX + 30 + i * 120.f, SPY + 64, 110, 32); it.text = tabs[i]; it.arg = i;
             it.click = [i]() { if (gSetTab != i) { gSetTab = i; gTabClock = 0.f; if (gCap >= 0) { gCap = -1; RegAll(); } } Kick(); };
             IT.push_back(it);
@@ -1346,6 +1771,19 @@ static void BuildUI() {
         TG(PG_S2, lx, SPY + 306, cw, L"Parallax depth", false, []() { return gParallax ? 1 : 0; }, [](int v) { gParallax = v != 0; });
         TG(PG_S2, lx, SPY + 344, cw, L"Change pop-ups (OSD)", false, []() { return gToasts ? 1 : 0; }, [](int v) { gToasts = v != 0; });
         SL(PG_S2, rx, SPY + 116, cw, L"Glow intensity", 0, 100, 70, false, []() { return gGlow; }, [](int v) { gGlow = v; }, [](int v) { return F(L"%d%%", v); });
+        // about: updates + safe exit
+        LB(PG_S3, lx, SPY + 114, cw, 32, L"", 5, []() { return std::wstring(L"Vitality ") + APP_VER; });
+        LB(PG_S3, lx, SPY + 150, cw, 18, L"by slep  \u00B7  made with Claude  \u00B7  MIT license", 2);
+        LB(PG_S3, lx, SPY + 184, cw, 24, L"", 1, []() { return UpdText(); });
+        TG(PG_S3, lx, SPY + 216, cw, L"Check for updates automatically", false, []() { return gUpdAuto ? 1 : 0; }, [](int v) { gUpdAuto = v != 0; SaveIni(); });
+        BT(PG_S3, lx, SPY + 262, 140, 30, L"CHECK NOW", []() { StartUpdateCheck(true); });
+        BT(PG_S3, lx + 152, SPY + 262, 228, 30, L"", OpenUpdatePage, 1);
+        IT.back().dyn = []() { return gUpdState == 2 ? L"DOWNLOAD " + gUpdTag : std::wstring(L"OPEN RELEASES PAGE"); };
+        LB(PG_S3, lx, SPY + 304, cw, 44, L"The check only asks GitHub for the newest version number. Nothing about you or your PC is sent.", 2);
+        LB(PG_S3, rx, SPY + 114, cw, 24, L"Safe exit", 1);
+        TG(PG_S3, rx, SPY + 146, cw, L"Restore screens if Vitality crashes", false, []() { return gGuardOn ? 1 : 0; },
+           [](int v) { gGuardOn = v != 0; if (gGuardOn) GuardArm(); else GuardDisarm(); SaveIni(); });
+        LB(PG_S3, rx, SPY + 188, cw, 120, L"Closing Vitality always puts gamma, GPU vibrance and the color layer back to normal, and so does signing out or shutting down. With this on, a tiny watchdog also restores them if Vitality crashes or is ended from Task Manager.", 2);
         SL(PG_S2, rx, SPY + 166, cw, L"Transition speed", 1, 100, 55, false, []() { return gTransSpeed; }, [](int v) { gTransSpeed = v; }, [](int v) { return F(L"%d", v); });
     }
     // ---------- compact mode
@@ -1441,7 +1879,7 @@ static void HsvRGB(float h, int out[3]) {
     float r = Clamp01(fabsf(fmodf(h * 6.f, 6.f) - 3.f) - 1.f), g = Clamp01(2.f - fabsf(fmodf(h * 6.f, 6.f) - 2.f)), b = Clamp01(2.f - fabsf(fmodf(h * 6.f, 6.f) - 4.f));
     out[0] = (int)(r * 255); out[1] = (int)(g * 255); out[2] = (int)(b * 255);
 }
-static bool ItemVisible(const Item& it) { return !(it.t == T_PROF && it.arg >= (int)P.size()); }
+static bool ItemVisible(const Item& it) { return !(it.t == T_PROF && it.arg >= (int)P.size()) && !(it.shown && !it.shown()); }
 
 static void ChevronIcon(float cx, float cy, bool left, const D2D1_COLOR_F& c) {
     float s = left ? 1.f : -1.f;
@@ -1506,21 +1944,30 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_BUTTON: {
-        bool prim = it.arg == 1;
+        std::wstring bt = it.dyn ? it.dyn() : it.text, l2;
+        { size_t nl = bt.find(L'\n'); if (nl != std::wstring::npos) { l2 = bt.substr(nl + 1); bt = bt.substr(0, nl); } }
+        bool prim = it.arg == 1 || (it.get && it.get() == 1);
+        bool act = !it.active || it.active();
+        float saveA = gA; if (!act) { gA *= 0.32f; hv = 0.f; }
         float lift = it.prs;
         float mgx = hv > 0.01f && gMX > -100 ? std::max(-0.5f, std::min(0.5f, (gMX - gParOX - (r.x + r.w / 2)) / r.w)) * 4.f * hv : 0.f;
         float mgy = hv > 0.01f && gMY > -100 ? std::max(-0.5f, std::min(0.5f, (gMY - gParOY - (r.y + r.h / 2)) / r.h)) * 3.f * hv : 0.f;
         XF mag(D2D1::Matrix3x2F::Translation(mgx, mgy));
+        auto label = [&](const D2D1_COLOR_F& c1, const D2D1_COLOR_F& c2) {
+            if (l2.empty()) TrackedC(bt, r.x, r.y + lift, r.w, r.h, 11, 1, c1, 1.6f);
+            else { TrackedC(bt, r.x, r.y + lift - 7, r.w, r.h, 11.5f, 1, c1, 1.0f); TrackedC(l2, r.x, r.y + lift + 9, r.w, r.h, 8.5f, 1, c2, 1.4f); }
+        };
         if (prim) {
             GlowRR(r.x, r.y, r.w, r.h, 7, 0.25f + 0.75f * hv);
             FillRR(r.x, r.y + lift, r.w, r.h, 7, Mix(228, 255, hv));
-            TrackedC(it.text, r.x, r.y + lift, r.w, r.h, 11, 1, Cc(0, 0, 0), 1.6f);
+            label(Cc(0, 0, 0), Cc(70, 70, 70));
         } else {
             if (hv > 0.02f) { GlowRR(r.x, r.y, r.w, r.h, 7, hv * 0.5f); FillRR(r.x, r.y, r.w, r.h, 7, Cc(255, 255, 255, 0.06f * hv)); }
             StrokeRR(r.x, r.y, r.w, r.h, 7, Mix(58, 200, hv));
-            if (it.text == L"<" || it.text == L">") ChevronIcon(r.x + r.w / 2, r.y + r.h / 2 + lift, it.text == L"<", Mix(190, 255, hv));
-            else TrackedC(it.text, r.x, r.y + lift, r.w, r.h, 11, 1, Mix(190, 255, hv), 1.6f);
+            if (bt == L"<" || bt == L">") ChevronIcon(r.x + r.w / 2, r.y + r.h / 2 + lift, bt == L"<", Mix(190, 255, hv));
+            else label(Mix(190, 255, hv), Cc(115, 115, 115));
         }
+        gA = saveA;
         break;
     }
     case T_NAV: {
@@ -1640,6 +2087,7 @@ static void DrawItem(Item& it, int idx) {
         if (h > 84) Txt(std::to_wstring(m.rc.right - m.rc.left) + L" \u00D7 " + std::to_wstring(m.rc.bottom - m.rc.top) + (m.hz > 1 ? L"  \u00B7  " + std::to_wstring(m.hz) + L" Hz" : L""),
                         x + 6, ny + np * 1.25f + 15, w - 12, 15, 9.5f, 0, Cc(120, 120, 120), 1);
         std::wstring tag = m.primary ? L"MAIN" : (m.internal ? L"LAPTOP" : L"");
+        if (HdrOn(it.arg)) tag += tag.empty() ? L"HDR" : L"  \u00B7  HDR";
         if (!tag.empty() && w > 70) Tracked(tag, x + 8, y + 6, 8.5f, 1, Mix(80, 190, s), 1.4f);
         Circle(x + w - 11, y + 11, 3.f, s > 0.5f ? Cc(255, 255, 255) : Cc(70, 70, 70));
         if (s > 0.5f) GlowCircle(x + w - 11, y + 11, 2.f, 0.6f);
@@ -1703,20 +2151,23 @@ static void DrawItem(Item& it, int idx) {
         std::wstring t = it.dyn ? it.dyn() : it.text;
         if (it.arg == 2) TxtWrap(t, r.x, r.y, r.w, r.h, 11, Cc(128, 128, 128));
         else if (it.arg == 1) Txt(t, r.x, r.y, r.w, r.h, 13, 1, Cc(255, 255, 255), (it.page == PG_GLOBAL || it.page == PG_COMPACT) ? 1 : 0);
+        else if (it.arg == 4) Txt(t, r.x, r.y, r.w, r.h, 13, 1, Cc(255, 255, 255), 1);
+        else if (it.arg == 5) Txt(t, r.x, r.y, r.w, r.h, 22, 2, Cc(255, 255, 255));
         else Txt(t, r.x, r.y, r.w, r.h, 13, 0, Cc(255, 255, 255));
         break;
     }
     }
 }
 
-static const wchar_t* PG_TITLE[NPAGES] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles", L"Zoom" };
+static const wchar_t* PG_TITLE[NPAGES] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles", L"Zoom", L"Resolution" };
 static const wchar_t* PG_SUB[NPAGES] = {
     L"Pick which screens change, and set driver-level GPU vibrance for each one.",
     L"Gamma-table tone and channel control per screen. Right-click any slider to type an exact value.",
     L"Color matrix layer: saturation up to 300%, hue, temperature and more. Borderless and windowed only.",
     L"Hover a look to preview it live on your screen. Click to keep it.",
     L"Per-game setups, share codes, and automatic switching by window title.",
-    L"A click-through magnifier lens for distant detail. Off until you turn it on." };
+    L"A click-through magnifier lens for distant detail. Off until you turn it on.",
+    L"Resolution, refresh rate and HDR per screen. Every change asks first and undoes itself if you don't answer." };
 
 static void DrawCurveGraph(float x, float y, float w, float h) {
     for (int i = 1; i < 4; i++) FillRR(x + w * i / 4.f, y, 1, h, 0, Cc(255, 255, 255, 0.05f));
@@ -1984,6 +2435,29 @@ static void DrawShareOverlay() {
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_SHARE) DrawItem(IT[i], i);
     gA = sA;
 }
+static void DrawResConfirm() {
+    if (gResT <= 0.003f && !gResConfirm) return;
+    float e = Clamp01(gResT), s = 0.93f + 0.07f * e;
+    FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 0.74f * e));
+    XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(RCX + RCW / 2, RCY + RCH / 2)));
+    float sA = gA; gA = e;
+    GlowRR(RCX, RCY, RCW, RCH, 16, 0.6f);
+    FillRR(RCX, RCY, RCW, RCH, 16, Cc(9, 9, 9));
+    StrokeRR(RCX, RCY, RCW, RCH, 16, Cc(68, 68, 68));
+    Txt(L"Keep this display mode?", RCX + 30, RCY + 20, RCW - 60, 36, 24, 2, Cc(255, 255, 255));
+    Txt(gResDesc, RCX + 30, RCY + 62, RCW - 60, 20, 13, 1, Cc(200, 200, 200));
+    int left = gResConfirm ? std::max(0, (int)((long)(gResUntil - GetTickCount()) + 999) / 1000) : 0;
+    float f = gResConfirm ? Clamp01((float)(long)(gResUntil - GetTickCount()) / 15000.f) : 0.f;
+    Txt(L"Changing back in " + std::to_wstring(left) + L" s if you don't answer.", RCX + 30, RCY + 92, RCW - 60, 18, 11.5f, 0, Cc(125, 125, 125));
+    float bx = RCX + 30, bw = RCW - 60, by = RCY + 128;
+    FillRR(bx, by - 1, bw, 2, 1, Cc(44, 44, 44));
+    FillRR(bx, by - 1, bw * f, 2, 1, Cc(255, 255, 255));
+    GlowCircle(bx + bw * f, by, 4, 0.8f);
+    Circle(bx + bw * f, by, 4, Cc(255, 255, 255));
+    Txt(L"Enter keeps it, Esc changes back.", RCX + 30, RCY + 142, RCW - 60, 18, 10.5f, 0, Cc(100, 100, 100));
+    for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_RESC) DrawItem(IT[i], i);
+    gA = sA;
+}
 static void DrawCompact() {
     C->rt->PushAxisAlignedClip(D2D1::RectF(0, 56, CW, CH), D2D1_ANTIALIAS_MODE_ALIASED);
     DrawAmbient(CW / 2, CH / 2, 140, 260, 200);
@@ -2022,12 +2496,13 @@ static void RenderMain() {
         FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6));
         FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, Cc(28, 28, 28));
         float ny = gNavSp.x;
-        FillRR(0, ny, SBW - 1, 44, 0, Cc(255, 255, 255, 0.05f));
+        FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
         float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
-        GlowRR(0, ny + 8 - stretch / 2, 3, 28 + stretch, 1.5f, 0.9f);
-        FillRR(0, ny + 8 - stretch / 2, 3, 28 + stretch, 1.5f, Cc(255, 255, 255));
-        FillRR(22, 382, SBW - 44, 1, 0, Cc(30, 30, 30));
-        for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD) DrawItem(IT[i], i);
+        GlowRR(0, ny + 7 - stretch / 2, 3, 26 + stretch, 1.5f, 0.9f);
+        FillRR(0, ny + 7 - stretch / 2, 3, 26 + stretch, 1.5f, Cc(255, 255, 255));
+        FillRR(22, 402, SBW - 44, 1, 0, Cc(30, 30, 30));
+        for (int i = 0; i < (int)IT.size(); i++)
+            if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD && IT[i].r.y >= HDR && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
         // content
         rt->PushAxisAlignedClip(D2D1::RectF(SBW, HDR, W, H - PRV), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -2039,8 +2514,10 @@ static void RenderMain() {
             gA = e;
             Txt(PG_TITLE[gPage], 238, 72, 600, 44, 30, 2, Cc(255, 255, 255));
             Txt(PG_SUB[gPage], 240, 116, 850, 20, 12, 0, Cc(125, 125, 125));
-            if ((gPage == 1 || gPage == 3) && gGammaPct < 100) {
-                std::wstring tl = L"WINDOWS GAMMA LIMIT  \u00B7  " + std::to_wstring((int)gGammaPct) + L"% APPLIED";
+            std::wstring hdrSel = (gPage == 1 || gPage == 3) ? HdrList(true) : std::wstring();
+            if (!hdrSel.empty() || ((gPage == 1 || gPage == 3) && gGammaPct < 100)) {
+                std::wstring tl = !hdrSel.empty() ? L"HDR ON SCREEN " + hdrSel + L"  \u00B7  GAMMA PAUSED THERE"
+                                                  : L"WINDOWS GAMMA LIMIT  \u00B7  " + std::to_wstring((int)gGammaPct) + L"% APPLIED";
                 float cw = TextW(tl, 9.5f, 3, 1.5f) + 30, cxp = W - 28 - cw, cyp = 80;
                 GlowRR(cxp, cyp, cw, 24, 12, 0.5f);
                 FillRR(cxp, cyp, cw, 24, 12, Cc(255, 255, 255));
@@ -2056,7 +2533,8 @@ static void RenderMain() {
         FillRR(0, HDR - 1, W, 1, 0, Cc(28, 28, 28));
         HeaderSweep(W, HDR - 1);
         DrawLogo(24, 18);
-        for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && (IT[i].t == T_ICON || IT[i].t == T_TOGGLE || IT[i].t == T_HOLD)) DrawItem(IT[i], i);
+        for (int i = 0; i < (int)IT.size(); i++)
+            if (IT[i].page == PG_GLOBAL && (IT[i].t == T_ICON || IT[i].t == T_TOGGLE || IT[i].t == T_HOLD || IT[i].r.y < HDR) && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
         // preview strip (live, animates with screen transitions)
         FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4));
@@ -2069,6 +2547,7 @@ static void RenderMain() {
         DrawNote(W, H - PRV);
         DrawShareOverlay();
         DrawWizardOverlay();
+        DrawResConfirm();
         if (!gSettings && !gWiz) DrawNumEdit();
 
         // settings overlay
@@ -2081,7 +2560,7 @@ static void RenderMain() {
             FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9));
             StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
             Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
-            Txt(L"Vitality 1.0  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
+            Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
             FillRR(SPX + 30, SPY + 98, SPW - 60, 1, 0, Cc(32, 32, 32));
             float ux = gTabSp.x;
             GlowRR(ux + 20, SPY + 96, 70, 3, 1.5f, 0.8f);
@@ -2163,6 +2642,9 @@ static bool Approach(float& v, float target, float dt, float speed) {
 }
 static bool Eligible(const Item& it) {
     if (!ItemVisible(it)) return false;
+    if (it.t == T_BUTTON && it.active && !it.active()) return false;
+    if (gResConfirm) return it.page == PG_RESC;
+    if (it.page == PG_RESC) return false;
     if (gWiz) {
         if (it.page != PG_WIZ || !WizItemOn(it)) return false;
         if (it.t == T_SLIDER && (gWizTgt < 0 || (gWizTgt == gWizRef && MON.size() > 1))) return false;
@@ -2212,7 +2694,9 @@ static void Update(float dt) {
     gSetT = Clamp01(gSetSp.x);
     busy |= Approach(gGear, gSettings ? 1.f : 0.f, dt, 7.f);
     busy |= Approach(gShowT, (float)gShowTarget, dt, 10.f);
-    busy |= gNavSp.Step(100.f + gPage * 46.f, dt, 280.f, 24.f);
+    busy |= gNavSp.Step(NAVY + gPage * NAVS, dt, 280.f, 24.f);
+    busy |= Approach(gResT, gResConfirm ? 1.f : 0.f, dt, gResConfirm ? 9.f : 12.f);
+    if (gResConfirm) busy = true;
     busy |= gTabSp.Step(SPX + 30 + gSetTab * 120.f, dt, 320.f, 28.f);
     busy |= Approach(gCmpT, (gCompare || gCompareHold) ? 1.f : 0.f, dt, 16.f);
     busy |= gShareSp.Step(gShare ? 1.f : 0.f, dt, 230.f, 24.f);
@@ -2269,6 +2753,7 @@ static void Update(float dt) {
         bool vis = gCompact ? it.page == PG_COMPACT : (it.page == gPage || it.page == PG_GLOBAL || (setVis && it.page >= PG_S0 && it.page <= PG_SC));
         if (it.page == PG_SHARE) vis = gShare || gShareSp.x > 0.003f;
         if (it.page == PG_WIZ) vis = gWiz || gWizSp.x > 0.003f;
+        if (it.page == PG_RESC) vis = gResConfirm || gResT > 0.003f;
         if (!vis) continue;
         bool hot = (gHot == i) && Eligible(it);
         busy |= Approach(it.hov, hot ? 1.f : 0.f, dt, 18.f);
@@ -2332,6 +2817,14 @@ static void TrayInit() {
     nid.hIcon = gIconSm ? gIconSm : (gIcon ? gIcon : LoadIconW(nullptr, IDI_APPLICATION));
     wcscpy_s(nid.szTip, L"Vitality");
     Shell_NotifyIconW(NIM_ADD, &nid);
+}
+static UINT gTaskbarMsg = 0;
+static void TrayTip() {                                    // tooltip shows the active profile
+    static std::wstring last;
+    std::wstring t = L"Vitality  \u00B7  " + P[cur].name + (gEnabled ? L"" : L"  (off)");
+    if (t == last) return;
+    last = t; CopyW(nid.szTip, 128, t);
+    NOTIFYICONDATAW n = nid; n.uFlags = NIF_TIP; Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 static int FirstActiveGpu() {
     for (int d = 0; d < (int)NV.size() && d < 4; d++) if (MaskOn(gMonMask, NV[d].mon)) return d;
@@ -3172,14 +3665,18 @@ static void BeginSliderDrag(int i, float x) {
 }
 
 static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (gTaskbarMsg && m == gTaskbarMsg) { TrayInit(); return 0; }
     switch (m) {
     case WM_CREATE: {
         hWnd = h;
         BuildUI();
         DragAcceptFiles(h, TRUE);
         RegAll(); TrayInit();
+        gTaskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
         SetTimerZoom();
         SetTimer(h, 1, 250, nullptr);
+        SetTimer(h, 4, 8000, nullptr);                         // first update check shortly after start
+        SetTimer(h, 5, 2500, nullptr);                         // refresh-rate tip
         return 0;
     }
     case WM_ERASEBKGND: return 1;
@@ -3349,12 +3846,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (ctrl) return 0;
             return 0;
         }
+        if (gResConfirm && (vk == VK_ESCAPE || vk == VK_RETURN)) { if (vk == VK_RETURN) ResKeep(); else ResRevert(); return 0; }
         if (vk == VK_ESCAPE && gWiz) { CloseWizard(false); return 0; }
         if (vk == VK_ESCAPE && gShare) { CloseShare(); return 0; }
         if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
         if (ctrl && vk == 'Z' && !gShare && !gWiz) { DoUndoRedo(false); return 0; }
         if (ctrl && (vk == 'Y' || (vk == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000)))) { DoUndoRedo(true); return 0; }
-        if (ctrl && vk >= '1' && vk <= '6' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
+        if (ctrl && vk >= '1' && vk <= '7' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
         break;
     }
     case WM_CHAR: case WM_SYSCHAR:
@@ -3407,7 +3905,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case 9005: Identify(); break;
         case 9006: gCompare = !gCompare; Kick(); break;
         case 9003: Quit(); break;
+        case 9007: gStartup = !gStartup; SetStartup(gStartup); break;
+        case 9008: StartUpdateCheck(true); break;
+        case 9009: OpenUpdatePage(); break;
+        default:
+            if (LOWORD(w) >= 9100 && LOWORD(w) < 9140 && LOWORD(w) - 9100 < (int)P.size()) {
+                SelectProfile(LOWORD(w) - 9100); ShowToast(L"PROFILE", P[cur].name, -1.f);
+            }
         }
+        Kick();
         return 0;
     case WM_HOTKEY:
         switch (w) {
@@ -3429,37 +3935,95 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_TIMER: {
+        if (w == 3) { KillTimer(h, 3); if (ScanHdr() && gPostedOnce) PostState(gLastPosted, true); Kick(); return 0; }
+        if (w == 4) {
+            KillTimer(h, 4); SetTimer(h, 4, 30 * 60 * 1000, nullptr);
+            int nowMin = (int)(time(nullptr) / 60);
+            if (gUpdAuto && (gUpdLast <= 0 || nowMin - gUpdLast >= 12 * 60 || nowMin < gUpdLast)) StartUpdateCheck(false);
+            return 0;
+        }
+        if (w == 5) { KillTimer(h, 5); if (IsWindowVisible(h)) CheckRefreshHint(); return 0; }
         if (w != 1) return 0;
-        static int ms = 0; ms += 250;
+        static int ms = 0, hdrMs = 0; ms += 250; hdrMs += 250;
+        if (hdrMs >= 2000) { hdrMs = 0; if (ScanHdr()) { if (gPostedOnce) PostState(gLastPosted, true); Kick(); } }
+        if (gResConfirm && (long)(GetTickCount() - gResUntil) >= 0) ResRevert();
+        TrayTip();
         if (gSaveDue && (int)(GetTickCount() - gSaveDue) >= 0) { gSaveDue = 0; WriteIniNow(); }
         { bool fs = IsFullscreenForeground(); if (fs != gFS) { gFS = fs; gWDirty = true; } }
         if (gAuto) AutoSwitch();
         if (gKeep && gEnabled && ms >= gReapplyS * 1000) { ms = 0; if (gPostedOnce) PostState(gLastPosted, true); }
         return 0;
     }
-    case WM_DISPLAYCHANGE: if (gPostedOnce) PostState(gLastPosted, true); return 0;
+    case WM_DISPLAYCHANGE: {
+        RefreshMons(); ScanHdr(); gRebuild = true;
+        RECT wr; GetWindowRect(h, &wr);
+        POINT c = { (wr.left + wr.right) / 2, (wr.top + wr.bottom) / 2 };
+        if (!MonitorFromPoint(c, MONITOR_DEFAULTTONULL)) {         // keep the window on a screen after a mode change
+            POINT o = { 0, 0 }; MONITORINFO mi; mi.cbSize = sizeof mi;
+            if (GetMonitorInfoW(MonitorFromPoint(o, MONITOR_DEFAULTTOPRIMARY), &mi))
+                SetWindowPos(h, nullptr, mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - (wr.right - wr.left)) / 2,
+                             mi.rcWork.top + ((mi.rcWork.bottom - mi.rcWork.top) - (wr.bottom - wr.top)) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (gPostedOnce) PostState(gLastPosted, true);
+        Kick();
+        return 0;
+    }
+    case WM_APP + 5: {
+        UpdRes* r = (UpdRes*)l;
+        if (!r) return 0;
+        gUpdState = r->state;
+        if (r->state == 2) gUpdTag = r->tag;
+        if (r->state != 3) { gUpdLast = (int)(time(nullptr) / 60); SaveIni(); }
+        if (r->state == 2 && (r->manual || gUpdTag != gUpdSeen)) {
+            gUpdSeen = gUpdTag; SaveIni();
+            ShowToast(L"UPDATE", gUpdTag + L" is out", -1.f);
+            TrayBalloon(L"Vitality update available", L"Version " + gUpdTag + L" is out. Click here to download it.");
+        } else if (r->manual) ShowToast(L"UPDATES", r->state == 1 ? L"Up to date" : L"Couldn't check", -1.f);
+        delete r; Kick();
+        return 0;
+    }
+    case WM_QUERYENDSESSION: return TRUE;
+    case WM_ENDSESSION:
+        if (w) {                                                   // signing out or shutting down: put the screens back first
+            if (gResConfirm) ResRevert();
+            PullTexts(); WriteIniNow();
+            EnterCriticalSection(&gCS); gQuit = true; LeaveCriticalSection(&gCS);
+            SetEvent(gEvt);
+            if (gWorker && WaitForSingleObject(gWorker, 2500) == WAIT_OBJECT_0) GuardDisarm();
+        }
+        return 0;
     case WM_APP + 1:
-        if (l == WM_LBUTTONDBLCLK) ShowMain();
-        else if (l == WM_RBUTTONUP) {
-            HMENU mn = CreatePopupMenu();
-            AppendMenuW(mn, MF_STRING, 9001, L"Show");
-            AppendMenuW(mn, MF_STRING | (gEnabled ? MF_CHECKED : 0), 9002, L"Effects");
+        if (l == WM_LBUTTONUP || l == WM_LBUTTONDBLCLK) ShowMain();
+        else if (l == WM_USER + 5) { if (gUpdState == 2) OpenUpdatePage(); }          // balloon clicked
+        else if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU) {
+            HMENU mn = CreatePopupMenu(), pm = CreatePopupMenu();
+            for (int i = 0; i < (int)P.size() && i < 40; i++) AppendMenuW(pm, MF_STRING | (i == cur ? MF_CHECKED : 0), 9100 + i, P[i].name.c_str());
+            AppendMenuW(mn, MF_STRING, 9001, L"Show Vitality");
+            AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(mn, MF_STRING | (gEnabled ? MF_CHECKED : 0), 9002, L"Effects on");
+            AppendMenuW(mn, MF_POPUP, (UINT_PTR)pm, L"Profile");
             AppendMenuW(mn, MF_STRING | (gCompare ? MF_CHECKED : 0), 9006, L"Compare (show original)");
             AppendMenuW(mn, MF_STRING | (gWantCompact ? MF_CHECKED : 0), 9004, L"Compact mode");
             AppendMenuW(mn, MF_STRING, 9005, L"Identify screens");
             AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(mn, MF_STRING | (gStartup ? MF_CHECKED : 0), 9007, L"Start with Windows");
+            if (gUpdState == 2) AppendMenuW(mn, MF_STRING, 9009, (L"Download update " + gUpdTag).c_str());
+            else AppendMenuW(mn, MF_STRING, 9008, L"Check for updates");
+            AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(mn, MF_STRING, 9003, L"Exit");
             POINT pt; GetCursorPos(&pt); SetForegroundWindow(h);
             TrackPopupMenu(mn, TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+            PostMessageW(h, WM_NULL, 0, 0);
             DestroyMenu(mn);
         }
         return 0;
     case WM_CLOSE: if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); return 0;
     case WM_DESTROY:
+        if (gResConfirm) ResRevert();
         PullTexts(); WriteIniNow();
         EnterCriticalSection(&gCS); gQuit = true; LeaveCriticalSection(&gCS);
         SetEvent(gEvt);
-        if (gWorker) WaitForSingleObject(gWorker, 3000);          // worker restores vibrance, gamma, color layer
+        if (gWorker && WaitForSingleObject(gWorker, 3000) == WAIT_OBJECT_0) GuardDisarm();   // worker restored vibrance, gamma, color layer
         Shell_NotifyIconW(NIM_DELETE, &nid);
         UnregAll();
         PostQuitMessage(0); return 0;
@@ -3469,6 +4033,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gInst = hi;
+    {
+        int ac = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &ac);
+        if (av && ac >= 3 && !wcscmp(av[1], L"--guard")) { DWORD pid = (DWORD)wcstoul(av[2], nullptr, 10); LocalFree(av); return GuardMain(pid); }
+        if (av) LocalFree(av);
+    }
     std::wstring argFile;
     {
         int ac = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &ac);
@@ -3520,15 +4089,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     gIni = exe; gIni = gIni.substr(0, gIni.find_last_of(L"\\/") + 1) + L"vitality.ini";
 
-    InitMonitors(); InitNvapi(); InitAdl(); LoadMag();
+    InitMonitors(); ScanHdr(); InitNvapi(); InitAdl(); LoadMag();
     InitializeCriticalSection(&gCS);
     gEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     gWorkerReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     gWorker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
     if (gWorker) WaitForSingleObject(gWorkerReady, 3000);
     LoadIni();
+    if (gGuardOn) GuardArm();
     gStartup = GetStartup();
-    gNavSp.x = 100.f + gPage * 46.f; gTabSp.x = SPX + 30;
+    gNavSp.x = NAVY + gPage * NAVS; gTabSp.x = SPX + 30;
 
     {
         POINT o0 = { 0, 0 }; float ps = MonScale(MonitorFromPoint(o0, MONITOR_DEFAULTTOPRIMARY));
@@ -3566,7 +4136,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         gCompact = false;
         for (int p = 0; p < NPAGES; p++) { gPage = p; gPageT = 1.f; gPageClock = 10.f; RenderMain(); }
         gSettings = true; gSetSp.x = 1.f;
-        for (int t = 0; t < 3; t++) { gSetTab = t; gTabClock = 10.f; RenderMain(); }
+        for (int t = 0; t < 4; t++) { gSetTab = t; gTabClock = 10.f; RenderMain(); }
         gSettings = false; gSetSp.x = 0.f; gSetTab = 0; gPage = 0; gPageT = 0.f;
         gCompact = true; RenderMain();
         gCompact = c0; gPageClock = 0.f; gIntroT = 0.f;
