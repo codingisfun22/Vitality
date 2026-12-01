@@ -255,6 +255,7 @@ static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,
 static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
 static bool gExt = false, gRebuild = false;
 static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true;
+static int  gZoomSharp = 35;
 static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
 static std::vector<Profile> P;
@@ -546,7 +547,7 @@ static void WriteIniNow() {
     WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn); WI(L"App", L"MaxRanges", gExt);
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
-    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY);
+    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomSharp", gZoomSharp); WI(L"App", L"ZoomOffY", gZoomOffY);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -604,7 +605,7 @@ static void LoadIni() {
     gZoomKey = std::max(2, std::min(254, RI(L"App", L"ZoomKey", VK_XBUTTON2)));
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(160, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(100, std::min(900, RI(L"App", L"ZoomH", 300)));
-    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
+    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomSharp = std::max(0, std::min(100, RI(L"App", L"ZoomSharp", 35))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
@@ -1272,6 +1273,7 @@ static void BuildUI() {
         SL(5, cx + 18, 348, colW - 36, L"Zoom level", 12, 80, 25, false, []() { return gZoomLvl; }, [](int v) { gZoomLvl = v; SaveIni(); },
            [](int v) { wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
         IT.back().toDisp = [](int v) { return v * 10; }; IT.back().fromDisp = [](int p) { return (int)lroundf(p / 10.f); };
+        SL(5, cx + 18, 398, colW - 36, L"Sharpness", 0, 100, 35, false, []() { return gZoomSharp; }, [](int v) { gZoomSharp = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); });
         CD(5, c2, 150, colW, 300, L"LENS");
         SL(5, c2 + 18, 186, colW - 36, L"Lens width", 160, 1200, 420, false, []() { return gZoomW; }, [](int v) { gZoomW = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
         SL(5, c2 + 18, 234, colW - 36, L"Lens height", 100, 900, 300, false, []() { return gZoomH; }, [](int v) { gZoomH = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
@@ -2362,7 +2364,7 @@ static float MonScale(HMONITOR hm) {
 }
 struct Layer {
     HWND h = nullptr; float lw = 0, lh = 0, s = 0; int pw = 0, ph = 0;
-    HDC mem = nullptr; HBITMAP bmp = nullptr, old = nullptr; ID2D1DCRenderTarget* dcrt = nullptr; Ctx ctx;
+    HDC mem = nullptr; HBITMAP bmp = nullptr, old = nullptr; ID2D1DCRenderTarget* dcrt = nullptr; Ctx ctx; void* bits = nullptr;
     void Free() {
         ReleaseCtx(ctx); SafeRelease(dcrt);
         if (mem) { SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); mem = nullptr; bmp = nullptr; }
@@ -2375,7 +2377,7 @@ struct Layer {
         BITMAPINFO bi; memset(&bi, 0, sizeof bi);
         bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = pw; bi.bmiHeader.biHeight = -ph;
         bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
-        void* bits = nullptr; bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        bits = nullptr; bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
         old = (HBITMAP)SelectObject(mem, bmp); ReleaseDC(nullptr, sdc);
         D2D1_RENDER_TARGET_PROPERTIES p = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f * s, 96.f * s);
@@ -2542,11 +2544,19 @@ struct ZCap {
     std::vector<BYTE> px; DWORD retryAt = 0;
 };
 static ZCap gZC;
+static ID2D1Device* gZD2D = nullptr; static ID2D1DeviceContext* gZDC = nullptr; static Ctx gZCtx;
+static ID2D1Bitmap1 *gZSrc = nullptr, *gZMid = nullptr, *gZTgt = nullptr, *gZRead = nullptr;
+static ID2D1Effect* gZSharpFx = nullptr; static int gZMidW = 0, gZMidH = 0, gZTgtW = 0, gZTgtH = 0, gZReadW = 0, gZReadH = 0;
+static const GUID kClsidSharpen = { 0xc9b887cb, 0xc5ff, 0x4dc5, { 0x97, 0x79, 0x27, 0x3d, 0xcf, 0x41, 0x7c, 0x7d } };
 static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
 static Layer LZ; static bool gZShown = false;
 static ID2D1Bitmap* gZBmp = nullptr; static ID2D1BitmapBrush* gZBrush = nullptr; static void* gZBmpRT = nullptr; static int gZBmpW = 0, gZBmpH = 0;
 static void SetTimerZoom() { if (gZoomOn) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
 static void ZCapFree() {
+    ReleaseCtx(gZCtx);
+    if (gZDC) gZDC->SetTarget(nullptr);
+    SafeRelease(gZSharpFx); SafeRelease(gZRead); SafeRelease(gZTgt); SafeRelease(gZMid); SafeRelease(gZSrc);
+    SafeRelease(gZDC); SafeRelease(gZD2D); gZMidW = gZMidH = gZTgtW = gZTgtH = gZReadW = gZReadH = 0;
     SafeRelease(gZC.stage); SafeRelease(gZC.full); SafeRelease(gZC.dup); SafeRelease(gZC.ctx); SafeRelease(gZC.dev);
     gZC.mon = nullptr; gZC.have = gZC.haveFull = false; gZC.sw = gZC.sh = 0;
 }
@@ -2566,11 +2576,23 @@ static bool ZCapInit(HMONITOR hm) {
     f->Release();
     if (!found) return false;
     D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
+    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
     IDXGIOutput1* o1 = nullptr;
     if (SUCCEEDED(hr)) hr = out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1);
     if (SUCCEEDED(hr)) hr = o1->DuplicateOutput(gZC.dev, &gZC.dup);
     SafeRelease(o1); out->Release(); ad->Release();
+    if (SUCCEEDED(hr) && gD2D1) {                             // Direct2D on the capture GPU: cubic upscale + sharpen there
+        IDXGIDevice* dxd = nullptr;
+        hr = gZC.dev->QueryInterface(__uuidof(IDXGIDevice), (void**)&dxd);
+        if (SUCCEEDED(hr)) hr = gD2D1->CreateDevice(dxd, &gZD2D);
+        SafeRelease(dxd);
+        if (SUCCEEDED(hr)) hr = gZD2D->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &gZDC);
+        if (SUCCEEDED(hr)) {
+            gZDC->SetDpi(96.f, 96.f);
+            gZCtx.rt = gZDC; CreateCtxRes(gZCtx);
+            if (FAILED(gZDC->CreateEffect(kClsidSharpen, &gZSharpFx))) gZSharpFx = nullptr;
+        }
+    } else if (SUCCEEDED(hr)) hr = E_FAIL;
     if (FAILED(hr)) { ZCapFree(); return false; }
     gZC.mon = hm;
     return true;
@@ -2585,8 +2607,15 @@ static bool ZCapGrab(int sx, int sy, int sw, int sh) {      // desktop coordinat
         if (SUCCEEDED(res->QueryInterface(__uuidof(ID3D11Texture2D), (void**)&tex)) && tex) {
             if (!gZC.full) {
                 D3D11_TEXTURE2D_DESC td; tex->GetDesc(&td);
-                td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = 0; td.CPUAccessFlags = 0; td.MiscFlags = 0; td.MipLevels = 1; td.ArraySize = 1;
-                gZC.dev->CreateTexture2D(&td, nullptr, &gZC.full);
+                td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_SHADER_RESOURCE; td.CPUAccessFlags = 0; td.MiscFlags = 0; td.MipLevels = 1; td.ArraySize = 1;
+                if (SUCCEEDED(gZC.dev->CreateTexture2D(&td, nullptr, &gZC.full)) && gZDC) {
+                    IDXGISurface* surf = nullptr;
+                    if (SUCCEEDED(gZC.full->QueryInterface(__uuidof(IDXGISurface), (void**)&surf))) {
+                        gZDC->CreateBitmapFromDxgiSurface(surf, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+                            D2D1::PixelFormat(td.Format, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f), &gZSrc);
+                        surf->Release();
+                    }
+                }
             }
             if (gZC.full) { gZC.ctx->CopyResource(gZC.full, tex); gZC.haveFull = true; }
             tex->Release();
@@ -2594,6 +2623,7 @@ static bool ZCapGrab(int sx, int sy, int sw, int sh) {      // desktop coordinat
         res->Release(); gZC.dup->ReleaseFrame();
     }
     if (!gZC.haveFull) return false;                          // keep the newest full frame so static screens still work
+    if (gZSrc) return true;
     if (!gZC.stage || gZC.sw != sw || gZC.sh != sh) {
         SafeRelease(gZC.stage);
         D3D11_TEXTURE2D_DESC td; memset(&td, 0, sizeof td);
@@ -2631,6 +2661,64 @@ static void RenderZoomRing(float w, float h, float rr) {
         C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(pad, pad, w, h), rr, rr), B(Wa(0.35f + 0.6f * a)), 1.6f);
     }
 }
+static bool ZEnsureBmp(ID2D1Bitmap1*& b, int w, int h, D2D1_BITMAP_OPTIONS opt, int& cw, int& ch) {
+    if (b && cw == w && ch == h) return true;
+    SafeRelease(b);
+    D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(opt, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+    if (FAILED(gZDC->CreateBitmap(D2D1::SizeU(w, h), nullptr, 0, &bp, &b))) { b = nullptr; return false; }
+    cw = w; ch = h; return true;
+}
+// Renders the lens (cubic upscale, optional sharpen, shaped mask, glow ring) on the GPU and copies it into LZ's pixels.
+static bool ZoomRenderGPU(int w, int h, float pad, float rr, float sc, const D2D1_RECT_F& src) {
+    if (!gZDC || !gZSrc || !LZ.bits) return false;
+    int pw = LZ.pw, ph = LZ.ph;
+    if (!ZEnsureBmp(gZMid, w, h, D2D1_BITMAP_OPTIONS_TARGET, gZMidW, gZMidH)) return false;
+    if (!ZEnsureBmp(gZTgt, pw, ph, D2D1_BITMAP_OPTIONS_TARGET, gZTgtW, gZTgtH)) return false;
+    if (!ZEnsureBmp(gZRead, pw, ph, (D2D1_BITMAP_OPTIONS)(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW), gZReadW, gZReadH)) return false;
+    // pass 1: high-quality cubic upscale of the captured region
+    gZDC->SetTarget(gZMid);
+    gZDC->BeginDraw();
+    gZDC->SetTransform(D2D1::Matrix3x2F::Identity());
+    gZDC->Clear(D2D1::ColorF(0, 0, 0, 1));
+    gZDC->DrawBitmap(gZSrc, D2D1::RectF(0, 0, (float)w, (float)h), 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
+    if (FAILED(gZDC->EndDraw())) return false;
+    // pass 2: sharpen, mask to the lens shape, glow ring
+    ID2D1Image* img = gZMid; img->AddRef();
+    if (gZSharpFx && gZoomSharp > 0) {
+        gZSharpFx->SetInput(0, gZMid);
+        gZSharpFx->SetValue(0 /* SHARPNESS */, gZoomSharp / 10.f);
+        gZSharpFx->SetValue(1 /* THRESHOLD */, 0.f);
+        img->Release(); gZSharpFx->GetOutput(&img);
+    }
+    gZDC->SetTarget(gZTgt);
+    gZDC->BeginDraw();
+    gZDC->SetTransform(D2D1::Matrix3x2F::Identity());
+    gZDC->Clear(D2D1::ColorF(0, 0, 0, 0));
+    ID2D1ImageBrush* ib = nullptr;
+    if (SUCCEEDED(gZDC->CreateImageBrush(img, D2D1::ImageBrushProperties(D2D1::RectF(0, 0, (float)w, (float)h), D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR), &ib))) {
+        ib->SetTransform(D2D1::Matrix3x2F::Translation(pad, pad));
+        gZDC->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(pad, pad, pad + w, pad + h), rr, rr), ib);
+        ib->Release();
+    }
+    img->Release();
+    if (gZoomBorder > 0) {
+        Ctx* sv = C; float sA = gA; C = &gZCtx; gA = 1.f;
+        float a = gZoomBorder / 100.f;
+        D2D1_ROUNDED_RECT ring = D2D1::RoundedRect(D2D1::RectF(pad, pad, pad + w, pad + h), rr, rr);
+        for (int i = 6; i >= 1; --i) gZDC->DrawRoundedRectangle(ring, B(Wa(a * 0.06f)), i * 2.2f * sc);
+        gZDC->DrawRoundedRectangle(ring, B(Wa(0.35f + 0.6f * a)), 1.6f * sc);
+        C = sv; gA = sA;
+    }
+    if (FAILED(gZDC->EndDraw())) return false;
+    // read back into the layered window's pixels
+    if (FAILED(gZRead->CopyFromBitmap(nullptr, gZTgt, nullptr))) return false;
+    D2D1_MAPPED_RECT mr;
+    if (FAILED(gZRead->Map(D2D1_MAP_OPTIONS_READ, &mr))) return false;
+    GdiFlush();
+    for (int y = 0; y < ph; y++) memcpy((BYTE*)LZ.bits + (size_t)y * pw * 4, mr.bits + (size_t)y * mr.pitch, (size_t)pw * 4);
+    gZRead->Unmap();
+    return true;
+}
 static void ZoomHide() {
     if (LZ.h && IsWindowVisible(LZ.h)) ShowWindow(LZ.h, SW_HIDE);
     gZShown = false;
@@ -2666,6 +2754,21 @@ static bool ZoomUpdate(float dt) {
     float lw = w / sc, lh = h / sc, rr = gZoomCircle ? std::min(lw, lh) / 2.f : 8.f;
     void* prevRT = LZ.dcrt;
     LZ.lw = lw + 28; LZ.lh = lh + 28; LZ.Ensure(sc);
+    if (ok && gZSrc && gZDC) {
+        const RECT& o = gZC.out;
+        float fx = (float)(cxp - o.left) - sw / 2.f, fy = (float)(cyp - o.top) - sh / 2.f;
+        float ow = (float)(o.right - o.left), oh = (float)(o.bottom - o.top);
+        fx = std::max(0.f, std::min(ow - sw, fx)); fy = std::max(0.f, std::min(oh - sh, fy));
+        D2D1_RECT_F srcR = D2D1::RectF(fx, fy, fx + sw, fy + sh);
+        float pad = 14.f * sc, rrp = gZoomCircle ? std::min(w, h) / 2.f : 8.f * sc;
+        if (ZoomRenderGPU(w, h, pad, rrp, sc, srcR)) {
+            POINT pos = { x - (int)pad, y - (int)pad };
+            LZ.Present(&pos, gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f);
+            if (!gZShown) { SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); gZShown = true; }
+            return true;
+        }
+        ok = false;
+    }
     if (LZ.dcrt != prevRT) { SafeRelease(gZBrush); SafeRelease(gZBmp); gZBmpRT = nullptr; }
     if (!LZ.Begin()) return true;
     D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(Rc(14, 14, lw, lh), rr, rr);
