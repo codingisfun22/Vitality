@@ -373,6 +373,7 @@ static float CalF(const float* c, int ch, float x) {
 // ================================================================== hardware worker thread
 struct AState { float g[NG]; float m[NM]; int magOn; int nv[4]; unsigned mask; float cal[MAXMON][NCAL]; int calOn; };
 static CRITICAL_SECTION gCS;
+static volatile LONG gGammaPct = 100;                          // share of the requested gamma Windows accepted (lowest screen)
 static HANDLE gEvt = nullptr, gWorkerReady = nullptr, gWorker = nullptr;
 static AState gPending; static bool gPendingForce = false, gQuit = false;
 static AState gLastPosted; static bool gPostedOnce = false;
@@ -386,6 +387,7 @@ static DWORD WINAPI Worker(LPVOID) {
     int lastNV[4] = { INT_MIN, INT_MIN, INT_MIN, INT_MIN };
     MAGFX lastMat; bool matKnown = false, magActive = false;
     std::vector<HDC> dcs(MON.size(), nullptr);
+    std::vector<int> pct(MON.size(), 100);
     DWORD lastApply = 0;
     for (;;) {
         WaitForSingleObject(gEvt, INFINITE);
@@ -411,12 +413,29 @@ static DWORD WINAPI Worker(LPVOID) {
                 for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(CalF(s.cal[i], c, r[c][v] / 65535.f) * 65535.f + 0.5f);
             if (!force && last[i].size() == 768 && !memcmp(last[i].data(), r, sizeof r)) continue;
             if (!dcs[i]) dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr);
-            if (dcs[i] && !SetDeviceGammaRamp(dcs[i], r)) {
-                DeleteDC(dcs[i]); dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr);
-                if (dcs[i]) SetDeviceGammaRamp(dcs[i], r);
+            bool ok = dcs[i] && SetDeviceGammaRamp(dcs[i], r);
+            if (!ok) { if (dcs[i]) DeleteDC(dcs[i]); dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr); ok = dcs[i] && SetDeviceGammaRamp(dcs[i], r); }
+            float applied = 1.f;
+            if (!ok && dcs[i]) {
+                // Windows rejected it (gamma limit): find the strongest blend toward a plain ramp it accepts
+                float lo = 0.f, hi = 1.f; WORD tr[3][256];
+                for (int it = 0; it < 7; it++) {
+                    float mid = (lo + hi) * 0.5f;
+                    for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) {
+                        float base = v * 257.f; tr[c][v] = (WORD)std::max(0.f, std::min(65535.f, base + (r[c][v] - base) * mid + 0.5f));
+                    }
+                    if (SetDeviceGammaRamp(dcs[i], tr)) lo = mid; else hi = mid;
+                }
+                for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) {
+                    float base = v * 257.f; tr[c][v] = (WORD)std::max(0.f, std::min(65535.f, base + (r[c][v] - base) * lo + 0.5f));
+                }
+                SetDeviceGammaRamp(dcs[i], tr);
+                applied = lo;
             }
+            pct[i] = (int)lroundf(applied * 100.f);
             last[i].assign(&r[0][0], &r[0][0] + 768);
         }
+        { int mn = 100; for (int i = 0; i < (int)MON.size(); i++) mn = std::min(mn, pct[i]); InterlockedExchange(&gGammaPct, mn); }
         // GPU vibrance (per selected monitor)
         for (size_t d = 0; d < NV.size() && d < 4; d++) {
             int lv = NV[d].orig;
@@ -1939,6 +1958,13 @@ static void RenderMain() {
             gA = e;
             Txt(PG_TITLE[gPage], 238, 72, 600, 44, 30, 2, Cc(255, 255, 255));
             Txt(PG_SUB[gPage], 240, 116, 850, 20, 12, 0, Cc(125, 125, 125));
+            if ((gPage == 1 || gPage == 3) && gGammaPct < 100) {
+                std::wstring tl = L"WINDOWS GAMMA LIMIT  \u00B7  " + std::to_wstring((int)gGammaPct) + L"% APPLIED";
+                float cw = TextW(tl, 9.5f, 3, 1.5f) + 30, cxp = W - 28 - cw, cyp = 80;
+                GlowRR(cxp, cyp, cw, 24, 12, 0.5f);
+                FillRR(cxp, cyp, cw, 24, 12, Cc(255, 255, 255));
+                TrackedC(tl, cxp, cyp, cw, 24, 9.5f, 3, Cc(0, 0, 0), 1.5f);
+            }
             DrawPageContents(gPage);
             gA = 1.f;
         }
@@ -2089,6 +2115,7 @@ static void Update(float dt) {
         BuildUI(); gTabClock = 10.f;
     }
     if (gNumIdx >= 0) { busy = true; gCaretT += dt; }
+    { static LONG lastPct = 100; if (gGammaPct != lastPct) { lastPct = gGammaPct; Kick(); } }
     busy |= Approach(gNumT, gNumIdx >= 0 ? 1.f : 0.f, dt, gNumIdx >= 0 ? 18.f : 12.f);
     busy |= Approach(gPageT, 1.f, dt, 9.f);
     busy |= gSetSp.Step(gSettings ? 1.f : 0.f, dt, 230.f, 24.f);
