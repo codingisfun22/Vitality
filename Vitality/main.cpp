@@ -671,7 +671,10 @@ static std::wstring BindText(const Bind& b) {
 static const wchar_t* APP_VER = L"1.1.0";
 static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2 update available, 3 failed, 4 checking
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
-static bool gResStretch = false;
+static bool gResStretch = false, gResRaw = false;
+struct DMode { int w, h, hz; };
+static std::vector<DMode> gCustom;                  // your own resolutions (hz 0 = best available)
+static std::wstring gCustW, gCustH, gCustHz;
 static std::wstring gIniBuf, gIniSec;
 static void WS(const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
     if (gIniSec != sec) { gIniSec = sec; gIniBuf += L"["; gIniBuf += sec; gIniBuf += L"]\r\n"; }
@@ -699,7 +702,8 @@ static void WriteIniNow() {
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
     WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY);
     WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
-    WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn);
+    WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
+    { std::wstring cs; for (auto& c : gCustom) cs += std::to_wstring(c.w) + L"x" + std::to_wstring(c.h) + L"@" + std::to_wstring(c.hz) + L";"; WS(L"App", L"Custom", cs); }
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -756,10 +760,20 @@ static void LoadIni() {
     gZoomOn = RI(L"App", L"ZoomOn", 0) != 0; gZoomHold = RI(L"App", L"ZoomHold", 1) != 0; gZoomSmooth = RI(L"App", L"ZoomSmooth", 0) != 0; gZoomCircle = RI(L"App", L"ZoomCircle", 1) != 0;
     gZoomKey = std::max(2, std::min(254, RI(L"App", L"ZoomKey", VK_XBUTTON2)));
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
-    gZoomW = std::max(160, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(100, std::min(900, RI(L"App", L"ZoomH", 300)));
+    gZoomW = std::max(40, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(40, std::min(900, RI(L"App", L"ZoomH", 300)));
     gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
     gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gHzSeen = RS(L"App", L"HzSeen");
-    gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0;
+    gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0; gResRaw = RI(L"App", L"ResRaw", 0) != 0;
+    {
+        std::wstring cs = RS(L"App", L"Custom"); gCustom.clear();
+        size_t p = 0;
+        while (p < cs.size() && gCustom.size() < 24) {
+            size_t e = cs.find(L';', p); if (e == std::wstring::npos) e = cs.size();
+            int w = 0, h = 0, hz = 0;
+            if (swscanf(cs.substr(p, e - p).c_str(), L"%dx%d@%d", &w, &h, &hz) >= 2 && w >= 320 && h >= 240 && w <= 15360 && h <= 8640) gCustom.push_back({ w, h, std::max(0, hz) });
+            p = e + 1;
+        }
+    }
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
@@ -986,7 +1000,7 @@ static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
 static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
 
 // ================================================================== UI model
-enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY };
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL };
 struct RF { float x, y, w, h; };
 struct Item {
     IType t; int page; RF r; std::wstring text;
@@ -1039,7 +1053,7 @@ static void PushUndo(bool coalesce) {
 
 static void LoadEdits() { gSelAll = false; }
 static void PullTexts() { if (P[cur].name.empty()) P[cur].name = L"Profile " + std::to_wstring(cur + 1); }
-static std::wstring* FieldStr(int f) { return f == 0 ? &P[cur].name : &P[cur].title; }
+static std::wstring* FieldStr(int f) { return f == 0 ? &P[cur].name : f == 1 ? &P[cur].title : f == 2 ? &gCustW : f == 3 ? &gCustH : &gCustHz; }
 static void Unfocus() { if (gFocus >= 0) { gFocus = -1; PullTexts(); SaveIni(); Kick(); } }
 static void SelectProfile(int i) {
     int n = (int)P.size(); PullTexts();
@@ -1350,7 +1364,6 @@ static std::wstring UpdText() {
 }
 
 // ---- resolution, refresh rate, HDR
-struct DMode { int w, h, hz; };
 static int gResMon = 0; static std::vector<DMode> gRM; static DMode gRCur = { 0, 0, 0 };
 static bool gResConfirm = false; static DWORD gResUntil = 0; static std::wstring gResDev, gResDesc; static float gResT = 0.f;
 static DEVMODEW gResOld, gResNew;
@@ -1368,7 +1381,7 @@ static std::vector<DMode> ModesOf(int mi) {
     DWORD bpp = EnumDisplaySettingsW(MON[mi].dev.c_str(), ENUM_CURRENT_SETTINGS, &dm) ? dm.dmBitsPerPel : 0;
     for (DWORD k = 0; k < 6000; k++) {
         memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
-        if (!EnumDisplaySettingsExW(MON[mi].dev.c_str(), k, &dm, 0)) break;
+        if (!EnumDisplaySettingsExW(MON[mi].dev.c_str(), k, &dm, gResRaw ? 2 /* EDS_RAWMODE: every mode the driver has */ : 0)) break;
         if (bpp && dm.dmBitsPerPel != bpp) continue;
         if (dm.dmPelsWidth < 640 || dm.dmPelsHeight < 480 || dm.dmDisplayFrequency < 24) continue;
         DMode m = { (int)dm.dmPelsWidth, (int)dm.dmPelsHeight, (int)dm.dmDisplayFrequency };
@@ -1386,19 +1399,72 @@ static DMode NativeOf(const std::vector<DMode>& v) {
     return b;
 }
 static int MaxHzAt(const std::vector<DMode>& v, int w, int h) { int b = 0; for (auto& m : v) if (m.w == w && m.h == h) b = std::max(b, m.hz); return b; }
+// mode wheels: scroll, drag or click through every resolution and refresh rate
+struct WEnt { int w, h, hz; bool custom, listed; };
+struct Wheel { float pos = 0.f, vel = 0.f, tgt = 0.f; bool drag = false; float y0 = 0.f, p0 = 0.f, moved = 0.f; LARGE_INTEGER lastT; };
+static std::vector<WEnt> gWRes; static std::vector<int> gWHz;
+static Wheel gWh[2]; static int gWDrag = -1, gWResSel = -1, gWHzSel = 0; static DMode gWantSel = { 0, 0, 0 };
+static float gPvW = 1.f, gPvH = 1.f, gSelPop = 0.f;
+static const float WROW = 34.f, WTH = 0.30f;
+static int WheelCount(int k) { return k == 0 ? (int)gWRes.size() : (int)gWHz.size(); }
+static float WClamp(int k, float v) { int n = WheelCount(k); return std::max(0.f, std::min((float)std::max(0, n - 1), v)); }
+static void WheelBuildHz() {
+    int prevHz = (gWHzSel >= 0 && gWHzSel < (int)gWHz.size()) ? gWHz[gWHzSel] : gRCur.hz;
+    gWHz.clear();
+    if (gWResSel < 0 || gWResSel >= (int)gWRes.size()) return;
+    const WEnt& e = gWRes[gWResSel];
+    auto add = [](int hz) { if (hz > 0 && std::find(gWHz.begin(), gWHz.end(), hz) == gWHz.end()) gWHz.push_back(hz); };
+    for (auto& m : gRM) if (m.w == e.w && m.h == e.h) add(m.hz);
+    if (gWHz.empty()) { DMode n = NativeOf(gRM); for (auto& m : gRM) if (m.w == n.w && m.h == n.h) add(m.hz); }   // unlisted size: offer the panel's rates
+    if (e.hz > 0) add(e.hz);
+    if (gWHz.empty()) add(60);
+    std::sort(gWHz.begin(), gWHz.end(), [](int a, int b) { return a > b; });
+    int sel = 0; for (int k = 0; k < (int)gWHz.size(); k++) if (gWHz[k] == prevHz) sel = k;
+    if (e.hz > 0) for (int k = 0; k < (int)gWHz.size(); k++) if (gWHz[k] == e.hz) sel = k;
+    gWHzSel = sel;
+    gWh[1].pos = WClamp(1, gWh[1].pos); gWh[1].tgt = (float)sel;
+}
 static void ResRefresh() {
-    if (MON.empty()) { gRM.clear(); gRCur = { 0, 0, 0 }; return; }
+    if (MON.empty()) { gRM.clear(); gRCur = { 0, 0, 0 }; gWRes.clear(); gWHz.clear(); return; }
     gResMon = std::max(0, std::min((int)MON.size() - 1, gResMon));
     gRM = ModesOf(gResMon); gRCur = CurMode(gResMon);
+    gWRes.clear();
+    for (auto& m : gRM) {
+        bool dup = false; for (auto& e : gWRes) if (e.w == m.w && e.h == m.h) { dup = true; break; }
+        if (!dup) gWRes.push_back({ m.w, m.h, 0, false, true });
+    }
+    for (auto& c : gCustom) {
+        bool found = false;
+        for (auto& e : gWRes) if (e.w == c.w && e.h == c.h) { e.custom = true; e.hz = c.hz; found = true; }
+        if (!found) gWRes.push_back({ c.w, c.h, c.hz, true, false });
+    }
+    std::sort(gWRes.begin(), gWRes.end(), [](const WEnt& a, const WEnt& b) {
+        long long x = (long long)a.w * a.h, y = (long long)b.w * b.h; return x != y ? x > y : a.w > b.w; });
+    int sel = 0;
+    DMode want = gWantSel.w ? gWantSel : gRCur;
+    for (int k = 0; k < (int)gWRes.size(); k++) if (gWRes[k].w == want.w && gWRes[k].h == want.h) sel = k;
+    gWantSel = { 0, 0, 0 };
+    if (!gWh[0].drag) { gWh[0].tgt = (float)sel; gWh[0].pos = WClamp(0, gWh[0].pos); if (gWResSel < 0) gWh[0].pos = (float)sel; }
+    gWResSel = sel; gWHzSel = -1; WheelBuildHz();
+    for (int k = 0; k < (int)gWHz.size(); k++) if (gWHz[k] == gRCur.hz && gWRes.size() && gWRes[sel].w == gRCur.w && gWRes[sel].h == gRCur.h) { gWHzSel = k; gWh[1].tgt = (float)k; }
+}
+static std::wstring AspectText(int w, int h) {
+    if (w <= 0 || h <= 0) return L"";
+    float a = (float)w / h;
+    struct A { float v; const wchar_t* t; };
+    static const A T[] = { { 16.f / 9, L"16:9" }, { 16.f / 10, L"16:10" }, { 4.f / 3, L"4:3" }, { 5.f / 4, L"5:4" }, { 64.f / 27, L"21:9" }, { 43.f / 18, L"21:9" },
+                           { 21.f / 9, L"21:9" }, { 32.f / 9, L"32:9" }, { 3.f / 2, L"3:2" }, { 1.f, L"1:1" }, { 5.f / 3, L"5:3" } };
+    for (auto& t : T) if (fabsf(a - t.v) < 0.012f) return t.t;
+    wchar_t b[16]; swprintf(b, 16, L"%.2f:1", a); return b;
 }
 static std::wstring ModeText(int w, int h, int hz) {
     return std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h) + (hz > 0 ? L"  \u00B7  " + std::to_wstring(hz) + L" Hz" : L"");
 }
-static void ResApply(int w, int h, int hz) {
-    if (gResConfirm || gResMon < 0 || gResMon >= (int)MON.size() || w <= 0 || h <= 0 || hz <= 0) return;
+static bool ResApply(int w, int h, int hz) {
+    if (gResConfirm || gResMon < 0 || gResMon >= (int)MON.size() || w <= 0 || h <= 0 || hz <= 0) return false;
     const std::wstring& dev = MON[gResMon].dev;
     DEVMODEW old; memset(&old, 0, sizeof old); old.dmSize = sizeof old;
-    if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &old)) return;
+    if (!EnumDisplaySettingsW(dev.c_str(), ENUM_CURRENT_SETTINGS, &old)) return false;
     DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
     dm.dmPelsWidth = (DWORD)w; dm.dmPelsHeight = (DWORD)h; dm.dmDisplayFrequency = (DWORD)hz;
     dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYFIXEDOUTPUT;
@@ -1406,12 +1472,13 @@ static void ResApply(int w, int h, int hz) {
     dm.dmDisplayFixedOutput = (gResStretch && !(w == n.w && h == n.h)) ? DMDFO_STRETCH : DMDFO_DEFAULT;
     LONG rc = ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr, 0, nullptr);          // trial only: not saved until you keep it
     if (rc != DISP_CHANGE_SUCCESSFUL) { dm.dmFields &= ~(DWORD)DM_DISPLAYFIXEDOUTPUT; rc = ChangeDisplaySettingsExW(dev.c_str(), &dm, nullptr, 0, nullptr); }
-    if (rc != DISP_CHANGE_SUCCESSFUL) { ShowToast(L"DISPLAY", L"Mode refused", -1.f); return; }
+    if (rc != DISP_CHANGE_SUCCESSFUL) { ShowToast(L"DISPLAY", L"Mode refused", -1.f); return false; }
     old.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYFIXEDOUTPUT;
     gResOld = old; gResNew = dm; gResDev = dev;
     gResDesc = L"Screen " + std::to_wstring(MON[gResMon].num) + L"  \u00B7  " + ModeText(w, h, hz);
     gResConfirm = true; gResUntil = GetTickCount() + 15000;
     Kick();
+    return true;
 }
 static void ResKeep() {
     if (!gResConfirm) return;
@@ -1443,6 +1510,48 @@ static void ResMaxHz() {
     ResApply(gRCur.w, gRCur.h, hz);
 }
 static void ResNative() { DMode n = NativeOf(gRM); ResPreset(n.w, n.h); }
+static const WEnt* WSel() { return gWResSel >= 0 && gWResSel < (int)gWRes.size() ? &gWRes[gWResSel] : nullptr; }
+static int WSelHz() { return gWHz.empty() ? 0 : gWHz[std::max(0, std::min((int)gWHz.size() - 1, gWHzSel))]; }
+static void WheelApply() {
+    const WEnt* e = WSel(); int hz = WSelHz();
+    if (!e || !hz) return;
+    WEnt c = *e;
+    if (!ResApply(c.w, c.h, hz) && !c.listed) {
+        gNoteTitle = L"ADD IT TO YOUR DRIVER FIRST";
+        gNoteValue = std::to_wstring(c.w) + L" \u00D7 " + std::to_wstring(c.h) + L": NVIDIA Control Panel > Change resolution > Customize, or AMD Software > Display > Custom resolution. Then it works here.";
+        gNoteTarget = 1; gNoteUntil = GetTickCount() + 9000; Kick();
+    }
+}
+static void CustomAdd() {
+    if (gCustW.empty() && gCustH.empty()) {                   // empty boxes + a custom size selected = remove it
+        const WEnt* e = WSel();
+        if (e && e->custom) {
+            int w = e->w, h = e->h;
+            gCustom.erase(std::remove_if(gCustom.begin(), gCustom.end(), [w, h](const DMode& c) { return c.w == w && c.h == h; }), gCustom.end());
+            SaveIni(); gRebuild = true; ShowToast(L"CUSTOM", L"Removed", -1.f);
+        } else ShowToast(L"CUSTOM", L"Type a size first", -1.f);
+        return;
+    }
+    int w = _wtoi(gCustW.c_str()), h = _wtoi(gCustH.c_str()), hz = _wtoi(gCustHz.c_str());
+    if (w < 320 || h < 240 || w > 15360 || h > 8640) { ShowToast(L"CUSTOM", L"Size out of range", -1.f); return; }
+    if (hz && (hz < 24 || hz > 1000)) { ShowToast(L"CUSTOM", L"Hz out of range", -1.f); return; }
+    gCustom.erase(std::remove_if(gCustom.begin(), gCustom.end(), [w, h](const DMode& c) { return c.w == w && c.h == h; }), gCustom.end());
+    gCustom.insert(gCustom.begin(), { w, h, hz });
+    if (gCustom.size() > 24) gCustom.resize(24);
+    gCustW.clear(); gCustH.clear(); gCustHz.clear(); gFocus = -1;
+    gWantSel = { w, h, hz }; gRebuild = true; SaveIni();
+    ShowToast(L"CUSTOM", std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h) + L" added", -1.f);
+}
+static void WheelRelease(float y) {
+    if (gWDrag < 0 || gWDrag >= (int)IT.size()) { gWDrag = -1; return; }
+    const Item& it = IT[gWDrag]; Wheel& wh = gWh[it.arg];
+    wh.drag = false;
+    if (wh.moved < 4.f) {                                       // a tap: spin to the row you clicked
+        float cy = it.r.y + it.r.h / 2 + gParOY, s2 = std::max(-0.98f, std::min(0.98f, (y - cy) / (WROW / WTH)));
+        wh.tgt = WClamp(it.arg, roundf(wh.pos) + roundf(asinf(s2) / WTH));
+    } else wh.tgt = WClamp(it.arg, roundf(wh.pos + wh.vel * 0.22f));   // flick: keep spinning, then snap
+    gWDrag = -1; Kick();
+}
 static void ToggleHdr() {
     bool to = !HdrOn(gResMon);
     if (!SetHdr(gResMon, to)) { ShowToast(L"HDR", L"Windows refused", -1.f); return; }
@@ -1457,7 +1566,9 @@ static std::wstring HdrList(bool selectedOnly) {
 }
 static void CheckRefreshHint() {                     // one-time tip when a screen runs below its best refresh rate
     for (int i = 0; i < (int)MON.size(); i++) {
+        bool raw = gResRaw; gResRaw = false;                 // only modes the monitor itself reports
         DMode c = CurMode(i); std::vector<DMode> v = ModesOf(i);
+        gResRaw = raw;
         int mx = MaxHzAt(v, c.w, c.h);
         if (c.hz > 0 && mx >= c.hz + 10) {
             std::wstring key = MON[i].dev + L":" + std::to_wstring(c.hz) + L":" + std::to_wstring(mx);
@@ -1639,8 +1750,8 @@ static void BuildUI() {
            [](int v) { wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
         IT.back().toDisp = [](int v) { return v * 10; }; IT.back().fromDisp = [](int p) { return (int)lroundf(p / 10.f); };
         CD(5, c2, 150, colW, 276, L"LENS");
-        SL(5, c2 + 18, 186, colW - 36, L"Lens width", 160, 1200, 420, false, []() { return gZoomW; }, [](int v) { gZoomW = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
-        SL(5, c2 + 18, 234, colW - 36, L"Lens height", 100, 900, 300, false, []() { return gZoomH; }, [](int v) { gZoomH = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
+        SL(5, c2 + 18, 186, colW - 36, L"Lens width", 40, 1200, 420, false, []() { return gZoomW; }, [](int v) { gZoomW = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
+        SL(5, c2 + 18, 234, colW - 36, L"Lens height", 40, 900, 300, false, []() { return gZoomH; }, [](int v) { gZoomH = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
         TG(5, c2 + 18, 282, colW - 36, L"Circle lens", false, []() { return gZoomCircle ? 1 : 0; }, [](int v) { gZoomCircle = v != 0; SaveIni(); });
         SL(5, c2 + 18, 322, colW - 36, L"Border glow", 0, 100, 60, false, []() { return gZoomBorder; }, [](int v) { gZoomBorder = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); });
         SL(5, c2 + 18, 370, colW - 36, L"Vertical offset", -400, 400, 0, false, []() { return gZoomOffY; }, [](int v) { gZoomOffY = v; SaveIni(); }, [](int v) { return F(L"%+d px", v); });
@@ -1673,36 +1784,26 @@ static void BuildUI() {
         IT.back().dyn = []() { return std::wstring(HdrOn(gResMon) ? L"TURN HDR OFF" : L"TURN HDR ON"); };
         IT.back().active = []() { return HdrSup(gResMon) || HdrOn(gResMon); };
 
-        CD(6, cx, 332, 854, 180, L"RESOLUTION PRESETS");
-        struct PR { int w, h; const wchar_t* tag; };
-        static const PR PRE[12] = {
-            { 0, 0, L"NATIVE" }, { 3840, 2160, L"4K" }, { 2560, 1440, L"1440P" }, { 1920, 1080, L"1080P" }, { 1600, 900, L"900P" }, { 1280, 720, L"720P" },
-            { 1440, 1080, L"4:3 STRETCHED" }, { 1280, 960, L"4:3 STRETCHED" }, { 1024, 768, L"4:3 CLASSIC" }, { 1280, 1024, L"5:4" }, { 1680, 1050, L"16:10" }, { 1920, 1200, L"16:10" } };
-        float pbw = (854 - 36 - 50) / 6.f;
-        for (int k = 0; k < 12; k++) {
-            int pw = PRE[k].w, ph = PRE[k].h; const wchar_t* tg = PRE[k].tag;
-            BT(6, cx + 18 + (k % 6) * (pbw + 10), 368 + (k / 6) * 48.f, pbw, 40, L"", [pw, ph]() {
-                DMode n = NativeOf(gRM); ResPreset(pw ? pw : n.w, pw ? ph : n.h); });
-            IT.back().dyn = [pw, ph, tg]() { DMode n = NativeOf(gRM); int w = pw ? pw : n.w, h = pw ? ph : n.h;
-                return std::to_wstring(w) + L" \u00D7 " + std::to_wstring(h) + L"\n" + tg; };
-            IT.back().active = [pw, ph]() { DMode n = NativeOf(gRM); int w = pw ? pw : n.w, h = pw ? ph : n.h; return w > 0 && MaxHzAt(gRM, w, h) > 0; };
-            IT.back().get = [pw, ph]() { DMode n = NativeOf(gRM); int w = pw ? pw : n.w, h = pw ? ph : n.h; return (gRCur.w == w && gRCur.h == h) ? 1 : 0; };
-        }
-        TG(6, cx + 18, 466, 400, L"Stretch to fill (no black bars)", false, []() { return gResStretch ? 1 : 0; }, [](int v) { gResStretch = v != 0; SaveIni(); });
-        LB(6, c2 + 18, 462, colW - 36, 44, L"Lower resolution = more FPS. For stretched 4:3, set the game to borderless so it uses this resolution.", 2);
-
-        CD(6, cx, 526, 854, 86, L"REFRESH RATE");
-        std::vector<int> hzs;
-        for (auto& m : gRM) if (m.w == gRCur.w && m.h == gRCur.h && std::find(hzs.begin(), hzs.end(), m.hz) == hzs.end()) hzs.push_back(m.hz);
-        std::sort(hzs.begin(), hzs.end());
-        if (hzs.size() > 8) hzs.erase(hzs.begin(), hzs.end() - 8);
-        float hbw = (854 - 36 - 70) / 8.f;
-        for (size_t k = 0; k < hzs.size(); k++) {
-            int hz = hzs[k];
-            BT(6, cx + 18 + k * (hbw + 10), 562, hbw, 32, std::to_wstring(hz) + L" HZ", [hz]() { ResApply(gRCur.w, gRCur.h, hz); });
-            IT.back().get = [hz]() { return gRCur.hz == hz ? 1 : 0; };
-        }
-        if (hzs.empty()) LB(6, cx + 18, 562, 800, 32, L"This screen didn't report any refresh rates.", 2);
+        CD(6, cx, 332, 854, 280, L"RESOLUTION");
+        { Item it = MK(T_WHEEL, 6, cx + 18, 368, 300, 228); it.arg = 0; IT.push_back(it); }
+        { Item it = MK(T_WHEEL, 6, cx + 330, 368, 150, 228); it.arg = 1; IT.push_back(it); }
+        const float x0 = cx + 498;
+        BT(6, x0, 474, 338, 36, L"", WheelApply, 1);
+        IT.back().dyn = []() {
+            const WEnt* e = WSel(); int hz = WSelHz();
+            if (!e) return std::wstring(L"NO MODES");
+            if (e->w == gRCur.w && e->h == gRCur.h && hz == gRCur.hz) return std::wstring(L"THIS IS YOUR CURRENT MODE");
+            return L"APPLY  " + std::to_wstring(e->w) + L" \u00D7 " + std::to_wstring(e->h) + L"  \u00B7  " + std::to_wstring(hz) + L" HZ"; };
+        IT.back().active = []() { const WEnt* e = WSel(); return e && !(e->w == gRCur.w && e->h == gRCur.h && WSelHz() == gRCur.hz); };
+        { Item it = MK(T_FIELD, 6, x0, 522, 74, 30); it.arg = 2; IT.push_back(it); }
+        LB(6, x0 + 74, 522, 16, 30, L"\u00D7", 4);
+        { Item it = MK(T_FIELD, 6, x0 + 90, 522, 74, 30); it.arg = 3; IT.push_back(it); }
+        LB(6, x0 + 164, 522, 16, 30, L"@", 4);
+        { Item it = MK(T_FIELD, 6, x0 + 180, 522, 60, 30); it.arg = 4; IT.push_back(it); }
+        BT(6, x0 + 250, 522, 88, 30, L"", CustomAdd);
+        IT.back().dyn = []() { const WEnt* e = WSel(); return std::wstring(gCustW.empty() && gCustH.empty() && e && e->custom ? L"REMOVE" : L"ADD"); };
+        TG(6, x0, 562, 156, L"Stretch to fill", false, []() { return gResStretch ? 1 : 0; }, [](int v) { gResStretch = v != 0; SaveIni(); });
+        TG(6, x0 + 176, 562, 162, L"All driver modes", false, []() { return gResRaw ? 1 : 0; }, [](int v) { gResRaw = v != 0; SaveIni(); gRebuild = true; });
     }
     // ---------- display-mode confirm panel
     BT(PG_RESC, RCX + 30, RCY + RCH - 60, 170, 34, L"CHANGE BACK", ResRevert);
@@ -2135,7 +2236,10 @@ static void DrawItem(Item& it, int idx) {
         FillRR(r.x, r.y, r.w, r.h, 8, Cc(16 + (int)(6 * f), 16 + (int)(6 * f), 16 + (int)(6 * f)));
         StrokeRR(r.x, r.y, r.w, r.h, 8, Mix(60, 235, std::max(f, hv * 0.5f)));
         float tx = r.x + 11;
-        if (sref.empty() && !foc) Txt(it.arg == 0 ? L"Profile name" : L"Part of the game's window title, e.g. valorant", tx, r.y, r.w - 22, r.h, 13, 0, Cc(85, 85, 85));
+        if (sref.empty() && !foc) {
+            const wchar_t* ph = it.arg == 0 ? L"Profile name" : it.arg == 1 ? L"Part of the game's window title, e.g. valorant" : it.arg == 2 ? L"Width" : it.arg == 3 ? L"Height" : L"Hz";
+            Txt(ph, tx, r.y, r.w - 22, r.h, 13, 0, Cc(85, 85, 85));
+        }
         IDWriteTextLayout* l = sref.empty() ? nullptr : Lay(sref, 13, 0, 2000, r.h, 0, 2, 0);
         if (foc && gSelAll && l) { DWRITE_TEXT_METRICS m; l->GetMetrics(&m); FillRR(tx - 1, r.y + 6, m.widthIncludingTrailingWhitespace + 2, r.h - 12, 3, Cc(255, 255, 255, 0.22f)); }
         if (l) { C->rt->PushAxisAlignedClip(Rc(r.x + 4, r.y, r.w - 8, r.h), D2D1_ANTIALIAS_MODE_ALIASED); TxtL(l, tx, r.y, Cc(240, 240, 240)); C->rt->PopAxisAlignedClip(); }
@@ -2145,6 +2249,61 @@ static void DrawItem(Item& it, int idx) {
             float a = 0.55f + 0.45f * cosf(gCaretT * 5.5f);
             FillRR(tx + cxp - 0.5f, r.y + 7, 1.6f, r.h - 14, 0.8f, Cc(255, 255, 255, a));
         }
+        break;
+    }
+    case T_WHEEL: {
+        Wheel& wh = gWh[it.arg];
+        int n = WheelCount(it.arg);
+        float cy = r.y + r.h / 2, R = WROW / WTH;
+        bool act = wh.drag || hv > 0.02f;
+        GlowRR(r.x, r.y, r.w, r.h, 12, 0.08f + 0.22f * hv + (wh.drag ? 0.3f : 0.f));
+        FillRR(r.x, r.y, r.w, r.h, 12, Cc(255, 255, 255, 0.022f + 0.015f * hv));
+        StrokeRR(r.x, r.y, r.w, r.h, 12, Mix(38, 120, act ? std::max(hv, wh.drag ? 1.f : 0.f) : 0.f));
+        float pulse = (gAnim && gAmbient) ? 0.5f + 0.5f * sinf(gTime * 2.4f) : 1.f;
+        float pop = it.arg == 0 ? gSelPop : 0.f;
+        float bx = r.x + 6, bw = r.w - 12, by = cy - WROW / 2;
+        GlowRR(bx, by, bw, WROW, 9, 0.3f + 0.2f * pulse + 0.5f * pop);
+        FillRR(bx, by, bw, WROW, 9, Cc(255, 255, 255, 0.075f + 0.06f * pop));
+        StrokeRR(bx, by, bw, WROW, 9, Cc(255, 255, 255, 0.4f + 0.2f * pulse + 0.4f * pop));
+        C->rt->PushAxisAlignedClip(Rc(r.x + 1, r.y + 1, r.w - 2, r.h - 2), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        DMode nat = NativeOf(gRM);
+        bool curRes = WSel() && WSel()->w == gRCur.w && WSel()->h == gRCur.h;
+        int k0 = std::max(0, (int)floorf(wh.pos) - 6), k1 = std::min(n - 1, (int)ceilf(wh.pos) + 6);
+        for (int k = k0; k <= k1; k++) {
+            float d = k - wh.pos, ang = d * WTH;
+            if (fabsf(ang) > 1.42f) continue;
+            float yy = cy + R * sinf(ang), sc = cosf(ang), cen = Clamp01(1.f - fabsf(d));
+            float sA = gA; gA *= powf(sc, 1.8f);
+            XF tf(D2D1::Matrix3x2F::Scale(D2D1::SizeF(1.f + 0.04f * cen, sc), D2D1::Point2F(r.x + r.w / 2, yy)));
+            float px = 14.f + 4.f * cen;
+            int st = cen > 0.5f ? 1 : 0;
+            D2D1_COLOR_F col = Mix(110, 255, cen);
+            if (it.arg == 0) {
+                const WEnt& e = gWRes[k];
+                bool isCur = e.w == gRCur.w && e.h == gRCur.h;
+                Txt(std::to_wstring(e.w) + L" \u00D7 " + std::to_wstring(e.h), r.x + 20, yy - WROW / 2, 150, WROW, px, st, col);
+                Txt(AspectText(e.w, e.h), r.x + 160, yy - WROW / 2, 54, WROW, 10.5f, 0, Mix(75, 165, cen));
+                const wchar_t* tag = (e.w == nat.w && e.h == nat.h) ? L"NATIVE" : (e.custom ? (e.listed ? L"CUSTOM" : L"CUSTOM *") : nullptr);
+                if (tag) {
+                    float tw = TextW(tag, 8.f, 3, 1.2f) + 14, tx = r.x + r.w - 16 - tw, ty = yy - 8;
+                    if (cen > 0.5f) { FillRR(tx, ty, tw, 16, 8, Cc(255, 255, 255, 0.92f)); TrackedC(tag, tx, ty, tw, 16, 8.f, 3, Cc(0, 0, 0), 1.2f); }
+                    else { StrokeRR(tx, ty, tw, 16, 8, Mix(60, 140, cen)); TrackedC(tag, tx, ty, tw, 16, 8.f, 3, Mix(90, 180, cen), 1.2f); }
+                }
+                if (isCur) { GlowCircle(r.x + 10, yy, 2.f, 0.6f * cen + 0.2f); Circle(r.x + 10, yy, 2.5f, Cc(255, 255, 255)); }
+            } else {
+                int hz = gWHz[k];
+                Txt(std::to_wstring(hz) + L" Hz", r.x, yy - WROW / 2, r.w, WROW, px, st, col, 1);
+                if (curRes && hz == gRCur.hz) { GlowCircle(r.x + 14, yy, 2.f, 0.6f * cen + 0.2f); Circle(r.x + 14, yy, 2.5f, Cc(255, 255, 255)); }
+            }
+            gA = sA;
+        }
+        C->rt->PopAxisAlignedClip();
+        if (n > 1) {                                                 // position rail
+            float ty0 = r.y + 18, th = r.h - 36, f = Clamp01(wh.pos / (n - 1));
+            FillRR(r.x + r.w - 5, ty0, 2, th, 1, Cc(38, 38, 38));
+            FillRR(r.x + r.w - 5, ty0 + f * (th - 20), 2, 20, 1, Cc(255, 255, 255, 0.35f + 0.5f * (act ? 1.f : 0.f)));
+        }
+        if (n == 0) Txt(L"No modes reported", r.x, r.y, r.w, r.h, 12, 0, Cc(120, 120, 120), 1);
         break;
     }
     case T_LABEL: {
@@ -2167,7 +2326,7 @@ static const wchar_t* PG_SUB[NPAGES] = {
     L"Hover a look to preview it live on your screen. Click to keep it.",
     L"Per-game setups, share codes, and automatic switching by window title.",
     L"A click-through magnifier lens for distant detail. Off until you turn it on.",
-    L"Resolution, refresh rate and HDR per screen. Every change asks first and undoes itself if you don't answer." };
+    L"Scroll the wheels through every resolution and refresh rate your screen has, or add your own. Every change asks first." };
 
 static void DrawCurveGraph(float x, float y, float w, float h) {
     for (int i = 1; i < 4; i++) FillRR(x + w * i / 4.f, y, 1, h, 0, Cc(255, 255, 255, 0.05f));
@@ -2279,6 +2438,46 @@ static void DrawPageContents(int page) {
                     cd.r.x + 232, cd.r.y + 80, 420, 40, 10.5f, Cc(125, 125, 125));
         }
         if (cd.title == L"HUE MAP") DrawHueMap(cd.r.x + 52, cd.r.y + 42, cd.r.w - 70);
+        if (cd.title == L"RESOLUTION" && cd.page == 6) {
+            Txt(std::to_wstring(gWRes.size()) + L" SIZES", cd.r.x + 18 + TextW(L"RESOLUTION", 10.5f, 1, 2.2f) + 10, cd.r.y + 11, 120, 16, 10, 0, Cc(85, 85, 85));
+            Tracked(L"REFRESH", cd.r.x + 330, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+            Tracked(L"PREVIEW", cd.r.x + 498, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+            const WEnt* e = WSel(); int hz = WSelHz();
+            DMode nat = NativeOf(gRM);
+            float arN = nat.w ? (float)nat.w / nat.h : 16.f / 9.f;
+            float x0 = cd.r.x + 498, y0 = cd.r.y + 38, bw = 150, bh = bw / arN;
+            if (bh > 90) { bh = 90; bw = bh * arN; }
+            float bx = x0, by = y0 + (92 - bh) / 2;
+            StrokeRR(bx - 4, by - 4, bw + 8, bh + 8, 7, Cc(64, 64, 64));
+            FillRR(bx - 3, by - 3, bw + 6, bh + 6, 6, Cc(10, 10, 10));
+            FillRR(bx + bw / 2 - 14, by + bh + 4, 28, 5, 2, Cc(48, 48, 48));          // stand
+            float iw = bw * gPvW, ih = bh * gPvH, ix = bx + (bw - iw) / 2, iy = by + (bh - ih) / 2;
+            GlowRR(ix, iy, iw, ih, 2, 0.3f + 0.4f * gSelPop);
+            FillRR(ix, iy, iw, ih, 2, Cc(255, 255, 255, 0.09f + 0.06f * gSelPop));
+            if (e) {                                                  // pixel grid: denser = more pixels
+                C->rt->PushAxisAlignedClip(Rc(ix, iy, iw, ih), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                int cols = std::max(4, std::min(40, e->w / 120)), rows = std::max(3, std::min(30, e->h / 120));
+                for (int q = 1; q < cols; q++) Line(ix + iw * q / cols, iy, ix + iw * q / cols, iy + ih, Cc(255, 255, 255, 0.09f), 1.f);
+                for (int q = 1; q < rows; q++) Line(ix, iy + ih * q / rows, ix + iw, iy + ih * q / rows, Cc(255, 255, 255, 0.09f), 1.f);
+                float sweep = gAnim ? fmodf(gTime * 0.35f, 1.f) : 0.5f;
+                FillRR(ix, iy + ih * sweep - 1, iw, 2, 0, Cc(255, 255, 255, 0.12f));
+                C->rt->PopAxisAlignedClip();
+            }
+            StrokeRR(ix, iy, iw, ih, 2, Cc(255, 255, 255, 0.9f));
+            float tx = bx + bw + 20, tw = x0 + 338 - tx;
+            if (e) {
+                float s2 = 1.f + 0.06f * gSelPop;
+                { XF pp(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s2, s2), D2D1::Point2F(tx, y0 + 10)));
+                  Txt(std::to_wstring(e->w) + L" \u00D7 " + std::to_wstring(e->h), tx, y0, tw + 40, 22, 17, 1, Cc(255, 255, 255)); }
+                bool full = fabsf((float)e->w / e->h - arN) < 0.01f;
+                Txt(AspectText(e->w, e->h) + (full ? L"" : (gResStretch ? L"  \u00B7  STRETCHED" : L"  \u00B7  BLACK BARS")), tx, y0 + 26, tw + 40, 16, 10.5f, 1, Cc(160, 160, 160));
+                long long np = (long long)nat.w * nat.h, sp2 = (long long)e->w * e->h;
+                int pct = np > 0 ? (int)llroundf(100.f - 100.f * (float)sp2 / (float)np) : 0;
+                Txt(pct > 0 ? F(L"%d%% fewer pixels to draw", pct) : (pct < 0 ? F(L"%d%% more pixels than native", -pct) : std::wstring(L"Native pixels")), tx, y0 + 44, tw + 40, 16, 10.5f, 0, Cc(125, 125, 125));
+                if (hz > 0) { wchar_t fb[48]; swprintf(fb, 48, L"%d Hz  \u00B7  %.1f ms a frame", hz, 1000.f / hz); Txt(fb, tx, y0 + 62, tw + 40, 16, 10.5f, 0, Cc(125, 125, 125)); }
+                if (!e->listed) Txt(L"* add in your GPU driver first", tx, y0 + 80, tw + 40, 14, 9.5f, 0, Cc(150, 150, 150));
+            }
+        }
         for (int i = 0; i < (int)IT.size(); i++) if (IT[i].card == c && ItemVisible(IT[i])) DrawItem(IT[i], i);
     }
     for (int i = 0; i < (int)IT.size(); i++) {
@@ -2696,6 +2895,35 @@ static void Update(float dt) {
     busy |= Approach(gShowT, (float)gShowTarget, dt, 10.f);
     busy |= gNavSp.Step(NAVY + gPage * NAVS, dt, 280.f, 24.f);
     busy |= Approach(gResT, gResConfirm ? 1.f : 0.f, dt, gResConfirm ? 9.f : 12.f);
+    if (gPage == 6 && !gCompact) {
+        for (int k = 0; k < 2; k++) {
+            Wheel& wh = gWh[k];
+            if (WheelCount(k) <= 0 || wh.drag) { if (wh.drag) busy = true; continue; }
+            float x = wh.tgt - wh.pos;
+            if (!gAnim) { wh.pos = wh.tgt; wh.vel = 0.f; continue; }
+            if (fabsf(x) > 0.0006f || fabsf(wh.vel) > 0.0006f) {
+                float sdt = std::min(dt, 0.02f); int steps = (int)ceilf(dt / sdt);
+                for (int q = 0; q < steps; q++) { float acc = (wh.tgt - wh.pos) * 170.f - wh.vel * 24.f; wh.vel += acc * sdt; wh.pos += wh.vel * sdt; }
+                busy = true;
+            } else { wh.pos = wh.tgt; wh.vel = 0.f; }
+        }
+        int n0 = WheelCount(0);
+        if (n0 > 0) {
+            int rs = std::max(0, std::min(n0 - 1, (int)lroundf(gWh[0].drag ? gWh[0].pos : gWh[0].tgt)));
+            if (rs != gWResSel) { gWResSel = rs; WheelBuildHz(); gSelPop = 1.f; }
+        }
+        int n1 = WheelCount(1);
+        if (n1 > 0) gWHzSel = std::max(0, std::min(n1 - 1, (int)lroundf(gWh[1].drag ? gWh[1].pos : gWh[1].tgt)));
+        float fw = 1.f, fh = 1.f;
+        if (const WEnt* e = WSel()) {
+            DMode nat = NativeOf(gRM);
+            float arN = nat.w ? (float)nat.w / nat.h : 16.f / 9.f, ar = (float)e->w / e->h;
+            if (!gResStretch && fabsf(ar - arN) > 0.01f) { if (ar < arN) fw = ar / arN; else fh = arN / ar; }
+        }
+        busy |= Approach(gPvW, fw, dt, 10.f);
+        busy |= Approach(gPvH, fh, dt, 10.f);
+        busy |= Approach(gSelPop, 0.f, dt, 5.f);
+    }
     if (gResConfirm) busy = true;
     busy |= gTabSp.Step(SPX + 30 + gSetTab * 120.f, dt, 320.f, 28.f);
     busy |= Approach(gCmpT, (gCompare || gCompareHold) ? 1.f : 0.f, dt, 16.f);
@@ -3732,6 +3960,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int i = HitTest(x, y);
         if (i < 0) return 0;
         Item& it = IT[i]; gDown = i;
+        if (it.t == T_WHEEL) {
+            Wheel& wh = gWh[it.arg];
+            wh.drag = true; wh.y0 = y; wh.p0 = wh.pos; wh.moved = 0.f; wh.vel = 0.f; QueryPerformanceCounter(&wh.lastT);
+            gWDrag = i; SetCapture(h); Kick(); return 0;
+        }
         if (it.t == T_SLIDER) BeginSliderDrag(i, x);
         else if (it.t == T_TOGGLE) { if (it.prof) PushUndo(false); it.set(it.get() ? 0 : 1); }
         else if (it.t == T_HOLD) { gCompareHold = true; SetCapture(h); }
@@ -3763,6 +3996,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gNumIdx >= 0) NumApply(true);
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
         int i = HitTest(pt.x / gS, pt.y / gS);
+        if (i >= 0 && IT[i].t == T_WHEEL) {
+            static int acc = 0;
+            acc += GET_WHEEL_DELTA_WPARAM(w);
+            int notches = acc / 120; acc %= 120;
+            if (notches) { Wheel& wh = gWh[IT[i].arg]; wh.tgt = WClamp(IT[i].arg, roundf(wh.tgt) - notches); Kick(); }
+            return 0;
+        }
         if (i >= 0 && IT[i].t == T_SLIDER) {
             if (IT[i].prof) PushUndo(true);
             int step = std::max(1, (IT[i].mx - IT[i].mn) / 100);
@@ -3775,6 +4015,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
         gMX = x; gMY = y;
         if (gDrag >= 0) { SliderFromX(IT[gDrag], x); return 0; }
+        if (gWDrag >= 0 && gWDrag < (int)IT.size()) {
+            int k = IT[gWDrag].arg; Wheel& wh = gWh[k]; int n = WheelCount(k);
+            LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+            float dts = std::max(0.001f, (float)((double)(now.QuadPart - wh.lastT.QuadPart) / (double)fq.QuadPart));
+            float np = wh.p0 - (y - wh.y0) / WROW, top = (float)std::max(0, n - 1);
+            if (np < 0.f) np *= 0.35f; else if (np > top) np = top + (np - top) * 0.35f;     // rubber band at the ends
+            wh.vel = wh.vel * 0.55f + ((np - wh.pos) / dts) * 0.45f;
+            wh.pos = np; wh.moved = std::max(wh.moved, fabsf(y - wh.y0)); wh.lastT = now;
+            Kick(); return 0;
+        }
         int i = HitTest(x, y);
         if (i != gHot) { gHot = i; TRACKMOUSEEVENT t = { sizeof t, TME_LEAVE, h, 0 }; TrackMouseEvent(&t); }
         Kick();
@@ -3782,11 +4032,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE: gHot = -1; gMX = gMY = -999.f; Kick(); return 0;
     case WM_LBUTTONUP:
+        if (gWDrag >= 0) { WheelRelease((short)HIWORD(l) / gS); ReleaseCapture(); gDown = -1; return 0; }
         if (gDrag >= 0 || gCompareHold) ReleaseCapture();
         gDrag = -1; gCompareHold = false; gDown = -1; Kick(); return 0;
-    case WM_CAPTURECHANGED: if ((HWND)l != h) { gDrag = -1; gCompareHold = false; } return 0;
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h) {
+            gDrag = -1; gCompareHold = false;
+            if (gWDrag >= 0 && gWDrag < (int)IT.size()) { Wheel& wh = gWh[IT[gWDrag].arg]; wh.drag = false; wh.tgt = WClamp(IT[gWDrag].arg, roundf(wh.pos)); }
+            gWDrag = -1;
+        }
+        return 0;
     case WM_SETCURSOR:
-        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, gHot >= 0 ? (IT[gHot].t == T_FIELD ? IDC_IBEAM : IDC_HAND) : IDC_ARROW)); return TRUE; }
+        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, gHot >= 0 ? (IT[gHot].t == T_FIELD ? IDC_IBEAM : (IT[gHot].t == T_WHEEL ? IDC_SIZENS : IDC_HAND)) : IDC_ARROW)); return TRUE; }
         break;
     case WM_KEYDOWN: case WM_SYSKEYDOWN: {
         UINT vk = (UINT)w;
@@ -3828,7 +4085,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gFocus >= 0) {
             std::wstring& fs = *FieldStr(gFocus);
             gCaret = std::max(0, std::min(gCaret, (int)fs.size())); gCaretT = 0.f;
-            if (vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_TAB) { if (vk == VK_TAB && gFocus == 0) { gFocus = 1; gCaret = (int)P[cur].title.size(); gSelAll = false; } else Unfocus(); Kick(); return 0; }
+            if (vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_TAB) {
+                if (vk == VK_TAB && (gFocus == 0 || gFocus == 2 || gFocus == 3)) { gFocus++; gCaret = (int)FieldStr(gFocus)->size(); gSelAll = false; }
+                else if (vk == VK_RETURN && gFocus >= 2) { gFocus = -1; CustomAdd(); }
+                else Unfocus();
+                Kick(); return 0;
+            }
             if (vk == VK_LEFT)  { gSelAll = false; if (gCaret > 0) gCaret--; Kick(); return 0; }
             if (vk == VK_RIGHT) { gSelAll = false; if (gCaret < (int)fs.size()) gCaret++; Kick(); return 0; }
             if (vk == VK_HOME)  { gSelAll = false; gCaret = 0; Kick(); return 0; }
@@ -3838,9 +4100,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (ctrl && vk == 'C') { SetClip(fs); return 0; }
             if (ctrl && vk == 'V') {
                 std::wstring c = GetClip(); std::wstring t;
-                for (wchar_t ch : c) if (ch >= 32 && ch != 127) t += ch;
+                for (wchar_t ch : c) if (ch >= 32 && ch != 127 && (gFocus < 2 || iswdigit(ch))) t += ch;
                 if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; }
-                t = t.substr(0, std::max<size_t>(0, 48 - std::min<size_t>(48, fs.size())));
+                size_t cap = gFocus >= 2 ? 5 : 48;
+                t = t.substr(0, cap - std::min(cap, fs.size()));
                 fs.insert((size_t)gCaret, t); gCaret += (int)t.size(); SaveIni(); Kick(); return 0;
             }
             if (ctrl) return 0;
@@ -3875,7 +4138,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (ch == 8) { if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; } else if (gCaret > 0) { fs.erase((size_t)gCaret - 1, 1); gCaret--; } }
             else if (ch >= 32 && ch != 127) {
                 if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; }
-                if (fs.size() < 48) { fs.insert(fs.begin() + gCaret, ch); gCaret++; }
+                if (gFocus < 2 ? fs.size() < 48 : (iswdigit(ch) && fs.size() < 5)) { fs.insert(fs.begin() + gCaret, ch); gCaret++; }
             }
             SaveIni(); Kick();
             return 0;
