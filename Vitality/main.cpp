@@ -241,6 +241,11 @@ static const int MMIN[NM] = {   0, -180, -100, -100,  50,  50, -50,  50,  50,  5
 static const int MMAX[NM] = { 300,  180,  100,  100, 150, 150,  50, 150, 150, 150,  30,  30,  30 };
 static const int MDEF[NM] = { 100,    0,    0,    0, 100, 100,   0, 100, 100, 100,   0,   0,   0 };
 
+static const int GXMIN[NG] = { -100,   0,  20, -100, -100,   0,   0,   0,  20,  20,  20 };   // "Max ranges"
+static const int GXMAX[NG] = {  100, 300, 400,  100,  100, 200, 200, 200, 400, 400, 400 };
+static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,   0, -100, -100, -100 };
+static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
+static bool gExt = false, gRebuild = false;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
 static std::vector<Profile> P;
 static int cur = 0;
@@ -348,6 +353,8 @@ static const wchar_t* CALN[NCAL] = { L"Warmth", L"Tint", L"White level", L"Gamma
 static const int CMIN[NCAL] = { -100, -100,  60,  70, -10 };
 static const int CMAX[NCAL] = {  100,  100, 100, 130,  15 };
 static const int CDEF[NCAL] = {    0,    0, 100, 100,   0 };
+static const int CXMIN[NCAL] = { -300, -300,  20,  30, -50 };
+static const int CXMAX[NCAL] = {  300,  300, 100, 300,  50 };
 static int gCal[MAXMON][NCAL]; static bool gCalOn = true;
 static void CalResetAll() { for (int i = 0; i < MAXMON; i++) for (int k = 0; k < NCAL; k++) gCal[i][k] = CDEF[k]; }
 static bool CalDefault(const float* c) { for (int k = 0; k < NCAL; k++) if (fabsf(c[k] - CDEF[k]) > 0.01f) return false; return true; }
@@ -507,7 +514,7 @@ static void WriteIniNow() {
     WI(L"App", L"Smooth", gSmooth); WI(L"App", L"HoverPrev", gHoverPrev); WI(L"App", L"Ambient", gAmbient); WI(L"App", L"Spot", gSpot);
     WI(L"App", L"Glow", gGlow); WI(L"App", L"ReapplyS", gReapplyS); WI(L"App", L"TransSpeed", gTransSpeed); WI(L"App", L"Intensity", gIntensity);
     WI(L"App", L"Toasts", gToasts); WI(L"App", L"HideFS", gHideFS); WI(L"App", L"Parallax", gParallax); WI(L"App", L"Compact", gWantCompact);
-    WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn);
+    WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn); WI(L"App", L"MaxRanges", gExt);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -537,8 +544,8 @@ static void LoadIni() {
         Profile p = NewProfile(RS(sec.c_str(), L"Name"));
         if (p.name.empty()) p.name = L"Profile " + std::to_wstring(i + 1);
         p.title = RS(sec.c_str(), L"Title");
-        for (int k = 0; k < NG; k++) p.g[k] = std::max(GMIN[k], std::min(GMAX[k], RI(sec.c_str(), K(L"G", k).c_str(), GDEF[k])));
-        for (int k = 0; k < NM; k++) p.m[k] = std::max(MMIN[k], std::min(MMAX[k], RI(sec.c_str(), K(L"M", k).c_str(), MDEF[k])));
+        for (int k = 0; k < NG; k++) p.g[k] = std::max(GXMIN[k], std::min(GXMAX[k], RI(sec.c_str(), K(L"G", k).c_str(), GDEF[k])));
+        for (int k = 0; k < NM; k++) p.m[k] = std::max(MXMIN[k], std::min(MXMAX[k], RI(sec.c_str(), K(L"M", k).c_str(), MDEF[k])));
         for (int k = 0; k < 4; k++)  p.nv[k] = RI(sec.c_str(), K(L"N", k).c_str(), -1);
         p.magOn = RI(sec.c_str(), L"MagOn", 0);
         P.push_back(p);
@@ -560,10 +567,11 @@ static void LoadIni() {
     gToasts = RI(L"App", L"Toasts", 1) != 0; gHideFS = RI(L"App", L"HideFS", 1) != 0; gParallax = RI(L"App", L"Parallax", 1) != 0; gCompact = gWantCompact = RI(L"App", L"Compact", 0) != 0;
     gMonMask = (unsigned)RI(L"App", L"MonMask", -1);
     gCalOn = RI(L"App", L"CalOn", 1) != 0;
+    gExt = RI(L"App", L"MaxRanges", 0) != 0;
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
-            gCal[i][k] = std::max(CMIN[k], std::min(CMAX[k], RI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), CDEF[k])));
+            gCal[i][k] = std::max(CXMIN[k], std::min(CXMAX[k], RI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), CDEF[k])));
     for (int i = 0; i < NB; i++) {
         BINDS[i].mod = (UINT)RI(L"Keys", K(L"M", i).c_str(), (int)DEF_MOD[i]);
         BINDS[i].vk  = (UINT)RI(L"Keys", K(L"V", i).c_str(), (int)DEF_VK[i]);
@@ -619,6 +627,7 @@ static float gRipX = 0, gRipY = 0, gRipW = 0, gRipH = 0, gRipPX = 0, gRipPY = 0,
 static int   gPreviewLook = -1, gLookHoverIdx = -1; static DWORD gLookHoverTick = 0;
 static bool  gCompare = false, gCompareHold = false; static float gCmpT = 0.f;
 static int   wDrag = -1;
+static int   gNumIdx = -1; static std::wstring gNumBuf; static bool gNumSel = true; static float gNumT = 0.f;
 static int   gFocus = -1, gCaret = 0; static float gCaretT = 0.f; static bool gSelAll = false;
 static bool  gShare = false; static std::wstring gShareCode;
 static std::wstring gNoteTitle, gNoteValue; static float gNoteT = 0.f; static int gNoteTarget = 0; static DWORD gNoteUntil = 0;
@@ -792,6 +801,7 @@ struct Item {
     std::function<int()> get; std::function<void(int)> set;
     std::function<std::wstring(int)> fmt; std::function<void()> click; std::function<std::wstring()> dyn;
     std::function<bool()> active;
+    std::function<int(int)> toDisp, fromDisp; int amn, amx;
     float hov, prs, vis, flash; Spring sp; bool init; int card; int smask;
 };
 struct CardDef { int page; RF r; std::wstring title; };
@@ -811,6 +821,7 @@ static std::wstring VibText(int d, int v) {
 static int VibLevel(int d) { return P[cur].nv[d] >= 0 ? P[cur].nv[d] : NV[d].orig; }
 
 // ---- forward declarations
+static void UnlockGamma();
 static void ShowToast(const std::wstring& t, const std::wstring& v, float frac);
 static void Identify();
 static void ToggleCompact();
@@ -863,7 +874,36 @@ static void DoReset() {
     for (int i = 0; i < 4; i++) P[cur].nv[i] = -1;
     P[cur].magOn = 0; Kick();
 }
-static void GoPage(int p) { Unfocus(); if (p != gPage) { gPage = p; gPageT = 0.f; gPageClock = 0.f; } Kick(); }
+static void NumCancel() { if (gNumIdx >= 0) { gNumIdx = -1; Kick(); } }
+static void NumOpen(int i) {
+    Item& it = IT[i];
+    gNumIdx = i; gNumSel = true; gCaretT = 0.f;
+    int v = it.get(); gNumBuf = std::to_wstring(it.toDisp ? it.toDisp(v) : v);
+    Kick();
+}
+static void NumApply(bool close) {
+    if (gNumIdx < 0 || gNumIdx >= (int)IT.size()) { gNumIdx = -1; return; }
+    Item& it = IT[gNumIdx];
+    if (!gNumBuf.empty() && gNumBuf != L"-") {
+        long v = wcstol(gNumBuf.c_str(), nullptr, 10);
+        int raw = it.fromDisp ? it.fromDisp((int)v) : (int)v;
+        raw = std::max(it.amn, std::min(it.amx, raw));
+        if (raw != it.get()) { if (it.prof) PushUndo(true); it.set(raw); }
+    }
+    if (close) gNumIdx = -1;
+    Kick();
+}
+static void UnlockGamma() {
+    HKEY k; DWORD v = 0, sz = sizeof v;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM", 0, KEY_READ | KEY_WOW64_64KEY, &k) == ERROR_SUCCESS) {
+        RegQueryValueExW(k, L"GdiIcmGammaRange", nullptr, nullptr, (BYTE*)&v, &sz); RegCloseKey(k);
+    }
+    if (v >= 256) { ShowToast(L"GAMMA", L"Already unlocked", -1.f); return; }
+    HINSTANCE r = ShellExecuteW(hWnd, L"runas", L"reg.exe",
+        L"add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ICM\" /v GdiIcmGammaRange /t REG_DWORD /d 256 /f", nullptr, SW_HIDE);
+    ShowToast(L"GAMMA", (INT_PTR)r > 32 ? L"Unlocked - sign out or restart to apply" : L"Cancelled", -1.f);
+}
+static void GoPage(int p) { NumCancel(); Unfocus(); if (p != gPage) { gPage = p; gPageT = 0.f; gPageClock = 0.f; } Kick(); }
 static void ShowMain() {
     if (!IsWindowVisible(hWnd) || gShowTarget == 0) { gShowT = 0.f; gPageClock = 0.f; gIntroT = 0.f; }
     gShowTarget = 1;
@@ -931,8 +971,8 @@ static bool ImportCode(const std::wstring& text, Profile& p) {
     } else if (b.empty() || b[0] != 1) return false;
     if (b.size() < o + 2 * (NG + NM + 2)) return false;
     auto get = [&]() { short s = (short)(b[o] | (b[o + 1] << 8)); o += 2; return (int)s; };
-    for (int i = 0; i < NG; i++) p.g[i] = std::max(GMIN[i], std::min(GMAX[i], get()));
-    for (int i = 0; i < NM; i++) p.m[i] = std::max(MMIN[i], std::min(MMAX[i], get()));
+    for (int i = 0; i < NG; i++) p.g[i] = std::max(GXMIN[i], std::min(GXMAX[i], get()));
+    for (int i = 0; i < NM; i++) p.m[i] = std::max(MXMIN[i], std::min(MXMAX[i], get()));
     p.magOn = get() && gMagOk ? 1 : 0;
     int boost = get();
     for (size_t d = 0; d < NV.size() && d < 4; d++)
@@ -1034,13 +1074,18 @@ static void WizGo(int d) { gWizStep = std::max(0, std::min(4, gWizStep + d)); gW
 // ---- builders
 static Item MK(IType t, int page, float x, float y, float w, float h) {
     Item it; it.t = t; it.page = page; it.r = { x, y, w, h }; it.mn = 0; it.mx = 0; it.def = INT_MIN; it.arg = 0; it.prof = false;
-    it.hov = it.prs = it.vis = it.flash = 0.f; it.init = false; it.card = -1; it.smask = 0; return it;
+    it.hov = it.prs = it.vis = it.flash = 0.f; it.init = false; it.card = -1; it.smask = 0; it.amn = 0; it.amx = 0; return it;
 }
 static void CD(int page, float x, float y, float w, float h, const std::wstring& t) { CARDS.push_back({ page, { x, y, w, h }, t }); }
 static void SL(int page, float x, float y, float w, const std::wstring& lab, int mn, int mx, int def, bool prof,
                std::function<int()> g, std::function<void(int)> s, std::function<std::wstring(int)> f, std::function<bool()> act = nullptr) {
     Item it = MK(T_SLIDER, page, x, y, w, 46); it.text = lab; it.mn = mn; it.mx = mx; it.def = def; it.prof = prof;
-    it.get = g; it.set = s; it.fmt = f; it.active = act; IT.push_back(it);
+    it.get = g; it.set = s; it.fmt = f; it.active = act; it.amn = mn; it.amx = mx; IT.push_back(it);
+}
+static void SLA(int page, float x, float y, float w, const std::wstring& lab, int mn, int mx, int amn, int amx, int def, bool prof,
+                std::function<int()> g, std::function<void(int)> s, std::function<std::wstring(int)> f, std::function<bool()> act = nullptr) {
+    SL(page, x, y, w, lab, gExt ? amn : mn, gExt ? amx : mx, def, prof, g, s, f, act);
+    IT.back().amn = amn; IT.back().amx = amx;
 }
 static void TG(int page, float x, float y, float w, const std::wstring& lab, bool prof, std::function<int()> g, std::function<void(int)> s) {
     Item it = MK(T_TOGGLE, page, x, y, w, 34); it.text = lab; it.prof = prof; it.get = g; it.set = s; IT.push_back(it);
@@ -1080,7 +1125,7 @@ static void BuildUI() {
     for (int i = 0; i < 5; i++) {
         Item it = MK(T_NAV, PG_GLOBAL, 0, 100 + i * 46.f, SBW, 44); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
     }
-    SL(PG_GLOBAL, 22, 350, SBW - 44, L"Intensity", 0, 100, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+    SLA(PG_GLOBAL, 22, 350, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
     LB(PG_GLOBAL, 22, H - PRV - 122, 160, 16, L"ACTIVE PROFILE", 2);
     BT(PG_GLOBAL, 22, H - PRV - 98, 30, 28, L"<", []() { SelectProfile(cur - 1); });
     LB(PG_GLOBAL, 56, H - PRV - 98, SBW - 112, 28, L"", 1, []() { return P[cur].name; });
@@ -1127,6 +1172,10 @@ static void BuildUI() {
                [d]() { return VibLevel(d); }, [d](int v) { P[cur].nv[d] = v; },
                [d](int v) { return MaskOn(gMonMask, NV[d].mon) ? VibText(d, v) : std::wstring(L"OFF"); },
                [d]() { return MaskOn(gMonMask, NV[d].mon); });
+            if (NV[d].vendor == 0) {                               // type NVIDIA vibrance in Control Panel percent (50-100%)
+                IT.back().toDisp = [d](int v) { int span = std::max(1, NV[d].mx - NV[d].mn); return 50 + (v - NV[d].mn) * 50 / span; };
+                IT.back().fromDisp = [d](int p) { int span = std::max(1, NV[d].mx - NV[d].mn); return NV[d].mn + (int)lroundf((p - 50) * span / 50.f); };
+            }
         } else LB(0, cx + 18, yV + 40, 800, 36, L"No NVIDIA or AMD driver-controlled screen found. The Display and Color pages still work on any GPU.", 2);
         LB(0, cx, yV + hV + 14, 854, 40, L"Driver-level, the same setting NVIDIA Control Panel and AMD Software change. Works in exclusive fullscreen and never touches the game.", 2);
     }
@@ -1134,11 +1183,11 @@ static void BuildUI() {
     {
         CD(1, cx, 150, colW, 36 + 5 * 46 + 12, L"TONE");
         for (int i = 0; i < 5; i++)
-            SL(1, cx + 18, 186 + i * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
+            SLA(1, cx + 18, 186 + i * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GXMIN[i], GXMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
                [i](int v) { return (i == 0 || i == 3 || i == 4) ? SignedF(v) : F(L"%d%%", v); });
         CD(1, c2, 150, colW, 36 + 6 * 46 + 12, L"CHANNELS");
         for (int i = 5; i < NG; i++)
-            SL(1, c2 + 18, 186 + (i - 5) * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
+            SLA(1, c2 + 18, 186 + (i - 5) * 46.f, colW - 36, GN[i], GMIN[i], GMAX[i], GXMIN[i], GXMAX[i], GDEF[i], true, [i]() { return P[cur].g[i]; }, [i](int v) { P[cur].g[i] = v; },
                [](int v) { return F(L"%d%%", v); });
         CD(1, cx, 442, colW, 170, L"RESPONSE CURVE");
         LB(1, c2, 488, colW, 60, L"Applies to the screens selected on the Screens page. Works on any GPU and in exclusive fullscreen.", 2);
@@ -1148,16 +1197,16 @@ static void BuildUI() {
         CD(2, cx, 150, colW, 36 + 36 + 4 * 46 + 10, L"SATURATION & HUE");
         TG(2, cx + 18, 184, colW - 36, L"Enable color layer", true, []() { return P[cur].magOn; }, [](int v) { if (gMagOk) P[cur].magOn = v; });
         for (int i = 0; i < 4; i++)
-            SL(2, cx + 18, 222 + i * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
+            SLA(2, cx + 18, 222 + i * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MXMIN[i], MXMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
                [i](int v) { return i == 0 ? F(L"%d%%", v) : (i == 1 ? F(L"%d\u00B0", v) : SignedF(v)); }, []() { return P[cur].magOn != 0; });
         float yB = 150 + 36 + 36 + 4 * 46 + 10 + 14;
         CD(2, cx, yB, colW, 36 + 3 * 46 + 8, L"LIGHT");
         for (int i = 4; i < 7; i++)
-            SL(2, cx + 18, yB + 36 + (i - 4) * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
+            SLA(2, cx + 18, yB + 36 + (i - 4) * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MXMIN[i], MXMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
                [i](int v) { return i == 6 ? SignedF(v) : F(L"%d%%", v); }, []() { return P[cur].magOn != 0; });
         CD(2, c2, 150, colW, 36 + 6 * 46 + 12, L"CHANNEL MIX");
         for (int i = 7; i < NM; i++)
-            SL(2, c2 + 18, 186 + (i - 7) * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
+            SLA(2, c2 + 18, 186 + (i - 7) * 46.f, colW - 36, MNm[i], MMIN[i], MMAX[i], MXMIN[i], MXMAX[i], MDEF[i], true, [i]() { return P[cur].m[i]; }, [i](int v) { P[cur].m[i] = v; },
                [i](int v) { return i < 10 ? F(L"%d%%", v) : SignedF(v); }, []() { return P[cur].magOn != 0; });
         CD(2, c2, 488, colW, 124, L"HUE MAP");
     }
@@ -1223,7 +1272,10 @@ static void BuildUI() {
         TG(PG_S1, lx, SPY + 316, cw, L"Hide pop-ups over fullscreen apps", false, []() { return gHideFS ? 1 : 0; }, [](int v) { gHideFS = v != 0; });
         TG(PG_S1, lx, SPY + 356, cw, L"Screen matching (from Match screens)", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; });
         SL(PG_S1, rx, SPY + 116, cw, L"Re-apply interval", 1, 10, 2, false, []() { return gReapplyS; }, [](int v) { gReapplyS = v; }, [](int v) { return F(L"%d s", v); });
-        LB(PG_S1, rx, SPY + 180, cw, 120, L"Change pop-ups are separate windows on top of the screen, which can resemble overlays that cheats draw. Keep \u201CHide pop-ups over fullscreen apps\u201D on for anti-cheat games. Nothing in this app touches a game process.", 2);
+        TG(PG_S1, rx, SPY + 274, cw, L"Max ranges (unlock every slider)", false, []() { return gExt ? 1 : 0; }, [](int v) { gExt = v != 0; gRebuild = true; SaveIni(); });
+        BT(PG_S1, rx, SPY + 318, 236, 30, L"UNLOCK FULL GAMMA", UnlockGamma);
+        LB(PG_S1, rx, SPY + 354, cw, 40, L"Windows caps how far gamma can go. Unlocking needs admin once, then sign out or restart.", 2);
+        LB(PG_S1, rx, SPY + 176, cw, 96, L"Change pop-ups are separate windows on top of the screen, which can resemble overlays that cheats draw. Keep \u201CHide pop-ups over fullscreen apps\u201D on for anti-cheat games. Nothing in this app touches a game process.", 2);
         // visuals
         TG(PG_S2, lx, SPY + 116, cw, L"Animations", false, []() { return gAnim ? 1 : 0; }, [](int v) { gAnim = v != 0; });
         TG(PG_S2, lx, SPY + 154, cw, L"Smooth screen transitions", false, []() { return gSmooth ? 1 : 0; }, [](int v) { gSmooth = v != 0; });
@@ -1247,10 +1299,10 @@ static void BuildUI() {
         TG(PC, 18, 114, 180, L"Effects", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
         { Item it = MK(T_HOLD, PC, CW - 18 - 70, 117, 70, 28); IT.push_back(it); }
         CD(PC, 12, 160, CW - 24, 186, L"ADJUST");
-        SL(PC, 30, 196, iw, L"Intensity", 0, 100, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+        SLA(PC, 30, 196, iw, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
         SL(PC, 30, 242, iw, L"GPU vibrance", 0, 100, 0, true, []() { return WVibGet(); }, [](int v) { WVibSet(v); },
            [](int) { int d = FirstActiveGpu(); return d >= 0 ? VibText(d, VibLevel(d)) : std::wstring(L"N/A"); }, []() { return FirstActiveGpu() >= 0; });
-        SL(PC, 30, 288, iw, L"Saturation", 0, 300, 100, true, []() { return P[cur].m[0]; }, [](int v) { if (gMagOk) { P[cur].m[0] = v; P[cur].magOn = 1; } },
+        SLA(PC, 30, 288, iw, L"Saturation", 0, 300, 0, 1000, 100, true, []() { return P[cur].m[0]; }, [](int v) { if (gMagOk) { P[cur].m[0] = v; P[cur].magOn = 1; } },
            [](int v) { return P[cur].magOn ? F(L"%d%%", v) : std::wstring(L"OFF"); }, []() { return (bool)gMagOk; });
         CD(PC, 12, 360, CW - 24, 74, L"SCREENS");
         for (int i = 0; i < (int)MON.size() && i < 5; i++) {
@@ -1281,7 +1333,7 @@ static void BuildUI() {
         const int stepOf[NCAL] = { 1, 1, 2, 2, 3 };
         const int rowOf[NCAL]  = { 0, 1, 0, 1, 0 };
         for (int k = 0; k < NCAL; k++) {
-            SL(PWZ, WZX + 30, WZY + 240 + rowOf[k] * 56.f, 400, CALN[k], CMIN[k], CMAX[k], CDEF[k], false,
+            SLA(PWZ, WZX + 30, WZY + 240 + rowOf[k] * 56.f, 400, CALN[k], CMIN[k], CMAX[k], CXMIN[k], CXMAX[k], CDEF[k], false,
                [k]() { return gWizTgt >= 0 && gWizTgt < MAXMON ? gCal[gWizTgt][k] : CDEF[k]; },
                [k](int v) { if (gWizTgt >= 0 && gWizTgt < MAXMON) gCal[gWizTgt][k] = v; },
                [k](int v) {
@@ -1587,7 +1639,7 @@ static void DrawItem(Item& it, int idx) {
 static const wchar_t* PG_TITLE[5] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles" };
 static const wchar_t* PG_SUB[5] = {
     L"Pick which screens change, and set driver-level GPU vibrance for each one.",
-    L"Gamma-table tone and channel control per screen. Any GPU, works in exclusive fullscreen.",
+    L"Gamma-table tone and channel control per screen. Right-click any slider to type an exact value.",
     L"Color matrix layer: saturation up to 300%, hue, temperature and more. Borderless and windowed only.",
     L"Hover a look to preview it live on your screen. Click to keep it.",
     L"Per-game setups, share codes, and automatic switching by window title." };
@@ -1715,6 +1767,36 @@ static void DrawRippleAndCompare(float w) {
         gA = sA;
     }
 }
+static int gNumLastIdx = -1;
+static void DrawNumEdit() {
+    if (gNumIdx >= 0) gNumLastIdx = gNumIdx;
+    int idx = gNumIdx >= 0 ? gNumIdx : gNumLastIdx;
+    if (gNumT <= 0.01f || idx < 0 || idx >= (int)IT.size()) return;
+    const Item& it = IT[idx];
+    bool par = it.page <= 4 || (it.page == PG_COMPACT && it.r.y >= 56);
+    float ox = par ? gParOX : 0.f, oy = par ? gParOY : 0.f;
+    float bw = 178, bh = 78;
+    float bx = std::max(8.f, std::min(LWd() - bw - 8, it.r.x + it.r.w - bw + ox));
+    float by = it.r.y - bh - 4 + oy;
+    if (by < 60) by = it.r.y + it.r.h + 4 + oy;
+    float e = Ease(gNumT), sA = gA; gA = e;
+    XF xf(D2D1::Matrix3x2F::Scale(D2D1::SizeF(0.92f + 0.08f * e, 0.92f + 0.08f * e), D2D1::Point2F(bx + bw - 30, by + bh)));
+    GlowRR(bx, by, bw, bh, 12, 0.7f);
+    FillRR(bx, by, bw, bh, 12, Cc(10, 10, 10));
+    StrokeRR(bx, by, bw, bh, 12, Cc(255, 255, 255, 0.55f));
+    Tracked(L"EXACT VALUE", bx + 14, by + 10, 9, 1, Cc(140, 140, 140), 1.8f);
+    float ix = bx + 12, iy = by + 28, iw = bw - 24, ih = 28;
+    FillRR(ix, iy, iw, ih, 7, Cc(22, 22, 22));
+    StrokeRR(ix, iy, iw, ih, 7, Cc(255, 255, 255, 0.85f));
+    std::wstring t = gNumIdx >= 0 ? gNumBuf : std::wstring();
+    float tw = t.empty() ? 0.f : TextW(t, 15, 1, 0);
+    if (gNumSel && !t.empty()) FillRR(ix + 9, iy + 5, tw + 3, ih - 10, 3, Cc(255, 255, 255, 0.22f));
+    if (!t.empty()) Txt(t, ix + 10, iy, iw - 20, ih, 15, 1, Cc(255, 255, 255));
+    FillRR(ix + 11 + tw, iy + 6, 1.6f, ih - 12, 0.8f, Cc(255, 255, 255, 0.55f + 0.45f * cosf(gCaretT * 5.5f)));
+    int lo = it.toDisp ? it.toDisp(it.amn) : it.amn, hi = it.toDisp ? it.toDisp(it.amx) : it.amx;
+    Txt(std::to_wstring(lo) + L" to " + std::to_wstring(hi) + L"   \u00B7   Enter", bx + 14, by + 58, bw - 28, 14, 9.5f, 0, Cc(110, 110, 110));
+    gA = sA;
+}
 static void DrawNote(float w, float yb) {
     if (gNoteT <= 0.01f) return;
     float e = Ease(gNoteT), sA = gA; gA = e;
@@ -1777,6 +1859,7 @@ static void DrawWizardOverlay() {
             DrawItem(IT[i], i);
         }
     }
+    DrawNumEdit();
     gA = sA;
 }
 static void DrawShareOverlay() {
@@ -1820,6 +1903,7 @@ static void DrawCompact() {
     DrawSwatchesF(18, CH - 44, CW - 36, 32, LG, LM, gLiveMagOn, 4.f);
     DrawRippleAndCompare(CW);
     DrawNote(CW, CH - 56);
+    DrawNumEdit();
 }
 static void RenderMain() {
     ID2D1RenderTarget* rt = gUseSwap ? (ID2D1RenderTarget*)gDC : (ID2D1RenderTarget*)gHwndRT;
@@ -1878,6 +1962,7 @@ static void RenderMain() {
         DrawNote(W, H - PRV);
         DrawShareOverlay();
         DrawWizardOverlay();
+        if (!gSettings && !gWiz) DrawNumEdit();
 
         // settings overlay
         if (gSetSp.x > 0.003f || gSettings) {
@@ -1901,6 +1986,7 @@ static void RenderMain() {
                 gA = e * te;
                 for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_S0 + gSetTab) DrawItem(IT[i], i);
             }
+            DrawNumEdit();
             gA = 1.f;
         }
         if (gSettings || gSetSp.x > 0.003f)
@@ -1998,6 +2084,12 @@ static int HitTest(float x, float y) {
 static void UpdateEdits() {}
 static void Update(float dt) {
     bool busy = false;
+    if (gRebuild) {
+        gRebuild = false; gNumIdx = -1; gHot = gDown = gDrag = -1;
+        BuildUI(); gTabClock = 10.f;
+    }
+    if (gNumIdx >= 0) { busy = true; gCaretT += dt; }
+    busy |= Approach(gNumT, gNumIdx >= 0 ? 1.f : 0.f, dt, gNumIdx >= 0 ? 18.f : 12.f);
     busy |= Approach(gPageT, 1.f, dt, 9.f);
     busy |= gSetSp.Step(gSettings ? 1.f : 0.f, dt, 230.f, 24.f);
     gSetT = Clamp01(gSetSp.x);
@@ -2140,7 +2232,7 @@ static void NudgeVibrance(int pct) {
 static void NudgeSaturation(int d) {
     if (!gMagOk) return;
     PushUndo(true);
-    P[cur].m[0] = std::max(MMIN[0], std::min(MMAX[0], P[cur].m[0] + d));
+    P[cur].m[0] = std::max(MMIN[0], std::min(gExt ? MXMAX[0] : MMAX[0], P[cur].m[0] + d));
     P[cur].magOn = 1; Kick();
 }
 
@@ -2601,6 +2693,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_LBUTTONDOWN: {
         if (GetFocus() != h) SetFocus(h);
+        if (gNumIdx >= 0) { NumApply(true); return 0; }            // click away commits the typed value
         float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
         if (gShare) {
             bool inPanel = x >= SHX && x <= SHX + SHW && y >= SHY && y <= SHY + SHH;
@@ -2642,6 +2735,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         Kick(); return 0;
     }
+    case WM_RBUTTONDOWN: {
+        float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
+        int i = HitTest(x, y);
+        if (gNumIdx >= 0) NumApply(true);
+        if (i >= 0 && IT[i].t == T_SLIDER) { Unfocus(); NumOpen(i); }
+        return 0;
+    }
     case WM_LBUTTONDBLCLK: {
         float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
         int i = HitTest(x, y);
@@ -2650,6 +2750,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return WndProc(h, WM_LBUTTONDOWN, w, l);
     }
     case WM_MOUSEWHEEL: {
+        if (gNumIdx >= 0) NumApply(true);
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
         int i = HitTest(pt.x / gS, pt.y / gS);
         if (i >= 0 && IT[i].t == T_SLIDER) {
@@ -2692,6 +2793,27 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (gNumIdx >= 0) {
+            gCaretT = 0.f;
+            if (vk == VK_RETURN) { NumApply(true); return 0; }
+            if (vk == VK_ESCAPE) { NumCancel(); return 0; }
+            if (vk == VK_UP || vk == VK_DOWN) {
+                int step = (GetKeyState(VK_SHIFT) & 0x8000) ? 10 : 1;
+                long v = gNumBuf.empty() || gNumBuf == L"-" ? 0 : wcstol(gNumBuf.c_str(), nullptr, 10);
+                gNumBuf = std::to_wstring(v + (vk == VK_UP ? step : -step)); gNumSel = false;
+                NumApply(false);
+                Item& it = IT[gNumIdx]; int cv = it.get(); gNumBuf = std::to_wstring(it.toDisp ? it.toDisp(cv) : cv);
+                return 0;
+            }
+            if (ctrl && vk == 'V') {
+                std::wstring c = GetClip(), t;
+                for (wchar_t ch : c) if (iswdigit(ch) || (ch == L'-' && t.empty())) t += ch;
+                if (!t.empty()) { gNumBuf = t.substr(0, 8); gNumSel = false; }
+                Kick(); return 0;
+            }
+            if (ctrl && vk == 'A') { gNumSel = true; Kick(); return 0; }
+            return 0;
+        }
         if (gFocus >= 0) {
             std::wstring& fs = *FieldStr(gFocus);
             gCaret = std::max(0, std::min(gCaret, (int)fs.size())); gCaretT = 0.f;
@@ -2723,6 +2845,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_CHAR: case WM_SYSCHAR:
         if (gCap >= 0) return 0;
+        if (gNumIdx >= 0 && m == WM_CHAR) {
+            wchar_t ch = (wchar_t)w;
+            if (ch == 8) { if (gNumSel) gNumBuf.clear(); else if (!gNumBuf.empty()) gNumBuf.pop_back(); gNumSel = false; }
+            else if (iswdigit(ch) || ch == L'-') {
+                if (gNumSel) { gNumBuf.clear(); gNumSel = false; }
+                if (ch == L'-') { if (gNumBuf.empty()) gNumBuf = L"-"; else if (gNumBuf[0] == L'-') gNumBuf.erase(0, 1); else gNumBuf.insert(0, 1, L'-'); }
+                else if (gNumBuf.size() < 7) gNumBuf += ch;
+            }
+            gCaretT = 0.f; Kick();
+            return 0;
+        }
         if (gFocus >= 0 && m == WM_CHAR) {
             std::wstring& fs = *FieldStr(gFocus);
             wchar_t ch = (wchar_t)w;
