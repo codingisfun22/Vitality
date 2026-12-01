@@ -255,7 +255,7 @@ static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,
 static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
 static bool gExt = false, gRebuild = false;
 static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true;
-static int  gZoomSharp = 15; static bool gZoomCrisp = true;
+
 static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
 static std::vector<Profile> P;
@@ -547,7 +547,7 @@ static void WriteIniNow() {
     WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn); WI(L"App", L"MaxRanges", gExt);
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
-    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomSharp", gZoomSharp); WI(L"App", L"ZoomCrisp", gZoomCrisp); WI(L"App", L"ZoomOffY", gZoomOffY);
+    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -605,7 +605,7 @@ static void LoadIni() {
     gZoomKey = std::max(2, std::min(254, RI(L"App", L"ZoomKey", VK_XBUTTON2)));
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(160, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(100, std::min(900, RI(L"App", L"ZoomH", 300)));
-    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomSharp = std::max(0, std::min(100, RI(L"App", L"ZoomSharp", 15))); gZoomCrisp = RI(L"App", L"ZoomCrisp", 1) != 0; gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
+    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
@@ -1264,26 +1264,23 @@ static void BuildUI() {
     }
     // ---------- page 5: zoom
     {
-        CD(5, cx, 150, colW, 306, L"ZOOM LENS");
+        CD(5, cx, 150, colW, 260, L"ZOOM LENS");
         TG(5, cx + 18, 186, colW - 36, L"Enable zoom", false, []() { return gZoomOn ? 1 : 0; }, [](int v) { gZoomOn = v != 0; SetTimerZoom(); SaveIni(); });
         { Item it = MK(T_ZKEY, 5, cx + 18, 226, colW - 36, 34); it.click = []() {
             gZoomCap = true; for (int k = 0; k < 256; k++) gZCapDown[k] = (GetAsyncKeyState(k) & 0x8000) != 0; Kick(); }; IT.push_back(it); }
         TG(5, cx + 18, 266, colW - 36, L"Hold to zoom (off = press to toggle)", false, []() { return gZoomHold ? 1 : 0; }, [](int v) { gZoomHold = v != 0; SaveIni(); });
         TG(5, cx + 18, 306, colW - 36, L"Smooth zoom-in animation", false, []() { return gZoomSmooth ? 1 : 0; }, [](int v) { gZoomSmooth = v != 0; SaveIni(); });
         SL(5, cx + 18, 348, colW - 36, L"Zoom level", 12, 80, 25, false, []() { return gZoomLvl; }, [](int v) { gZoomLvl = v; SaveIni(); },
-           [](int v) { if (gZoomCrisp) return F(L"%dx  crisp", std::max(2, (int)lroundf(v / 10.f))); wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
+           [](int v) { wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
         IT.back().toDisp = [](int v) { return v * 10; }; IT.back().fromDisp = [](int p) { return (int)lroundf(p / 10.f); };
-        SL(5, cx + 18, 398, colW - 36, L"Sharpness (smooth mode)", 0, 100, 15, false, []() { return gZoomSharp; }, [](int v) { gZoomSharp = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); },
-           []() { return !gZoomCrisp; });
-        CD(5, c2, 150, colW, 306, L"LENS");
+        CD(5, c2, 150, colW, 276, L"LENS");
         SL(5, c2 + 18, 186, colW - 36, L"Lens width", 160, 1200, 420, false, []() { return gZoomW; }, [](int v) { gZoomW = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
         SL(5, c2 + 18, 234, colW - 36, L"Lens height", 100, 900, 300, false, []() { return gZoomH; }, [](int v) { gZoomH = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
         TG(5, c2 + 18, 282, colW - 36, L"Circle lens", false, []() { return gZoomCircle ? 1 : 0; }, [](int v) { gZoomCircle = v != 0; SaveIni(); });
         SL(5, c2 + 18, 322, colW - 36, L"Border glow", 0, 100, 60, false, []() { return gZoomBorder; }, [](int v) { gZoomBorder = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); });
-        TG(5, c2 + 18, 418, colW - 36, L"Crisp pixels (whole zoom steps, zero blur)", false, []() { return gZoomCrisp ? 1 : 0; }, [](int v) { gZoomCrisp = v != 0; SaveIni(); });
         SL(5, c2 + 18, 370, colW - 36, L"Vertical offset", -400, 400, 0, false, []() { return gZoomOffY; }, [](int v) { gZoomOffY = v; SaveIni(); }, [](int v) { return F(L"%+d px", v); });
-        CD(5, cx, 468, 854, 144, L"LENS PREVIEW");
-        BT(5, cx + 854 - 18 - 150, 468 + 96, 150, 32, L"TEST LENS", []() { gZoomTest = true; gZoomTestUntil = GetTickCount() + 2600; Kick(); }, 1);
+        CD(5, cx, 440, 854, 172, L"LENS PREVIEW");
+        BT(5, cx + 854 - 18 - 150, 440 + 124, 150, 32, L"TEST LENS", []() { gZoomTest = true; gZoomTestUntil = GetTickCount() + 2600; Kick(); }, 1);
     }
     // ---------- page 4: profiles
     {
@@ -2549,12 +2546,58 @@ static ZCap gZC;
 static ID2D1Device* gZD2D = nullptr; static ID2D1DeviceContext* gZDC = nullptr; static Ctx gZCtx;
 static ID2D1Bitmap1 *gZSrc = nullptr, *gZMid = nullptr, *gZTgt = nullptr, *gZRead = nullptr;
 static ID2D1Effect* gZSharpFx = nullptr; static int gZMidW = 0, gZMidH = 0, gZTgtW = 0, gZTgtH = 0, gZReadW = 0, gZReadH = 0;
+static const char* kZoomHLSL = R"HLSL(
+cbuffer C : register(b0) { float2 srcOrigin; float2 srcSize; float2 texSize; float2 dstSize; float sharp; float3 pad; };
+Texture2D tex : register(t0);
+float4 VS(uint id : SV_VertexID) : SV_Position { float2 p = float2((id << 1) & 2, id & 2); return float4(p * float2(2, -2) + float2(-1, 1), 0, 1); }
+float L3(float x) { x = abs(x); if (x < 1e-4) return 1.0; if (x >= 3.0) return 0.0; float a = 3.14159265 * x; return 3.0 * sin(a) * sin(a / 3.0) / (a * a); }
+float3 TS(int2 q) { return tex.Load(int3(clamp(q, int2(0, 0), int2(texSize) - 1), 0)).rgb; }
+float3 TD(int2 q) { return tex.Load(int3(clamp(q, int2(0, 0), int2(dstSize) - 1), 0)).rgb; }
+float4 PSL(float4 pos : SV_Position) : SV_Target {
+    float2 sp = srcOrigin + pos.xy / dstSize * srcSize - 0.5;
+    float2 fb = floor(sp); int2 b = int2(fb); float2 f = sp - fb;
+    float wx[6]; float wy[6]; float sx = 0, sy = 0;
+    [unroll] for (int k = 0; k < 6; k++) { wx[k] = L3(k - 2 - f.x); wy[k] = L3(k - 2 - f.y); sx += wx[k]; sy += wy[k]; }
+    float3 acc = 0;
+    [unroll] for (int y = 0; y < 6; y++) { float3 row = 0; [unroll] for (int x = 0; x < 6; x++) row += TS(b + int2(x - 2, y - 2)) * wx[x]; acc += row * wy[y]; }
+    acc /= (sx * sy);
+    float3 c0 = TS(b), c1 = TS(b + int2(1, 0)), c2 = TS(b + int2(0, 1)), c3 = TS(b + int2(1, 1));
+    float3 mn = min(min(c0, c1), min(c2, c3)), mx = max(max(c0, c1), max(c2, c3));
+    return float4(clamp(acc, mn, mx), 1);
+}
+float4 PSC(float4 pos : SV_Position) : SV_Target {
+    int2 p = int2(pos.xy);
+    float3 e = TD(p), b = TD(p + int2(0, -1)), d = TD(p + int2(-1, 0)), f = TD(p + int2(1, 0)), h = TD(p + int2(0, 1));
+    float3 mn = min(min(min(d, e), min(f, b)), h), mx = max(max(max(d, e), max(f, b)), h);
+    float3 amp = sqrt(saturate(min(mn, 2.0 - mx) / max(mx, 1e-5)));
+    float3 w = amp * (-1.0 / lerp(8.0, 5.0, sharp));
+    return float4(saturate(((b + d + f + h) * w + e) / (1.0 + 4.0 * w)), 1);
+}
+)HLSL";
+typedef HRESULT (WINAPI *PFN_D3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+struct ZFx {
+    bool ok = false, tried = false;
+    ID3D11VertexShader* vs = nullptr; ID3D11PixelShader* psL = nullptr; ID3D11PixelShader* psC = nullptr; ID3D11Buffer* cb = nullptr;
+    ID3D11Texture2D* t1 = nullptr; ID3D11Texture2D* t2 = nullptr; ID3D11RenderTargetView* rtv1 = nullptr; ID3D11RenderTargetView* rtv2 = nullptr;
+    ID3D11ShaderResourceView* srv1 = nullptr; ID3D11ShaderResourceView* srvFull = nullptr; ID3D11Texture2D* fullFor = nullptr;
+    ID2D1Bitmap1* bmp2 = nullptr; int w = 0, h = 0;
+};
+static ZFx gZF;
+static void ZFxFreeTargets() {
+    SafeRelease(gZF.bmp2); SafeRelease(gZF.srv1); SafeRelease(gZF.rtv1); SafeRelease(gZF.rtv2); SafeRelease(gZF.t1); SafeRelease(gZF.t2); gZF.w = gZF.h = 0;
+}
+static void ZFxFree() {
+    ZFxFreeTargets(); SafeRelease(gZF.srvFull); gZF.fullFor = nullptr;
+    SafeRelease(gZF.vs); SafeRelease(gZF.psL); SafeRelease(gZF.psC); SafeRelease(gZF.cb);
+    gZF.ok = false; gZF.tried = false;
+}
 static const GUID kClsidSharpen = { 0xc9b887cb, 0xc5ff, 0x4dc5, { 0x97, 0x79, 0x27, 0x3d, 0xcf, 0x41, 0x7c, 0x7d } };
 static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
 static Layer LZ; static bool gZShown = false;
 static ID2D1Bitmap* gZBmp = nullptr; static ID2D1BitmapBrush* gZBrush = nullptr; static void* gZBmpRT = nullptr; static int gZBmpW = 0, gZBmpH = 0;
 static void SetTimerZoom() { if (gZoomOn) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
 static void ZCapFree() {
+    ZFxFree();
     ReleaseCtx(gZCtx);
     if (gZDC) gZDC->SetTarget(nullptr);
     SafeRelease(gZSharpFx); SafeRelease(gZRead); SafeRelease(gZTgt); SafeRelease(gZMid); SafeRelease(gZSrc);
@@ -2663,6 +2706,85 @@ static void RenderZoomRing(float w, float h, float rr) {
         C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(pad, pad, w, h), rr, rr), B(Wa(0.35f + 0.6f * a)), 1.6f);
     }
 }
+static bool ZFxInit() {
+    if (gZF.ok) return true;
+    if (gZF.tried || !gZC.dev) return false;
+    gZF.tried = true;
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    PFN_D3DCompile comp = dc ? (PFN_D3DCompile)GetProcAddress(dc, "D3DCompile") : nullptr;
+    if (!comp) return false;
+    auto build = [&](const char* entry, const char* target, ID3DBlob** out) {
+        ID3DBlob* err = nullptr;
+        HRESULT hr = comp(kZoomHLSL, strlen(kZoomHLSL), "zoom", nullptr, nullptr, entry, target, 1 << 15 /* OPTIMIZATION_LEVEL3 */, 0, out, &err);
+        SafeRelease(err);
+        return SUCCEEDED(hr);
+    };
+    ID3DBlob *bv = nullptr, *bl = nullptr, *bc = nullptr;
+    bool okb = build("VS", "vs_4_0", &bv) && build("PSL", "ps_4_0", &bl) && build("PSC", "ps_4_0", &bc);
+    if (okb) {
+        okb = SUCCEEDED(gZC.dev->CreateVertexShader(bv->GetBufferPointer(), bv->GetBufferSize(), nullptr, &gZF.vs)) &&
+              SUCCEEDED(gZC.dev->CreatePixelShader(bl->GetBufferPointer(), bl->GetBufferSize(), nullptr, &gZF.psL)) &&
+              SUCCEEDED(gZC.dev->CreatePixelShader(bc->GetBufferPointer(), bc->GetBufferSize(), nullptr, &gZF.psC));
+    }
+    SafeRelease(bv); SafeRelease(bl); SafeRelease(bc);
+    if (okb) {
+        D3D11_BUFFER_DESC bd; memset(&bd, 0, sizeof bd); bd.ByteWidth = 48; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        okb = SUCCEEDED(gZC.dev->CreateBuffer(&bd, nullptr, &gZF.cb));
+    }
+    if (!okb) { bool t = gZF.tried; ZFxFree(); gZF.tried = t; return false; }
+    gZF.ok = true;
+    return true;
+}
+// Lanczos-3 upscale (anti-ringing) + contrast-adaptive sharpen into a w x h texture, wrapped for Direct2D.
+static ID2D1Bitmap1* ZFxRun(int w, int h, float ox, float oy, float sw, float sh) {
+    if (!ZFxInit() || !gZC.full || !gZDC) return nullptr;
+    if (gZF.fullFor != gZC.full) {
+        SafeRelease(gZF.srvFull);
+        if (FAILED(gZC.dev->CreateShaderResourceView(gZC.full, nullptr, &gZF.srvFull))) return nullptr;
+        gZF.fullFor = gZC.full;
+    }
+    if (gZF.w != w || gZF.h != h || !gZF.bmp2) {
+        ZFxFreeTargets();
+        D3D11_TEXTURE2D_DESC td; memset(&td, 0, sizeof td);
+        td.Width = (UINT)w; td.Height = (UINT)h; td.MipLevels = 1; td.ArraySize = 1; td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(gZC.dev->CreateTexture2D(&td, nullptr, &gZF.t1)) || FAILED(gZC.dev->CreateTexture2D(&td, nullptr, &gZF.t2)) ||
+            FAILED(gZC.dev->CreateRenderTargetView(gZF.t1, nullptr, &gZF.rtv1)) || FAILED(gZC.dev->CreateRenderTargetView(gZF.t2, nullptr, &gZF.rtv2)) ||
+            FAILED(gZC.dev->CreateShaderResourceView(gZF.t1, nullptr, &gZF.srv1))) { ZFxFreeTargets(); return nullptr; }
+        IDXGISurface* surf = nullptr;
+        if (SUCCEEDED(gZF.t2->QueryInterface(__uuidof(IDXGISurface), (void**)&surf))) {
+            gZDC->CreateBitmapFromDxgiSurface(surf, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f), &gZF.bmp2);
+            surf->Release();
+        }
+        if (!gZF.bmp2) { ZFxFreeTargets(); return nullptr; }
+        gZF.w = w; gZF.h = h;
+    }
+    D3D11_TEXTURE2D_DESC fd; gZC.full->GetDesc(&fd);
+    float cbd[12] = { ox, oy, sw, sh, (float)fd.Width, (float)fd.Height, (float)w, (float)h, 0.35f /* gentle CAS */, 0, 0, 0 };
+    ID3D11DeviceContext* c = gZC.ctx;
+    c->UpdateSubresource(gZF.cb, 0, nullptr, cbd, 0, 0);
+    D3D11_VIEWPORT vp = { 0, 0, (float)w, (float)h, 0, 1 };
+    ID3D11ShaderResourceView* nullSrv = nullptr;
+    c->IASetInputLayout(nullptr);
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c->VSSetShader(gZF.vs, nullptr, 0);
+    c->RSSetState(nullptr); c->OMSetBlendState(nullptr, nullptr, 0xffffffff); c->OMSetDepthStencilState(nullptr, 0);
+    c->RSSetViewports(1, &vp);
+    c->PSSetConstantBuffers(0, 1, &gZF.cb);
+    c->OMSetRenderTargets(1, &gZF.rtv1, nullptr);               // pass 1: Lanczos-3
+    c->PSSetShader(gZF.psL, nullptr, 0);
+    c->PSSetShaderResources(0, 1, &gZF.srvFull);
+    c->Draw(3, 0);
+    c->PSSetShaderResources(0, 1, &nullSrv);
+    c->OMSetRenderTargets(1, &gZF.rtv2, nullptr);               // pass 2: contrast-adaptive sharpen
+    c->PSSetShader(gZF.psC, nullptr, 0);
+    c->PSSetShaderResources(0, 1, &gZF.srv1);
+    c->Draw(3, 0);
+    c->PSSetShaderResources(0, 1, &nullSrv);
+    c->OMSetRenderTargets(0, nullptr, nullptr);
+    return gZF.bmp2;
+}
 static bool ZEnsureBmp(ID2D1Bitmap1*& b, int w, int h, D2D1_BITMAP_OPTIONS opt, int& cw, int& ch) {
     if (b && cw == w && ch == h) return true;
     SafeRelease(b);
@@ -2671,27 +2793,30 @@ static bool ZEnsureBmp(ID2D1Bitmap1*& b, int w, int h, D2D1_BITMAP_OPTIONS opt, 
     cw = w; ch = h; return true;
 }
 // Renders the lens (cubic upscale, optional sharpen, shaped mask, glow ring) on the GPU and copies it into LZ's pixels.
-static bool ZoomRenderGPU(int w, int h, float pad, float rr, float sc, const D2D1_RECT_F& src, const D2D1_RECT_F& dst, bool crisp) {
+static bool ZoomRenderGPU(int w, int h, float pad, float rr, float sc, const D2D1_RECT_F& src, const D2D1_RECT_F& dst, ID2D1Image* pre) {
     if (!gZDC || !gZSrc || !LZ.bits) return false;
     int pw = LZ.pw, ph = LZ.ph;
-    if (!ZEnsureBmp(gZMid, w, h, D2D1_BITMAP_OPTIONS_TARGET, gZMidW, gZMidH)) return false;
+    if (!pre && !ZEnsureBmp(gZMid, w, h, D2D1_BITMAP_OPTIONS_TARGET, gZMidW, gZMidH)) return false;
     if (!ZEnsureBmp(gZTgt, pw, ph, D2D1_BITMAP_OPTIONS_TARGET, gZTgtW, gZTgtH)) return false;
     if (!ZEnsureBmp(gZRead, pw, ph, (D2D1_BITMAP_OPTIONS)(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW), gZReadW, gZReadH)) return false;
-    // pass 1: high-quality cubic upscale of the captured region
-    gZDC->SetTarget(gZMid);
-    gZDC->BeginDraw();
-    gZDC->SetTransform(D2D1::Matrix3x2F::Identity());
-    gZDC->Clear(D2D1::ColorF(0, 0, 0, 1));
-    gZDC->DrawBitmap(gZSrc, dst, 1.f, crisp ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
-    if (FAILED(gZDC->EndDraw())) return false;
-    // pass 2: sharpen, mask to the lens shape, glow ring
-    ID2D1Image* img = gZMid; img->AddRef();
-    if (!crisp && gZSharpFx && gZoomSharp > 0) {
-        gZSharpFx->SetInput(0, gZMid);
-        gZSharpFx->SetValue(0 /* SHARPNESS */, gZoomSharp / 100.f * 3.f);
-        gZSharpFx->SetValue(1 /* THRESHOLD */, 0.04f);          // leave fine noise and aliasing alone
-        img->Release(); gZSharpFx->GetOutput(&img);
+    ID2D1Image* img = pre;
+    if (img) img->AddRef();
+    else {                                                     // fallback: cubic upscale + mild thresholded sharpen
+        gZDC->SetTarget(gZMid);
+        gZDC->BeginDraw();
+        gZDC->SetTransform(D2D1::Matrix3x2F::Identity());
+        gZDC->Clear(D2D1::ColorF(0, 0, 0, 1));
+        gZDC->DrawBitmap(gZSrc, dst, 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
+        if (FAILED(gZDC->EndDraw())) return false;
+        img = gZMid; img->AddRef();
+        if (gZSharpFx) {
+            gZSharpFx->SetInput(0, gZMid);
+            gZSharpFx->SetValue(0 /* SHARPNESS */, 0.6f);
+            gZSharpFx->SetValue(1 /* THRESHOLD */, 0.04f);
+            img->Release(); gZSharpFx->GetOutput(&img);
+        }
     }
+    // mask to the lens shape, glow ring
     gZDC->SetTarget(gZTgt);
     gZDC->BeginDraw();
     gZDC->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -2758,17 +2883,15 @@ static bool ZoomUpdate(float dt) {
     LZ.lw = lw + 28; LZ.lh = lh + 28; LZ.Ensure(sc);
     if (ok && gZSrc && gZDC) {
         const RECT& o = gZC.out;
-        bool crisp = gZoomCrisp;
-        float fz = crisp ? std::max(2.f, roundf(gZoomLvl / 10.f)) : f;            // crisp: whole steps, every game pixel an exact square
-        int sw2 = std::max(4, (int)ceilf(w / fz)), sh2 = std::max(4, (int)ceilf(h / fz));
         float ow = (float)(o.right - o.left), oh = (float)(o.bottom - o.top);
-        float fx = floorf((float)(cxp - o.left) - sw2 / 2.f), fy = floorf((float)(cyp - o.top) - sh2 / 2.f);   // pixel-aligned: no shimmer
-        fx = std::max(0.f, std::min(ow - sw2, fx)); fy = std::max(0.f, std::min(oh - sh2, fy));
-        D2D1_RECT_F srcR = D2D1::RectF(fx, fy, fx + sw2, fy + sh2);
-        float dw = sw2 * fz, dh = sh2 * fz, dx = floorf((w - dw) / 2.f), dy = floorf((h - dh) / 2.f);
-        D2D1_RECT_F dstR = D2D1::RectF(dx, dy, dx + dw, dy + dh);
+        float swf = w / f, shf = h / f;                         // exact zoom factor; centre is fixed, so there is no shimmer
+        float fx = (float)(cxp - o.left) - swf / 2.f, fy = (float)(cyp - o.top) - shf / 2.f;
+        fx = std::max(0.f, std::min(ow - swf, fx)); fy = std::max(0.f, std::min(oh - shf, fy));
+        D2D1_RECT_F srcR = D2D1::RectF(fx, fy, fx + swf, fy + shf);
+        D2D1_RECT_F dstR = D2D1::RectF(0, 0, (float)w, (float)h);
         float pad = roundf(14.f * sc), rrp = gZoomCircle ? std::min(w, h) / 2.f : 8.f * sc;
-        if (ZoomRenderGPU(w, h, pad, rrp, sc, srcR, dstR, crisp)) {
+        ID2D1Bitmap1* pre = ZFxRun(w, h, fx, fy, swf, shf);
+        if (ZoomRenderGPU(w, h, pad, rrp, sc, srcR, dstR, pre)) {
             POINT pos = { x - (int)pad, y - (int)pad };
             LZ.Present(&pos, gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f);
             if (!gZShown) { SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); gZShown = true; }
