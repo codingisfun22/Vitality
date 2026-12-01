@@ -327,7 +327,7 @@ static const int GXMAX[NG] = {  100, 300, 400,  100,  100, 200, 200, 200, 400, 4
 static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,   0, -100, -100, -100 };
 static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
 static bool gExt = false, gRebuild = false;
-static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true;
+static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true, gZoomFollow = false;
 
 static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
@@ -700,7 +700,7 @@ static void WriteIniNow() {
     WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn); WI(L"App", L"MaxRanges", gExt);
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
-    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY);
+    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY); WI(L"App", L"ZoomFollow", gZoomFollow);
     WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
     { std::wstring cs; for (auto& c : gCustom) cs += std::to_wstring(c.w) + L"x" + std::to_wstring(c.h) + L"@" + std::to_wstring(c.hz) + L";"; WS(L"App", L"Custom", cs); }
@@ -757,7 +757,7 @@ static void LoadIni() {
     gMonMask = (unsigned)RI(L"App", L"MonMask", -1);
     gCalOn = RI(L"App", L"CalOn", 1) != 0;
     gExt = RI(L"App", L"MaxRanges", 0) != 0;
-    gZoomOn = RI(L"App", L"ZoomOn", 0) != 0; gZoomHold = RI(L"App", L"ZoomHold", 1) != 0; gZoomSmooth = RI(L"App", L"ZoomSmooth", 0) != 0; gZoomCircle = RI(L"App", L"ZoomCircle", 1) != 0;
+    gZoomOn = RI(L"App", L"ZoomOn", 0) != 0; gZoomHold = RI(L"App", L"ZoomHold", 1) != 0; gZoomSmooth = RI(L"App", L"ZoomSmooth", 0) != 0; gZoomCircle = RI(L"App", L"ZoomCircle", 1) != 0; gZoomFollow = RI(L"App", L"ZoomFollow", 0) != 0;
     gZoomKey = std::max(2, std::min(254, RI(L"App", L"ZoomKey", VK_XBUTTON2)));
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(40, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(40, std::min(900, RI(L"App", L"ZoomH", 300)));
@@ -1740,13 +1740,14 @@ static void BuildUI() {
     }
     // ---------- page 5: zoom
     {
-        CD(5, cx, 150, colW, 260, L"ZOOM LENS");
-        TG(5, cx + 18, 186, colW - 36, L"Enable zoom", false, []() { return gZoomOn ? 1 : 0; }, [](int v) { gZoomOn = v != 0; SetTimerZoom(); SaveIni(); });
-        { Item it = MK(T_ZKEY, 5, cx + 18, 226, colW - 36, 34); it.click = []() {
+        CD(5, cx, 150, colW, 272, L"ZOOM LENS");
+        TG(5, cx + 18, 184, colW - 36, L"Enable zoom", false, []() { return gZoomOn ? 1 : 0; }, [](int v) { gZoomOn = v != 0; SetTimerZoom(); SaveIni(); });
+        { Item it = MK(T_ZKEY, 5, cx + 18, 220, colW - 36, 34); it.click = []() {
             gZoomCap = true; for (int k = 0; k < 256; k++) gZCapDown[k] = (GetAsyncKeyState(k) & 0x8000) != 0; Kick(); }; IT.push_back(it); }
-        TG(5, cx + 18, 266, colW - 36, L"Hold to zoom (off = press to toggle)", false, []() { return gZoomHold ? 1 : 0; }, [](int v) { gZoomHold = v != 0; SaveIni(); });
-        TG(5, cx + 18, 306, colW - 36, L"Smooth zoom-in animation", false, []() { return gZoomSmooth ? 1 : 0; }, [](int v) { gZoomSmooth = v != 0; SaveIni(); });
-        SL(5, cx + 18, 348, colW - 36, L"Zoom level", 12, 80, 25, false, []() { return gZoomLvl; }, [](int v) { gZoomLvl = v; SaveIni(); },
+        TG(5, cx + 18, 256, colW - 36, L"Hold to zoom (off = press to toggle)", false, []() { return gZoomHold ? 1 : 0; }, [](int v) { gZoomHold = v != 0; SaveIni(); });
+        TG(5, cx + 18, 292, colW - 36, L"Smooth zoom-in animation", false, []() { return gZoomSmooth ? 1 : 0; }, [](int v) { gZoomSmooth = v != 0; SaveIni(); });
+        TG(5, cx + 18, 328, colW - 36, L"Follow mouse (off = middle of screen)", false, []() { return gZoomFollow ? 1 : 0; }, [](int v) { gZoomFollow = v != 0; SaveIni(); });
+        SL(5, cx + 18, 366, colW - 36, L"Zoom level", 12, 80, 25, false, []() { return gZoomLvl; }, [](int v) { gZoomLvl = v; SaveIni(); },
            [](int v) { wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
         IT.back().toDisp = [](int v) { return v * 10; }; IT.back().fromDisp = [](int p) { return (int)lroundf(p / 10.f); };
         CD(5, c2, 150, colW, 276, L"LENS");
@@ -2431,7 +2432,8 @@ static void DrawPageContents(int page) {
             }
             StrokeRR(lx, ly, lw, lh, rr, Cc(255, 255, 255, 0.9f));
             Txt(F(L"%d.", gZoomLvl / 10) + std::to_wstring(gZoomLvl % 10) + L"x", mx, my + mh + 4, mw, 14, 10, 1, Cc(150, 150, 150), 1);
-            TxtWrap(gZoomOn ? L"Hold your zoom key in a game running borderless or windowed. Exclusive fullscreen is not supported because the lens is drawn on top by Windows."
+            TxtWrap(gZoomOn ? (gZoomFollow ? L"The lens glides with your cursor and magnifies whatever is under it. Games that lock the cursor to the middle keep it there. Borderless or windowed only."
+                                           : L"Hold your zoom key in a game running borderless or windowed. Exclusive fullscreen is not supported because the lens is drawn on top by Windows.")
                             : L"Zoom is off. Turn on Enable zoom, set your key, then press Test lens to see it.",
                     cd.r.x + 232, cd.r.y + 34, 420, 40, 11.5f, Cc(200, 200, 200));
             TxtWrap(L"Fair play: magnifying the screen is a gameplay advantage in many competitive games and may break their rules. Use it where it's allowed.",
@@ -3586,12 +3588,29 @@ static bool ZoomUpdate(float dt) {
     if (gZoomT <= 0.002f) { ZoomHide(); return false; }
 
     HWND fg = GetForegroundWindow();
-    HMONITOR hm = MonitorFromWindow(fg ? fg : hWnd, MONITOR_DEFAULTTOPRIMARY);
+    POINT cur; GetCursorPos(&cur);
+    HMONITOR hm = gZoomFollow ? MonitorFromPoint(cur, MONITOR_DEFAULTTOPRIMARY) : MonitorFromWindow(fg ? fg : hWnd, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(hm, &mi);
     float sc = MonScale(hm);
     int w = (int)(gZoomW * sc), h = (int)(gZoomH * sc);
-    int cxp = (mi.rcMonitor.left + mi.rcMonitor.right) / 2, cyp = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 + (int)(gZoomOffY * sc);
-    int x = cxp - w / 2, y = cyp - h / 2;
+    float scx, scy;                                            // what gets magnified (desktop pixels)
+    int lcx, lcy;                                              // where the lens sits
+    if (gZoomFollow) {
+        static float fxs = 0.f, fys = 0.f; static HMONITOR lastMon = nullptr;
+        if (!gZShown || lastMon != hm || !gAnim) { fxs = (float)cur.x; fys = (float)cur.y; }
+        else { float k = 1.f - expf(-38.f * dt); fxs += (cur.x - fxs) * k; fys += (cur.y - fys) * k; }   // glides, never lags far
+        lastMon = hm;
+        scx = fxs; scy = fys;
+        lcx = (int)lroundf(fxs); lcy = (int)lroundf(fys) + (int)(gZoomOffY * sc);
+        const RECT& m = mi.rcMonitor;                           // keep the whole lens on the screen
+        lcx = std::max((int)m.left + w / 2, std::min((int)m.right - (w - w / 2), lcx));
+        lcy = std::max((int)m.top + h / 2, std::min((int)m.bottom - (h - h / 2), lcy));
+    } else {
+        lcx = (mi.rcMonitor.left + mi.rcMonitor.right) / 2; lcy = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 + (int)(gZoomOffY * sc);
+        scx = (float)lcx; scy = (float)lcy;
+    }
+    int cxp = (int)lroundf(scx), cyp = (int)lroundf(scy);
+    int x = lcx - w / 2, y = lcy - h / 2;
     float e = gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f;
     float f = 1.f + (gZoomLvl / 10.f - 1.f) * e;
 
@@ -3606,7 +3625,7 @@ static bool ZoomUpdate(float dt) {
         const RECT& o = gZC.out;
         float ow = (float)(o.right - o.left), oh = (float)(o.bottom - o.top);
         float swf = w / f, shf = h / f;                         // exact zoom factor; centre is fixed, so there is no shimmer
-        float fx = (float)(cxp - o.left) - swf / 2.f, fy = (float)(cyp - o.top) - shf / 2.f;
+        float fx = scx - o.left - swf / 2.f, fy = scy - o.top - shf / 2.f;
         fx = std::max(0.f, std::min(ow - swf, fx)); fy = std::max(0.f, std::min(oh - shf, fy));
         D2D1_RECT_F srcR = D2D1::RectF(fx, fy, fx + swf, fy + shf);
         D2D1_RECT_F dstR = D2D1::RectF(0, 0, (float)w, (float)h);
