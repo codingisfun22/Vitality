@@ -220,6 +220,11 @@ typedef BOOL (WINAPI *PFN_MagInit)();
 typedef BOOL (WINAPI *PFN_MagUninit)();
 typedef BOOL (WINAPI *PFN_MagSet)(const MAGFX*);
 static PFN_MagInit magInitP; static PFN_MagUninit magUninitP; static PFN_MagSet magSetP;
+struct MAGXF { float v[3][3]; };
+typedef BOOL (WINAPI *PFN_MagSrc)(HWND, RECT);
+typedef BOOL (WINAPI *PFN_MagXf)(HWND, MAGXF*);
+typedef BOOL (WINAPI *PFN_MagFilter)(HWND, DWORD, int, HWND*);
+static PFN_MagSrc magSrcP; static PFN_MagXf magXfP; static PFN_MagFilter magFilterP;
 static volatile bool gMagOk = false;
 static void LoadMag() {
     HMODULE m = LoadLibraryW(L"Magnification.dll");
@@ -227,6 +232,9 @@ static void LoadMag() {
     magInitP   = (PFN_MagInit)GetProcAddress(m, "MagInitialize");
     magUninitP = (PFN_MagUninit)GetProcAddress(m, "MagUninitialize");
     magSetP    = (PFN_MagSet)GetProcAddress(m, "MagSetFullscreenColorEffect");
+    magSrcP    = (PFN_MagSrc)GetProcAddress(m, "MagSetWindowSource");
+    magXfP     = (PFN_MagXf)GetProcAddress(m, "MagSetWindowTransform");
+    magFilterP = (PFN_MagFilter)GetProcAddress(m, "MagSetWindowFilterList");
 }
 
 // ================================================================== Profile data
@@ -246,6 +254,8 @@ static const int GXMAX[NG] = {  100, 300, 400,  100,  100, 200, 200, 200, 400, 4
 static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,   0, -100, -100, -100 };
 static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
 static bool gExt = false, gRebuild = false;
+static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true;
+static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
 static std::vector<Profile> P;
 static int cur = 0;
@@ -534,6 +544,9 @@ static void WriteIniNow() {
     WI(L"App", L"Glow", gGlow); WI(L"App", L"ReapplyS", gReapplyS); WI(L"App", L"TransSpeed", gTransSpeed); WI(L"App", L"Intensity", gIntensity);
     WI(L"App", L"Toasts", gToasts); WI(L"App", L"HideFS", gHideFS); WI(L"App", L"Parallax", gParallax); WI(L"App", L"Compact", gWantCompact);
     WI(L"App", L"MonMask", (int)gMonMask); WI(L"App", L"CalOn", gCalOn); WI(L"App", L"MaxRanges", gExt);
+    WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
+    WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
+    WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY);
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
@@ -587,6 +600,11 @@ static void LoadIni() {
     gMonMask = (unsigned)RI(L"App", L"MonMask", -1);
     gCalOn = RI(L"App", L"CalOn", 1) != 0;
     gExt = RI(L"App", L"MaxRanges", 0) != 0;
+    gZoomOn = RI(L"App", L"ZoomOn", 0) != 0; gZoomHold = RI(L"App", L"ZoomHold", 1) != 0; gZoomSmooth = RI(L"App", L"ZoomSmooth", 0) != 0; gZoomCircle = RI(L"App", L"ZoomCircle", 1) != 0;
+    gZoomKey = std::max(2, std::min(254, RI(L"App", L"ZoomKey", VK_XBUTTON2)));
+    gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
+    gZoomW = std::max(160, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(100, std::min(900, RI(L"App", L"ZoomH", 300)));
+    gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
     CalResetAll();
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
@@ -646,6 +664,7 @@ static float gRipX = 0, gRipY = 0, gRipW = 0, gRipH = 0, gRipPX = 0, gRipPY = 0,
 static int   gPreviewLook = -1, gLookHoverIdx = -1; static DWORD gLookHoverTick = 0;
 static bool  gCompare = false, gCompareHold = false; static float gCmpT = 0.f;
 static int   wDrag = -1;
+static bool  gZoomCap = false; static bool gZCapDown[256]; static bool gZoomTest = false; static DWORD gZoomTestUntil = 0;
 static int   gNumIdx = -1; static std::wstring gNumBuf; static bool gNumSel = true; static float gNumT = 0.f;
 static int   gFocus = -1, gCaret = 0; static float gCaretT = 0.f; static bool gSelAll = false;
 static bool  gShare = false; static std::wstring gShareCode;
@@ -812,7 +831,7 @@ static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
 static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
 
 // ================================================================== UI model
-enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON };
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY };
 struct RF { float x, y, w, h; };
 struct Item {
     IType t; int page; RF r; std::wstring text;
@@ -827,7 +846,8 @@ struct CardDef { int page; RF r; std::wstring title; };
 static std::vector<Item> IT;
 static std::vector<CardDef> CARDS;
 static RF gEditName, gEditTitle;
-static const int PG_S0 = 5, PG_S1 = 6, PG_S2 = 7, PG_SC = 8, PG_GLOBAL = 9, PG_COMPACT = 10, PG_SHARE = 11, PG_WIZ = 12;
+static const int NPAGES = 6;
+static const int PG_S0 = 6, PG_S1 = 7, PG_S2 = 8, PG_SC = 9, PG_GLOBAL = 10, PG_COMPACT = 11, PG_SHARE = 12, PG_WIZ = 13;
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
 
 static void Kick() { gDirty = true; }
@@ -841,6 +861,7 @@ static int VibLevel(int d) { return P[cur].nv[d] >= 0 ? P[cur].nv[d] : NV[d].ori
 
 // ---- forward declarations
 static void UnlockGamma();
+static void SetTimerZoom();
 static void ShowToast(const std::wstring& t, const std::wstring& v, float frac);
 static void Identify();
 static void ToggleCompact();
@@ -1118,7 +1139,7 @@ static void LB(int page, float x, float y, float w, float h, const std::wstring&
 static void AssignCards() {
     for (auto& it : IT) {
         it.card = -1;
-        if (it.page > 4 && it.page != PG_COMPACT) continue;
+        if (it.page >= NPAGES && it.page != PG_COMPACT) continue;
         for (int c = 0; c < (int)CARDS.size(); c++) {
             const CardDef& cd = CARDS[c];
             if (cd.page != it.page) continue;
@@ -1140,11 +1161,11 @@ static void BuildUI() {
     { Item it = MK(T_HOLD, PG_GLOBAL, W - 378, 18, 62, 28); IT.push_back(it); }
     { Item it = MK(T_ICON, PG_GLOBAL, W - 504, 14, 36, 36); it.arg = 6; it.click = []() { ToggleCompact(); }; IT.push_back(it); }
     TG(PG_GLOBAL, W - 300, 15, 134, L"EFFECTS", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
-    const wchar_t* nav[5] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES" };
-    for (int i = 0; i < 5; i++) {
+    const wchar_t* nav[NPAGES] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES", L"ZOOM" };
+    for (int i = 0; i < NPAGES; i++) {
         Item it = MK(T_NAV, PG_GLOBAL, 0, 100 + i * 46.f, SBW, 44); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
     }
-    SLA(PG_GLOBAL, 22, 350, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+    SLA(PG_GLOBAL, 22, 396, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
     LB(PG_GLOBAL, 22, H - PRV - 122, 160, 16, L"ACTIVE PROFILE", 2);
     BT(PG_GLOBAL, 22, H - PRV - 98, 30, 28, L"<", []() { SelectProfile(cur - 1); });
     LB(PG_GLOBAL, 56, H - PRV - 98, SBW - 112, 28, L"", 1, []() { return P[cur].name; });
@@ -1239,6 +1260,26 @@ static void BuildUI() {
             else it.click = DoReset;
             IT.push_back(it);
         }
+    }
+    // ---------- page 5: zoom
+    {
+        CD(5, cx, 150, colW, 300, L"ZOOM LENS");
+        TG(5, cx + 18, 186, colW - 36, L"Enable zoom", false, []() { return gZoomOn ? 1 : 0; }, [](int v) { gZoomOn = v != 0; SetTimerZoom(); SaveIni(); });
+        { Item it = MK(T_ZKEY, 5, cx + 18, 226, colW - 36, 34); it.click = []() {
+            gZoomCap = true; for (int k = 0; k < 256; k++) gZCapDown[k] = (GetAsyncKeyState(k) & 0x8000) != 0; Kick(); }; IT.push_back(it); }
+        TG(5, cx + 18, 266, colW - 36, L"Hold to zoom (off = press to toggle)", false, []() { return gZoomHold ? 1 : 0; }, [](int v) { gZoomHold = v != 0; SaveIni(); });
+        TG(5, cx + 18, 306, colW - 36, L"Smooth zoom-in animation", false, []() { return gZoomSmooth ? 1 : 0; }, [](int v) { gZoomSmooth = v != 0; SaveIni(); });
+        SL(5, cx + 18, 348, colW - 36, L"Zoom level", 12, 80, 25, false, []() { return gZoomLvl; }, [](int v) { gZoomLvl = v; SaveIni(); },
+           [](int v) { wchar_t b[16]; swprintf(b, 16, L"%d.%dx", v / 10, v % 10); return std::wstring(b); });
+        IT.back().toDisp = [](int v) { return v * 10; }; IT.back().fromDisp = [](int p) { return (int)lroundf(p / 10.f); };
+        CD(5, c2, 150, colW, 300, L"LENS");
+        SL(5, c2 + 18, 186, colW - 36, L"Lens width", 160, 1200, 420, false, []() { return gZoomW; }, [](int v) { gZoomW = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
+        SL(5, c2 + 18, 234, colW - 36, L"Lens height", 100, 900, 300, false, []() { return gZoomH; }, [](int v) { gZoomH = v; SaveIni(); }, [](int v) { return F(L"%d px", v); });
+        TG(5, c2 + 18, 282, colW - 36, L"Circle lens", false, []() { return gZoomCircle ? 1 : 0; }, [](int v) { gZoomCircle = v != 0; SaveIni(); });
+        SL(5, c2 + 18, 322, colW - 36, L"Border glow", 0, 100, 60, false, []() { return gZoomBorder; }, [](int v) { gZoomBorder = v; SaveIni(); }, [](int v) { return F(L"%d%%", v); });
+        SL(5, c2 + 18, 370, colW - 36, L"Vertical offset", -400, 400, 0, false, []() { return gZoomOffY; }, [](int v) { gZoomOffY = v; SaveIni(); }, [](int v) { return F(L"%+d px", v); });
+        CD(5, cx, 464, 854, 148, L"LENS PREVIEW");
+        BT(5, cx + 854 - 18 - 150, 464 + 100, 150, 32, L"TEST LENS", []() { gZoomTest = true; gZoomTestUntil = GetTickCount() + 2600; Kick(); }, 1);
     }
     // ---------- page 4: profiles
     {
@@ -1489,6 +1530,18 @@ static void DrawItem(Item& it, int idx) {
         Tracked(it.text, tx, ty, 14, 1, Mix(115, 255, std::max(s, hv * 0.8f)), 2.2f);
         break;
     }
+    case T_ZKEY: {
+        Txt(L"Zoom key", r.x, r.y, r.w - 190, r.h, 13, 0, Mix(185, 255, hv));
+        float bx = r.x + r.w - 184, bw = 184, by = r.y + 3, bh = r.h - 6;
+        float pulse = gZoomCap ? 0.5f + 0.5f * sinf(gTime * 7.f) : 0.f;
+        if (gZoomCap || hv > 0.02f) GlowRR(bx, by, bw, bh, 6, gZoomCap ? 0.4f + 0.6f * pulse : hv * 0.5f);
+        if (gZoomCap) FillRR(bx, by, bw, bh, 6, Cc(255, 255, 255, 0.07f));
+        StrokeRR(bx, by, bw, bh, 6, gZoomCap ? Mix(140, 255, pulse) : Mix(62, 200, hv));
+        std::wstring t;
+        switch (gZoomKey) { case VK_RBUTTON: t = L"RIGHT MOUSE"; break; case VK_MBUTTON: t = L"MIDDLE MOUSE"; break; case VK_XBUTTON1: t = L"MOUSE 4"; break; case VK_XBUTTON2: t = L"MOUSE 5"; break; default: t = KeyName((UINT)gZoomKey); }
+        TrackedC(gZoomCap ? std::wstring(L"PRESS A KEY OR BUTTON\u2026") : t, bx, by, bw, bh, 10, 1, gZoomCap ? Cc(255, 255, 255) : Mix(210, 255, hv), 1.2f);
+        break;
+    }
     case T_KEY: {
         const Bind& b = BINDS[it.arg];
         bool cap = gCap == it.arg;
@@ -1655,13 +1708,14 @@ static void DrawItem(Item& it, int idx) {
     }
 }
 
-static const wchar_t* PG_TITLE[5] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles" };
-static const wchar_t* PG_SUB[5] = {
+static const wchar_t* PG_TITLE[NPAGES] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles", L"Zoom" };
+static const wchar_t* PG_SUB[NPAGES] = {
     L"Pick which screens change, and set driver-level GPU vibrance for each one.",
     L"Gamma-table tone and channel control per screen. Right-click any slider to type an exact value.",
     L"Color matrix layer: saturation up to 300%, hue, temperature and more. Borderless and windowed only.",
     L"Hover a look to preview it live on your screen. Click to keep it.",
-    L"Per-game setups, share codes, and automatic switching by window title." };
+    L"Per-game setups, share codes, and automatic switching by window title.",
+    L"A click-through magnifier lens for distant detail. Off until you turn it on." };
 
 static void DrawCurveGraph(float x, float y, float w, float h) {
     for (int i = 1; i < 4; i++) FillRR(x + w * i / 4.f, y, 1, h, 0, Cc(255, 255, 255, 0.05f));
@@ -1746,6 +1800,32 @@ static void DrawPageContents(int page) {
         Spotlight(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14);
         Tracked(cd.title, cd.r.x + 18, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
         if (cd.title == L"RESPONSE CURVE") DrawCurveGraph(cd.r.x + 18, cd.r.y + 40, cd.r.w - 36, cd.r.h - 56);
+        if (cd.title == L"LENS PREVIEW") {
+            float mw = 192, mh = 108, mx = cd.r.x + 18, my = cd.r.y + 30;
+            StrokeRR(mx, my, mw, mh, 6, Cc(80, 80, 80));
+            FillRR(mx + 1, my + 1, mw - 2, mh - 2, 5, Cc(255, 255, 255, 0.03f));
+            float ref = MON.empty() ? 1920.f : (float)(MON[0].rc.right - MON[0].rc.left);
+            float k = mw / std::max(320.f, ref);
+            float lw = std::min(mw - 6, gZoomW * k), lh = std::min(mh - 6, gZoomH * k);
+            float lx = mx + (mw - lw) / 2, ly = std::max(my + 3, std::min(my + mh - lh - 3, my + (mh - lh) / 2 + gZoomOffY * k));
+            float pulse = (gAmbient && gAnim) ? 0.5f + 0.5f * sinf(gTime * 2.2f) : 1.f;
+            GlowRR(lx, ly, lw, lh, gZoomCircle ? std::min(lw, lh) / 2 : 6, 0.25f + 0.35f * pulse * (gZoomBorder / 100.f));
+            float rr = gZoomCircle ? std::min(lw, lh) / 2 : 6;
+            FillRR(lx, ly, lw, lh, rr, Cc(255, 255, 255, 0.08f));
+            {   // faux magnified detail: rings that scale with the zoom level
+                C->rt->PushAxisAlignedClip(Rc(lx, ly, lw, lh), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                float z = gZoomLvl / 10.f, ccx = lx + lw / 2, ccy = ly + lh / 2;
+                for (int q = 1; q <= 4; q++) C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(ccx, ccy), q * 3.f * z, q * 3.f * z), B(Cc(255, 255, 255, 0.35f - q * 0.06f)), 1.f);
+                C->rt->PopAxisAlignedClip();
+            }
+            StrokeRR(lx, ly, lw, lh, rr, Cc(255, 255, 255, 0.9f));
+            Txt(F(L"%d.", gZoomLvl / 10) + std::to_wstring(gZoomLvl % 10) + L"x", mx, my + mh + 4, mw, 14, 10, 1, Cc(150, 150, 150), 1);
+            TxtWrap(gZoomOn ? L"Hold your zoom key in a game running borderless or windowed. Exclusive fullscreen is not supported because the lens is drawn on top by Windows."
+                            : L"Zoom is off. Turn on Enable zoom, set your key, then press Test lens to see it.",
+                    cd.r.x + 232, cd.r.y + 34, 420, 40, 11.5f, Cc(200, 200, 200));
+            TxtWrap(L"Fair play: magnifying the screen is a gameplay advantage in many competitive games and may break their rules. Use it where it's allowed.",
+                    cd.r.x + 232, cd.r.y + 80, 420, 40, 10.5f, Cc(125, 125, 125));
+        }
         if (cd.title == L"HUE MAP") DrawHueMap(cd.r.x + 52, cd.r.y + 42, cd.r.w - 70);
         for (int i = 0; i < (int)IT.size(); i++) if (IT[i].card == c && ItemVisible(IT[i])) DrawItem(IT[i], i);
     }
@@ -1792,7 +1872,7 @@ static void DrawNumEdit() {
     int idx = gNumIdx >= 0 ? gNumIdx : gNumLastIdx;
     if (gNumT <= 0.01f || idx < 0 || idx >= (int)IT.size()) return;
     const Item& it = IT[idx];
-    bool par = it.page <= 4 || (it.page == PG_COMPACT && it.r.y >= 56);
+    bool par = it.page < NPAGES || (it.page == PG_COMPACT && it.r.y >= 56);
     float ox = par ? gParOX : 0.f, oy = par ? gParOY : 0.f;
     float bw = 178, bh = 78;
     float bx = std::max(8.f, std::min(LWd() - bw - 8, it.r.x + it.r.w - bw + ox));
@@ -1945,7 +2025,7 @@ static void RenderMain() {
         float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
         GlowRR(0, ny + 8 - stretch / 2, 3, 28 + stretch, 1.5f, 0.9f);
         FillRR(0, ny + 8 - stretch / 2, 3, 28 + stretch, 1.5f, Cc(255, 255, 255));
-        FillRR(22, 336, SBW - 44, 1, 0, Cc(30, 30, 30));
+        FillRR(22, 382, SBW - 44, 1, 0, Cc(30, 30, 30));
         for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD) DrawItem(IT[i], i);
 
         // content
@@ -2045,7 +2125,7 @@ static void TargetState(float* tg, float* tm, float* tnv, float& tmag) {
 }
 static bool UpdateLive(float dt) {
     float tg[NG], tm[NM], tnv[4], tmag; TargetState(tg, tm, tnv, tmag);
-    bool snap = !gLiveInit || !gSmooth || !gAnim || gDrag >= 0 || wDrag >= 0;
+    bool snap = !gLiveInit || !gSmooth || !gAnim || gDrag >= 0 || wDrag >= 0 || !IsWindowVisible(hWnd) || IsIconic(hWnd);
     float a = snap ? 1.f : 1.f - expf(-(2.f + gTransSpeed * 0.16f) * dt);
     bool moving = false;
     auto step = [&](float& v, float t, float eps) {
@@ -2094,7 +2174,7 @@ static bool Eligible(const Item& it) {
     if (it.page == PG_COMPACT) return false;
     if (gSettings) return it.page == PG_SC || it.page == PG_S0 + gSetTab || (it.page == PG_GLOBAL && it.t == T_ICON && it.arg == 0);
     if (it.page == PG_GLOBAL) return true;
-    if (it.page > 4) return false;
+    if (it.page >= NPAGES) return false;
     return it.page == gPage && gPageT > 0.35f;
 }
 static int HitTest(float x, float y) {
@@ -2102,7 +2182,7 @@ static int HitTest(float x, float y) {
         const Item& it = IT[i];
         if (it.t == T_LABEL || !Eligible(it)) continue;
         float tx = x, ty = y;
-        if (it.page <= 4 || (it.page == PG_COMPACT && it.r.y >= 56)) { tx -= gParOX; ty -= gParOY; }
+        if (it.page < NPAGES || (it.page == PG_COMPACT && it.r.y >= 56)) { tx -= gParOX; ty -= gParOY; }
         if (tx >= it.r.x && tx <= it.r.x + it.r.w && ty >= it.r.y && ty <= it.r.y + it.r.h) return i;
     }
     return -1;
@@ -2115,6 +2195,15 @@ static void Update(float dt) {
         BuildUI(); gTabClock = 10.f;
     }
     if (gNumIdx >= 0) { busy = true; gCaretT += dt; }
+    if (gZoomCap) {
+        busy = true;
+        for (int k = 2; k < 255; k++) {
+            if (k == VK_SHIFT || k == VK_CONTROL || k == VK_MENU) continue;
+            bool d = (GetAsyncKeyState(k) & 0x8000) != 0;
+            if (d && !gZCapDown[k]) { if (k != VK_ESCAPE) gZoomKey = k; gZoomCap = false; SaveIni(); Kick(); break; }
+            gZCapDown[k] = d;
+        }
+    }
     { static LONG lastPct = 100; if (gGammaPct != lastPct) { lastPct = gGammaPct; Kick(); } }
     busy |= Approach(gNumT, gNumIdx >= 0 ? 1.f : 0.f, dt, gNumIdx >= 0 ? 18.f : 12.f);
     busy |= Approach(gPageT, 1.f, dt, 9.f);
@@ -2208,7 +2297,7 @@ static void Update(float dt) {
 
 // ================================================================== actions
 static void SliderFromX(Item& it, float x) {
-    if (it.page <= 4 || it.page == PG_COMPACT) x -= gParOX;
+    if (it.page < NPAGES || it.page == PG_COMPACT) x -= gParOX;
     float x0 = it.r.x + 7, x1 = it.r.x + it.r.w - 7;
     float t = Clamp01((x - x0) / std::max(1.f, x1 - x0));
     int v = it.mn + (int)(t * (it.mx - it.mn) + 0.5f);
@@ -2445,6 +2534,100 @@ static void RenderIdentify(int i, float e) {
     if (sel) { FillRR(px, py, pw, 20, 10, Cc(255, 255, 255)); TrackedC(L"SELECTED", px, py, pw, 20, 9, 3, Cc(0, 0, 0), 1.4f); }
     else { StrokeRR(px, py, pw, 20, 10, Cc(90, 90, 90)); TrackedC(L"EXCLUDED", px, py, pw, 20, 9, 3, Cc(120, 120, 120), 1.4f); }
 }
+// ---- zoom lens (Windows magnifier control in a click-through window)
+static HWND gZHost = nullptr, gZMag = nullptr; static bool gZInit = false, gZFail = false;
+static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
+static Layer LZ; static int gZLastW = 0, gZLastH = 0, gZLastCircle = -1, gZLastBorder = -1; static BYTE gZLastAlpha = 0;
+static LRESULT CALLBACK ZoomHostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_NCHITTEST) return HTTRANSPARENT;
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(h, m, w, l);
+}
+static void SetTimerZoom() { if (gZoomOn) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
+static bool ZoomInit() {
+    if (gZInit) return true;
+    if (gZFail || !magInitP || !magSrcP || !magXfP) { gZFail = true; return false; }
+    if (!magInitP()) { gZFail = true; return false; }
+    WNDCLASSW zc; memset(&zc, 0, sizeof zc); zc.lpfnWndProc = ZoomHostProc; zc.hInstance = gInst; zc.lpszClassName = L"VitalityZoom";
+    RegisterClassW(&zc);
+    gZHost = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"VitalityZoom", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
+    if (gZHost) gZMag = CreateWindowExW(0, L"Magnifier", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, gZHost, nullptr, gInst, nullptr);
+    if (!gZHost || !gZMag) { gZFail = true; return false; }
+    SetLayeredWindowAttributes(gZHost, 0, 0, LWA_ALPHA);
+    LZ.lw = 100; LZ.lh = 100;
+    LZ.h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
+    if (magFilterP) { HWND ex[2] = { gZHost, LZ.h }; magFilterP(gZMag, 0 /* MW_FILTERMODE_EXCLUDE */, LZ.h ? 2 : 1, ex); }
+    gZInit = true;
+    return true;
+}
+static bool ZoomKeyActive() {
+    if (!gZoomOn || gZoomCap) { gZPrevDown = false; return false; }
+    bool down = (GetAsyncKeyState(gZoomKey) & 0x8000) != 0;
+    if (gZoomHold) { gZPrevDown = down; return down; }
+    if (down && !gZPrevDown) gZToggled = !gZToggled;
+    gZPrevDown = down;
+    return gZToggled;
+}
+static void RenderZoomRing(float w, float h, float rr) {
+    float pad = 14;
+    if (gZoomBorder > 0) {
+        float a = gZoomBorder / 100.f;
+        for (int i = 6; i >= 1; --i) C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(pad, pad, w, h), rr, rr), B(Wa(a * 0.06f)), i * 2.2f);
+        C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(pad, pad, w, h), rr, rr), B(Wa(0.35f + 0.6f * a)), 1.6f);
+    }
+}
+static bool ZoomUpdate(float dt) {
+    if (gZoomTest && GetTickCount() > gZoomTestUntil) gZoomTest = false;
+    bool want = ZoomKeyActive() || gZoomTest;
+    if (!want && gZoomT <= 0.f && !gZInit) return false;
+    if (want && !ZoomInit()) return false;
+    if (!gZInit) return false;
+    if (gZoomSmooth && gAnim) Approach(gZoomT, want ? 1.f : 0.f, dt, want ? 16.f : 24.f); else gZoomT = want ? 1.f : 0.f;
+    if (gZoomT <= 0.002f) {
+        if (IsWindowVisible(gZHost)) ShowWindow(gZHost, SW_HIDE);
+        if (LZ.h && IsWindowVisible(LZ.h)) ShowWindow(LZ.h, SW_HIDE);
+        gZLastAlpha = 0;
+        return false;
+    }
+    HWND fg = GetForegroundWindow();
+    HMONITOR hm = MonitorFromWindow(fg ? fg : hWnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(hm, &mi);
+    float sc = MonScale(hm);
+    int w = (int)(gZoomW * sc), h = (int)(gZoomH * sc);
+    int cxp = (mi.rcMonitor.left + mi.rcMonitor.right) / 2, cyp = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 + (int)(gZoomOffY * sc);
+    int x = cxp - w / 2, y = cyp - h / 2;
+    float e = gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f;
+    float f = 1.f + (gZoomLvl / 10.f - 1.f) * e;
+    if (w != gZLastW || h != gZLastH || (int)gZoomCircle != gZLastCircle) {
+        SetWindowPos(gZMag, nullptr, 0, 0, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        HRGN rg = gZoomCircle ? CreateEllipticRgn(0, 0, w + 1, h + 1) : CreateRoundRectRgn(0, 0, w + 1, h + 1, (int)(14 * sc), (int)(14 * sc));
+        SetWindowRgn(gZHost, rg, TRUE);
+    }
+    SetWindowPos(gZHost, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    MAGXF mx; memset(&mx, 0, sizeof mx); mx.v[0][0] = f; mx.v[1][1] = f; mx.v[2][2] = 1.f;
+    magXfP(gZMag, &mx);
+    float sw = w / f, sh = h / f;
+    RECT src; src.left = (LONG)(cxp - sw / 2); src.top = (LONG)(cyp - sh / 2); src.right = (LONG)(src.left + sw); src.bottom = (LONG)(src.top + sh);
+    magSrcP(gZMag, src);
+    InvalidateRect(gZMag, nullptr, TRUE);
+    BYTE a = (BYTE)(255.f * (gZoomSmooth && gAnim ? Ease(gZoomT) : 1.f));
+    if (a != gZLastAlpha) { SetLayeredWindowAttributes(gZHost, 0, a, LWA_ALPHA); gZLastAlpha = a; }
+    if (LZ.h) {                                                // glowing border drawn just around the lens
+        float lw = w / sc, lh = h / sc, rr = gZoomCircle ? std::min(lw, lh) / 2.f : 7.f;
+        bool redraw = w != gZLastW || h != gZLastH || (int)gZoomCircle != gZLastCircle || gZoomBorder != gZLastBorder || fabsf(LZ.s - sc) > 0.01f;
+        LZ.lw = lw + 28; LZ.lh = lh + 28; LZ.Ensure(sc);
+        if (redraw && LZ.Begin()) { RenderZoomRing(lw, lh, rr); if (LZ.dcrt->EndDraw() == D2DERR_RECREATE_TARGET) { LZ.Free(); LZ.s = 0; } }
+        if (LZ.dcrt) {
+            POINT pos = { x - (int)(14 * sc), y - (int)(14 * sc) };
+            LZ.Present(&pos, a / 255.f);
+            SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+    }
+    gZLastW = w; gZLastH = h; gZLastCircle = gZoomCircle; gZLastBorder = gZoomBorder;
+    return true;                                               // keep updating every frame while the lens is up
+}
 static void Identify() {
     if (LI.size() != MON.size()) {
         for (auto& l : LI) { l.Free(); if (l.h) DestroyWindow(l.h); }
@@ -2467,7 +2650,10 @@ static bool UpdateFloat(float dt) {
     bool busy = false;
     if (LT.h) {
         if (gToastTarget == 1 && (GetTickCount() > gToastUntil || (gHideFS && gFS))) gToastTarget = 0;
-        bool mv = Approach(gToastT, (float)gToastTarget, dt, 12.f);
+        bool guiOpen = IsWindowVisible(hWnd) && !IsIconic(hWnd);
+        bool mv;
+        if (guiOpen) mv = Approach(gToastT, (float)gToastTarget, dt, 12.f);
+        else { mv = gToastT != (float)gToastTarget; gToastT = (float)gToastTarget; }
         busy |= mv;
         if (gToastT > 0.003f) {
             if (mv || gToastDirty || !IsWindowVisible(LT.h)) {
@@ -2693,6 +2879,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         BuildUI();
         DragAcceptFiles(h, TRUE);
         RegAll(); TrayInit();
+        SetTimerZoom();
         SetTimer(h, 1, 250, nullptr);
         return 0;
     }
@@ -2754,7 +2941,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (it.t == T_HOLD) { gCompareHold = true; SetCapture(h); }
         else if (it.click) {
             if (it.t != T_ICON) {
-                bool par = it.page <= 4 || (it.page == PG_COMPACT && it.r.y >= 56);
+                bool par = it.page < NPAGES || (it.page == PG_COMPACT && it.r.y >= 56);
                 gRipX = it.r.x + (par ? gParOX : 0.f); gRipY = it.r.y + (par ? gParOY : 0.f); gRipW = it.r.w; gRipH = it.r.h; gRipPX = x; gRipPY = y; gRipT = 0.f;
             }
             if (it.t == T_LOOK) it.flash = 1.f;
@@ -2807,6 +2994,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     case WM_KEYDOWN: case WM_SYSKEYDOWN: {
         UINT vk = (UINT)w;
+        if (gZoomCap) return 0;
         if (gCap >= 0) {
             if (vk == VK_ESCAPE) { gCap = -1; RegAll(); Kick(); return 0; }
             if (vk == VK_CONTROL || vk == VK_SHIFT || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN) return 0;
@@ -2867,7 +3055,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
         if (ctrl && vk == 'Z' && !gShare && !gWiz) { DoUndoRedo(false); return 0; }
         if (ctrl && (vk == 'Y' || (vk == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000)))) { DoUndoRedo(true); return 0; }
-        if (ctrl && vk >= '1' && vk <= '5' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
+        if (ctrl && vk >= '1' && vk <= '6' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
         break;
     }
     case WM_CHAR: case WM_SYSCHAR:
@@ -2942,6 +3130,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_TIMER: {
+        if (w != 1) return 0;
         static int ms = 0; ms += 250;
         if (gSaveDue && (int)(GetTickCount() - gSaveDue) >= 0) { gSaveDue = 0; WriteIniNow(); }
         { bool fs = IsFullscreenForeground(); if (fs != gFS) { gFS = fs; gWDirty = true; } }
@@ -3076,7 +3265,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     {   // render every page once off-screen so first visits are instant
         bool c0 = gCompact;
         gCompact = false;
-        for (int p = 0; p < 5; p++) { gPage = p; gPageT = 1.f; gPageClock = 10.f; RenderMain(); }
+        for (int p = 0; p < NPAGES; p++) { gPage = p; gPageT = 1.f; gPageClock = 10.f; RenderMain(); }
         gSettings = true; gSetSp.x = 1.f;
         for (int t = 0; t < 3; t++) { gSetTab = t; gTabClock = 10.f; RenderMain(); }
         gSettings = false; gSetSp.x = 0.f; gSetTab = 0; gPage = 0; gPageT = 0.f;
@@ -3123,6 +3312,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         bool liveBusy = UpdateLive(dt);
         if (vis) Update(dt);
         bool fbusy = UpdateFloat(dt);
+        bool zbusy = ZoomUpdate(dt);
         bool ambient = vis && gAmbient && gAnim && GetForegroundWindow() == win;
         bool rendered = false;
         if (vis && (gDirty || gBusy || ambient || liveBusy)) {
@@ -3137,7 +3327,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         }
         wantFrame = vis && (gDirty || gBusy || ambient || liveBusy);
         if (!rendered) {
-            if (liveBusy || fbusy) { if (dwmFlush) dwmFlush(); else Sleep(8); }
+            if (liveBusy || fbusy || zbusy) { if (dwmFlush) dwmFlush(); else Sleep(8); }
             else { WaitMessage(); QueryPerformanceCounter(&last); wantFrame = true; }
         }
     }
