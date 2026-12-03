@@ -69,7 +69,7 @@ template<class T> static void SafeRelease(T*& p) { if (p) { p->Release(); p = nu
 static float Clamp01(float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); }
 
 // ================================================================== Monitors
-struct Mon { std::wstring dev, name; int num; RECT rc; bool primary, internal, ok; int hz; WORD orig[3][256]; };
+struct Mon { std::wstring dev, name, path; int num; RECT rc; bool primary, internal, ok; int hz; WORD orig[3][256]; };
 static std::vector<Mon> MON;
 
 static int DevNum(const std::wstring& d) {
@@ -110,6 +110,7 @@ static void InitMonitors() {
                                  tn.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED ||
                                  tn.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
                     if (tn.monitorFriendlyDeviceName[0]) m.name = tn.monitorFriendlyDeviceName;
+                    m.path = tn.monitorDevicePath;
                 }
             }
         }
@@ -495,8 +496,239 @@ static float CalF(const float* c, int ch, float x) {
     return Clamp01(x * gain);
 }
 
+// ================================================================== best colors: per-screen tuning
+// Sits under every profile. Grays, gamma, blacks and whites are per screen (gamma table).
+// Hue, richness and wide-gamut taming use the color layer, which Windows applies to every screen at once.
+enum { TU_BLK = 0, TU_BLKALL = 3, TU_WHT = 4, TU_WHTALL = 7, TU_GAM = 8, TU_GAMALL = 11, TU_WB = 12, TU_GS = 14, TU_COL = 24,
+       TU_SAT = 42, TU_GAMUT = 43, TU_SHADOW = 44, TU_HIGH = 45, NTU = 46 };
+static int TUMIN[NTU], TUMAX[NTU], TUDEF[NTU];
+static int gTune[MAXMON][NTU]; static bool gTuneOn = true;
+static void TuneRanges() {
+    for (int k = 0; k < NTU; k++) { TUMIN[k] = -100; TUMAX[k] = 100; TUDEF[k] = 0; }
+    for (int c = 0; c < 4; c++) { TUMIN[TU_BLK + c] = -50; TUMAX[TU_BLK + c] = 50; }
+    for (int c = 0; c < 4; c++) { TUMIN[TU_WHT + c] = 50; TUMAX[TU_WHT + c] = 100; TUDEF[TU_WHT + c] = 100; }
+    for (int c = 0; c < 4; c++) { TUMIN[TU_GAM + c] = 60; TUMAX[TU_GAM + c] = 150; TUDEF[TU_GAM + c] = 100; }
+    TUMIN[TU_SAT] = 40; TUMAX[TU_SAT] = 160; TUDEF[TU_SAT] = 100;
+    TUMIN[TU_GAMUT] = 0; TUMAX[TU_GAMUT] = 100;
+    TUMIN[TU_SHADOW] = -50; TUMAX[TU_SHADOW] = 50;
+    TUMIN[TU_HIGH] = 0; TUMAX[TU_HIGH] = 100;
+    static bool once = false;                                          // never start from all-zero (that would be a black screen)
+    if (!once) { once = true; for (int i = 0; i < MAXMON; i++) for (int k = 0; k < NTU; k++) gTune[i][k] = TUDEF[k]; }
+}
+static void TuneReset(int i) { if (i >= 0 && i < MAXMON) for (int k = 0; k < NTU; k++) gTune[i][k] = TUDEF[k]; }
+static bool TuneGrayDefault(const float* t) {
+    for (int k = 0; k < TU_COL; k++) if (fabsf(t[k] - TUDEF[k]) > 0.01f) return false;
+    return fabsf(t[TU_SHADOW]) < 0.01f && fabsf(t[TU_HIGH]) < 0.01f;
+}
+// A tint direction: u warm(+)/cool(-), v magenta(+)/green(-) -> per-channel push
+static void TunUV(float u, float v, float d[3]) { d[0] = 0.5f * u + 0.25f * v; d[1] = -0.5f * v; d[2] = -0.5f * u + 0.25f * v; }
+static float TuneF(const float* t, int ch, float x) {
+    x = Clamp01(x);
+    {   // five-point gray balance
+        static const float pos[7] = { 0.f, 0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 1.f };
+        float off[7] = { 0, 0, 0, 0, 0, 0, 0 };
+        for (int l = 0; l < 5; l++) { float d[3]; TunUV(t[TU_GS + l * 2] / 100.f, t[TU_GS + l * 2 + 1] / 100.f, d); off[l + 1] = d[ch] * 0.05f; }
+        int s = 0; while (s < 5 && x > pos[s + 1]) s++;
+        float f = (x - pos[s]) / (pos[s + 1] - pos[s]);
+        x = Clamp01(x + off[s] + (off[s + 1] - off[s]) * f);
+    }
+    float gm = t[TU_GAMALL] / 100.f * t[TU_GAM + ch] / 100.f;
+    x = powf(x, 1.f / std::max(0.3f, gm));
+    float sd = t[TU_SHADOW] / 100.f;                                   // shadow detail: lifts the low end, black stays black
+    x = Clamp01(x + sd * 2.4f * x * (1.f - x) * (1.f - x) * (1.f - x));
+    float hr = t[TU_HIGH] / 100.f;                                     // highlight roll-off: brings back near-white steps a monitor clips
+    if (hr > 0.f && x > 0.72f) { float u = (x - 0.72f) / 0.28f, k = hr * 0.14f; x = 0.72f + 0.28f * (u - k * u * u); }
+    float bl = (t[TU_BLKALL] + t[TU_BLK + ch]) / 1000.f;
+    x = bl >= 0.f ? bl + (1.f - bl) * x : std::max(0.f, (x + bl) / (1.f + bl));
+    float d[3]; TunUV(t[TU_WB] / 100.f, t[TU_WB + 1] / 100.f, d);
+    float g[3] = { 1.f + 0.2f * d[0], 1.f + 0.2f * d[1], 1.f + 0.2f * d[2] }, mx = std::max(g[0], std::max(g[1], g[2]));
+    x *= g[ch] / mx * t[TU_WHTALL] / 100.f * t[TU_WHT + ch] / 100.f;
+    return Clamp01(x);
+}
+// ---- what the monitor reports about itself (EDID)
+struct EdidI { bool ok, gamOk; float p[8]; float gamma, area; };          // primaries rx ry gx gy bx by, white wx wy
+static EdidI gEdid[MAXMON]; static bool gEdidRead[MAXMON];
+static float TriArea(const float* p) { return 0.5f * fabsf(p[0] * (p[3] - p[5]) + p[2] * (p[5] - p[1]) + p[4] * (p[1] - p[3])); }
+static const float SRGBP[8] = { 0.64f, 0.33f, 0.30f, 0.60f, 0.15f, 0.06f, 0.3127f, 0.3290f };
+static const EdidI& MonEdid(int i) {
+    static EdidI none = {};
+    if (i < 0 || i >= MAXMON || i >= (int)MON.size()) return none;
+    if (gEdidRead[i]) return gEdid[i];
+    gEdidRead[i] = true; EdidI& e = gEdid[i]; memset(&e, 0, sizeof e);
+    std::wstring p = MON[i].path;                                      // \\?\DISPLAY#GSM5B09#5&abc&0&UID4352#{...}
+    if (p.size() > 4 && p.compare(0, 4, L"\\\\?\\") == 0) p = p.substr(4);
+    std::vector<std::wstring> part; size_t a = 0;
+    for (;;) { size_t b = p.find(L'#', a); part.push_back(p.substr(a, b == std::wstring::npos ? std::wstring::npos : b - a)); if (b == std::wstring::npos) break; a = b + 1; }
+    if (part.size() < 3) return e;
+    std::wstring key = L"SYSTEM\\CurrentControlSet\\Enum\\" + part[0] + L"\\" + part[1] + L"\\" + part[2] + L"\\Device Parameters";
+    HKEY hk; BYTE ed[256] = {}; DWORD n = sizeof ed, ty = 0;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, key.c_str(), 0, KEY_READ, &hk) != ERROR_SUCCESS) return e;
+    LONG r = RegQueryValueExW(hk, L"EDID", nullptr, &ty, ed, &n);
+    RegCloseKey(hk);
+    if (r != ERROR_SUCCESS || n < 128 || ed[0] != 0 || ed[1] != 0xFF) return e;
+    auto co = [&](int hi, int lo, int sh) { return ((ed[hi] << 2) | ((ed[lo] >> sh) & 3)) / 1024.f; };
+    e.p[0] = co(27, 25, 6); e.p[1] = co(28, 25, 4); e.p[2] = co(29, 25, 2); e.p[3] = co(30, 25, 0);
+    e.p[4] = co(31, 26, 6); e.p[5] = co(32, 26, 4); e.p[6] = co(33, 26, 2); e.p[7] = co(34, 26, 0);
+    e.ok = e.p[0] > 0.5f && e.p[0] < 0.75f && e.p[3] > 0.45f && e.p[3] < 0.85f && e.p[5] < 0.2f && e.p[6] > 0.25f && e.p[6] < 0.4f && e.p[7] > 0.25f && e.p[7] < 0.45f;
+    e.area = e.ok ? TriArea(e.p) / TriArea(SRGBP) : 0.f;
+    e.gamOk = ed[23] != 0xFF; e.gamma = e.gamOk ? (ed[23] + 100) / 100.f : 2.2f;
+    if (e.gamma < 1.6f || e.gamma > 3.0f) { e.gamOk = false; e.gamma = 2.2f; }
+    return e;
+}
+// ---- colour layer part: six colours, richness, wide-gamut taming (row vectors: out = in * M)
+static bool Inv3(const float m[3][3], float o[3][3]) {
+    float d = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if (fabsf(d) < 1e-9f) return false;
+    float id = 1.f / d;
+    o[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * id; o[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * id; o[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * id;
+    o[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * id; o[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * id; o[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * id;
+    o[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * id; o[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * id; o[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * id;
+    return true;
+}
+static void Mul3(const float a[3][3], const float b[3][3], float o[3][3]) {
+    float t[3][3];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) t[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+    memcpy(o, t, sizeof t);
+}
+static void PrimToXYZ(const float* p, float M[3][3]) {                   // column form: XYZ = M * rgb
+    float S[3][3];
+    for (int c = 0; c < 3; c++) { float x = p[c * 2], y = std::max(1e-4f, p[c * 2 + 1]); S[0][c] = x / y; S[1][c] = 1.f; S[2][c] = (1.f - x - y) / y; }
+    float W[3] = { p[6] / p[7], 1.f, (1.f - p[6] - p[7]) / p[7] }, Si[3][3];
+    if (!Inv3(S, Si)) { memset(M, 0, sizeof(float) * 9); M[0][0] = M[1][1] = M[2][2] = 1.f; return; }
+    float s[3]; for (int r = 0; r < 3; r++) s[r] = Si[r][0] * W[0] + Si[r][1] * W[1] + Si[r][2] * W[2];
+    for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) M[r][c] = S[r][c] * s[c];
+}
+static void TunAdjust(const float* c, float hueDeg, float sat, float lum, float o[3]) {
+    float m = (c[0] + c[1] + c[2]) / 3.f, v[3] = { c[0] - m, c[1] - m, c[2] - m };
+    float a = hueDeg * 3.14159265f / 180.f, ca = cosf(a), sa = sinf(a), k = 0.57735027f;
+    float cr[3] = { k * (v[2] - v[1]), k * (v[0] - v[2]), k * (v[1] - v[0]) };   // axis (1,1,1)/sqrt3 cross v
+    for (int i = 0; i < 3; i++) o[i] = (m + sat * (v[i] * ca + cr[i] * sa)) * lum;
+}
+static bool TuneMat(const float* t, int mon, float M[3][3]) {
+    bool any = fabsf(t[TU_SAT] - 100.f) > 0.01f || t[TU_GAMUT] > 0.01f;
+    for (int k = TU_COL; k < TU_COL + 18; k++) if (fabsf(t[k]) > 0.01f) any = true;
+    memset(M, 0, sizeof(float) * 9); M[0][0] = M[1][1] = M[2][2] = 1.f;
+    if (!any) return false;
+    // six colours: least-squares fit of one matrix that moves each colour where you asked, keeping grays neutral
+    static const float base[6][3] = { { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 }, { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 } };
+    float A[3][3] = {}, Bm[3][3] = {};
+    auto add = [&](const float* c, const float* tg, float w) {
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { A[i][j] += w * c[i] * c[j]; Bm[i][j] += w * c[i] * tg[j]; }
+    };
+    for (int k = 0; k < 6; k++) {
+        float h = t[TU_COL + k * 3] / 100.f * 30.f, s = 1.f + 0.5f * t[TU_COL + k * 3 + 1] / 100.f, l = 1.f + 0.3f * t[TU_COL + k * 3 + 2] / 100.f, o[3];
+        TunAdjust(base[k], h, s, l, o); add(base[k], o, 1.f);
+        float half[3] = { base[k][0] * 0.5f + 0.25f, base[k][1] * 0.5f + 0.25f, base[k][2] * 0.5f + 0.25f };
+        TunAdjust(half, h, s, 1.f + (l - 1.f) * 0.5f, o); add(half, o, 0.6f);
+    }
+    const float wht[3] = { 1, 1, 1 }, gry[3] = { 0.5f, 0.5f, 0.5f };
+    add(wht, wht, 10.f); add(gry, gry, 10.f);
+    float Ai[3][3], Mc[3][3];
+    if (Inv3(A, Ai)) Mul3(Ai, Bm, Mc); else { memset(Mc, 0, sizeof Mc); Mc[0][0] = Mc[1][1] = Mc[2][2] = 1.f; }
+    float s = t[TU_SAT] / 100.f, lw[3] = { 0.2126f, 0.7152f, 0.0722f }, Ms[3][3];
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) Ms[i][j] = lw[i] * (1.f - s) + (i == j ? s : 0.f);
+    Mul3(Mc, Ms, M);
+    const EdidI& e = MonEdid(mon);
+    if (t[TU_GAMUT] > 0.01f && e.ok) {                                  // wide-gamut screens: map standard colours onto the panel's own
+        float Ms2[3][3], Mp[3][3], Mpi[3][3], Cc2[3][3], G[3][3];
+        PrimToXYZ(SRGBP, Ms2); PrimToXYZ(e.p, Mp);
+        if (Inv3(Mp, Mpi)) {
+            Mul3(Mpi, Ms2, Cc2);                                       // column form: panel = Cc2 * srgb
+            float k = t[TU_GAMUT] / 100.f;
+            for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) G[i][j] = (i == j ? 1.f - k : 0.f) + k * Cc2[j][i];   // transposed for row vectors
+            Mul3(M, G, M);
+        }
+    }
+    return true;
+}
+// ---- the monitor's own controls over the cable (DDC/CI)
+static const BYTE DDCC[8] = { 0x10, 0x12, 0x16, 0x18, 0x1A, 0x6C, 0x6E, 0x70 };   // brightness, contrast, R/G/B gain, R/G/B black
+struct DdcMon { volatile LONG st; bool sup[8], haveOrig; int mx[8], orig[8], want[8]; bool dirty[8]; };
+static DdcMon gDdc[MAXMON]; static CRITICAL_SECTION gDdcCs; static HANDLE gDdcEvt = nullptr, gDdcTh = nullptr; static volatile LONG gDdcReq = -1;
+struct VPhysMon { HANDLE h; WCHAR d[128]; };
+typedef BOOL (WINAPI *PFN_NPM)(HMONITOR, LPDWORD);
+typedef BOOL (WINAPI *PFN_GPM)(HMONITOR, DWORD, VPhysMon*);
+typedef BOOL (WINAPI *PFN_GVCP)(HANDLE, BYTE, LPDWORD, LPDWORD, LPDWORD);
+typedef BOOL (WINAPI *PFN_SVCP)(HANDLE, BYTE, DWORD);
+static PFN_NPM pNpm = nullptr; static PFN_GPM pGpm = nullptr; static PFN_GVCP pGvcp = nullptr; static PFN_SVCP pSvcp = nullptr;
+static HANDLE gDdcH[MAXMON]; static bool gDdcHTried[MAXMON];
+static HANDLE DdcHandle(int i) {
+    if (gDdcHTried[i]) return gDdcH[i];
+    gDdcHTried[i] = true;
+    if (!pNpm || !pGpm) return nullptr;
+    POINT c = { (MON[i].rc.left + MON[i].rc.right) / 2, (MON[i].rc.top + MON[i].rc.bottom) / 2 };
+    HMONITOR hm = MonitorFromPoint(c, MONITOR_DEFAULTTONULL);
+    DWORD n = 0;
+    if (!hm || !pNpm(hm, &n) || n == 0) return nullptr;
+    std::vector<VPhysMon> pm(n);
+    if (!pGpm(hm, n, pm.data())) return nullptr;
+    gDdcH[i] = pm[0].h;                                                // kept for the app's lifetime
+    return gDdcH[i];
+}
+static DWORD WINAPI DdcThread(LPVOID) {
+    for (;;) {
+        WaitForSingleObject(gDdcEvt, 1000);
+        LONG r = InterlockedExchange(&gDdcReq, -1);
+        if (r >= 0 && r < (LONG)MON.size() && r < MAXMON) {
+            DdcMon& d = gDdc[r]; HANDLE h = DdcHandle(r); bool any = false;
+            for (int k = 0; k < 8 && h && pGvcp; k++) {
+                DWORD cur = 0, mx = 0;
+                if (pGvcp(h, DDCC[k], nullptr, &cur, &mx) && mx > 0) {
+                    EnterCriticalSection(&gDdcCs);
+                    d.sup[k] = true; d.mx[k] = (int)mx;
+                    int pc = (int)lroundf(cur * 100.f / mx);
+                    if (!d.haveOrig) d.orig[k] = pc;
+                    if (!d.dirty[k]) d.want[k] = pc;
+                    LeaveCriticalSection(&gDdcCs);
+                    any = true;
+                }
+                Sleep(40);
+            }
+            if (any) d.haveOrig = true;
+            InterlockedExchange(&d.st, any ? 2 : 3);
+        }
+        for (int i = 0; i < (int)MON.size() && i < MAXMON; i++) for (int k = 0; k < 8; k++) {
+            EnterCriticalSection(&gDdcCs);
+            bool dt = gDdc[i].dirty[k]; int v = gDdc[i].want[k], mx = gDdc[i].mx[k]; gDdc[i].dirty[k] = false;
+            LeaveCriticalSection(&gDdcCs);
+            if (!dt) continue;
+            HANDLE h = DdcHandle(i);
+            if (h && pSvcp && mx > 0) { pSvcp(h, DDCC[k], (DWORD)lroundf(v * mx / 100.f)); Sleep(50); }
+        }
+    }
+    return 0;
+}
+static void DdcStart() {
+    if (gDdcTh) return;
+    HMODULE dx = LoadLibraryW(L"dxva2.dll");
+    if (dx) {
+        pNpm = (PFN_NPM)GetProcAddress(dx, "GetNumberOfPhysicalMonitorsFromHMONITOR");
+        pGpm = (PFN_GPM)GetProcAddress(dx, "GetPhysicalMonitorsFromHMONITOR");
+        pGvcp = (PFN_GVCP)GetProcAddress(dx, "GetVCPFeatureAndVCPFeatureReply");
+        pSvcp = (PFN_SVCP)GetProcAddress(dx, "SetVCPFeature");
+    }
+    InitializeCriticalSection(&gDdcCs);
+    gDdcEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    gDdcTh = CreateThread(nullptr, 0, DdcThread, nullptr, 0, nullptr);
+}
+static void DdcRead(int i) {
+    if (i < 0 || i >= MAXMON) return;
+    DdcStart();
+    if (gDdc[i].st == 0 || gDdc[i].st == 3) InterlockedExchange(&gDdc[i].st, 1);
+    InterlockedExchange(&gDdcReq, i); SetEvent(gDdcEvt);
+}
+static void DdcSet(int i, int k, int v) {
+    if (i < 0 || i >= MAXMON || !gDdcTh) return;
+    EnterCriticalSection(&gDdcCs); gDdc[i].want[k] = v; gDdc[i].dirty[k] = true; LeaveCriticalSection(&gDdcCs);
+    SetEvent(gDdcEvt);
+}
+static void DdcRestore(int i) {
+    if (i < 0 || i >= MAXMON || !gDdcTh || !gDdc[i].haveOrig) return;
+    for (int k = 0; k < 8; k++) if (gDdc[i].sup[k] && gDdc[i].want[k] != gDdc[i].orig[k]) DdcSet(i, k, gDdc[i].orig[k]);
+}
+
 // ================================================================== hardware worker thread
-struct AState { float g[NG]; float m[NM]; int magOn; int nv[4]; unsigned mask; float cal[MAXMON][NCAL]; int calOn; };
+struct AState { float g[NG]; float m[NM]; int magOn; int nv[4]; unsigned mask; float cal[MAXMON][NCAL]; int calOn; float tune[MAXMON][NTU]; int tuneOn; float tm[9]; int tmOn; };
 static CRITICAL_SECTION gCS;
 static volatile LONG gGammaPct = 100;                          // share of the requested gamma Windows accepted (lowest screen)
 static HANDLE gEvt = nullptr, gWorkerReady = nullptr, gWorker = nullptr;
@@ -537,6 +769,8 @@ static DWORD WINAPI Worker(LPVOID) {
             }
             if (en && s.calOn && i < MAXMON && !CalDefault(s.cal[i]))      // screen matching sits under every profile
                 for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(CalF(s.cal[i], c, r[c][v] / 65535.f) * 65535.f + 0.5f);
+            if (en && s.tuneOn && i < MAXMON && !TuneGrayDefault(s.tune[i]))   // best colors sits under everything too
+                for (int c = 0; c < 3; c++) for (int v = 0; v < 256; v++) r[c][v] = (WORD)(TuneF(s.tune[i], c, r[c][v] / 65535.f) * 65535.f + 0.5f);
             if (!force && last[i].size() == 768 && !memcmp(last[i].data(), r, sizeof r)) continue;
             if (!dcs[i]) dcs[i] = CreateDCW(MON[i].dev.c_str(), nullptr, nullptr, nullptr);
             bool ok = dcs[i] && SetDeviceGammaRamp(dcs[i], r);
@@ -571,10 +805,15 @@ static DWORD WINAPI Worker(LPVOID) {
         }
         // color matrix (Windows applies it to every screen)
         if (magReady) {
-            bool on = en && s.magOn;
+            bool on = en && (s.magOn || s.tmOn);
             MAGFX e;
-            if (on) BuildMatF(s.m, e);
+            if (on && s.magOn) BuildMatF(s.m, e);
             else { memset(&e, 0, sizeof e); for (int i = 0; i < 5; i++) e.t[i][i] = 1.f; }
+            if (on && s.tmOn) {                                         // best colors: profile first, then the screen's colour fix
+                MAGFX o = e;
+                for (int r = 0; r < 5; r++) for (int j = 0; j < 3; j++) o.t[r][j] = e.t[r][0] * s.tm[0 * 3 + j] + e.t[r][1] * s.tm[1 * 3 + j] + e.t[r][2] * s.tm[2 * 3 + j];
+                e = o;
+            }
             if (on || magActive || force) {
                 if (force || !matKnown || memcmp(&e, &lastMat, sizeof e)) { magSetP(&e); lastMat = e; matKnown = true; }
                 magActive = on;
@@ -762,6 +1001,9 @@ static void WriteIniNow() {
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
+    for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
+        for (int k = 0; k < NTU; k++) WI(L"Tune", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gTune[i][k]);
+    WI(L"App", L"TuneOn", gTuneOn);
     for (size_t i = 0; i < P.size(); i++) {
         std::wstring sec = L"Prof" + std::to_wstring(i);
         WS(sec.c_str(), L"Name", P[i].name);
@@ -782,6 +1024,7 @@ static void WriteIniNow() {
 static DWORD gSaveDue = 0;
 static void SaveIni() { gSaveDue = GetTickCount() + 600; if (!gSaveDue) gSaveDue = 1; }
 static void LoadIni() {
+    TuneRanges();
     int n = RI(L"App", L"Count", 0);
     for (int i = 0; i < n; i++) {
         std::wstring sec = L"Prof" + std::to_wstring(i);
@@ -865,6 +1108,12 @@ static void LoadIni() {
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NCAL; k++)
             gCal[i][k] = std::max(CXMIN[k], std::min(CXMAX[k], RI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), CDEF[k])));
+    TuneRanges();
+    for (int i = 0; i < MAXMON; i++) TuneReset(i);
+    for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
+        for (int k = 0; k < NTU; k++)
+            gTune[i][k] = std::max(TUMIN[k], std::min(TUMAX[k], RI(L"Tune", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), TUDEF[k])));
+    gTuneOn = RI(L"App", L"TuneOn", 1) != 0;
     for (int i = 0; i < NB; i++) {
         BINDS[i].mod = (UINT)RI(L"Keys", K(L"M", i).c_str(), (int)DEF_MOD[i]);
         BINDS[i].vk  = (UINT)RI(L"Keys", K(L"V", i).c_str(), (int)DEF_VK[i]);
@@ -909,7 +1158,7 @@ struct Spring {
 };
 
 static int   gPage = 0;         static float gPageT = 0.f, gPageClock = 0.f;
-static Spring gNavSp, gSetSp, gTabSp, gShareSp, gWizSp, gWizProg, gCTabSp, gCPillSp;
+static Spring gNavSp, gSetSp, gTabSp, gShareSp, gWizSp, gWizProg, gCTabSp, gCPillSp, gTunSp;
 static bool  gWiz = false, gWizBackupOn = true, gPatchDirty = true; static int gWizStep = 0, gWizRef = 0, gWizTgt = -1;
 static int   gWizBackup[MAXMON][NCAL]; static float gWizStepT = 10.f, gPatchT = 0.f;
 static const float WZX = 150, WZY = 96, WZW = 820, WZH = 508;     // match-screens wizard panel
@@ -950,7 +1199,7 @@ static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; } 
 static float GCard() { return GlassOn() ? 0.86f * (1.f - gGlassPanel / 100.f * 0.88f) : 0.86f; }
 static bool LiqActive(); static bool LiqDraw(); static void LiqFxFree(); static void LiqCapFree(); static bool LiqBusy();
 static bool LiqPanel(float x, float y, float w, float h, float r, float band, float k);
-static void BgTile(int id, float x, float y, float w, float h, float hv, bool sel); static void BgPickFile(); static void BgClearFile();
+static void BgTile(int id, float x, float y, float w, float h, float hv, bool sel); struct Item; static void DrawTunPad(const Item& it, float hv); static void BgPickFile(); static void BgClearFile();
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
 static void LiqRim(float x, float y, float w, float h, float r, float lx, float ly, float a);
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
@@ -1097,7 +1346,7 @@ static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
 static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
 
 // ================================================================== UI model
-enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL, T_XGAL, T_XSW, T_XPART, T_XCOLOR, T_XPREV, T_XSWR, T_CPICK, T_CTAB, T_BGTILE };
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL, T_XGAL, T_XSW, T_XPART, T_XCOLOR, T_XPREV, T_XSWR, T_CPICK, T_CTAB, T_BGTILE, T_TUNPAD };
 struct RF { float x, y, w, h; };
 struct Item {
     IType t; int page; RF r; std::wstring text;
@@ -1118,7 +1367,7 @@ static const int PG_S0 = 8, PG_S1 = 9, PG_S2 = 10, PG_S3 = 11, PG_S4 = 12, PG_SC
 static const float NAVY = 100.f, NAVS = 38.f;
 static const float RCX = 340, RCY = 220, RCW = 440, RCH = 240;     // display-mode confirm panel
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
-static const int PG_XPOP = 19, PG_XPOPC = 20, PG_CPOP = 21, PG_CPOPC = 22, PG_S5 = 23;
+static const int PG_XPOP = 19, PG_XPOPC = 20, PG_CPOP = 21, PG_CPOPC = 22, PG_S5 = 23, PG_TUN = 24;
 static int SetPg(int t) { return t < 5 ? PG_S0 + t : PG_S5; }   // floating editors (full / compact)
 static const float CTOP = 108.f, CTW = (380.f - 28.f) / 9.f;              // compact: content top, tab width
 static bool gPartPop = false, gColPop = false; static float gPartT = 0.f, gColT = 0.f;
@@ -1394,6 +1643,100 @@ static void CloseWizard(bool keep) {
     if (keep) ShowToast(L"SCREENS MATCHED", gCalOn ? L"Matching on" : L"Matching off", -1.f);
 }
 static void WizGo(int d) { gWizStep = std::max(0, std::min(4, gWizStep + d)); gWizStepT = 0.f; gPatchDirty = true; Kick(); }
+// ---- best colors tuner state
+static bool gTun = false, gTunBefore = false; static int gTunStep = 0, gTunMon = 0, gTunLvl = 0, gTunCol = 0, gTunPadDrag = -1;
+static int gTunBackup[MAXMON][NTU]; static bool gTunBackupOn = true; static float gTunStepT = 10.f;
+static int gAbDim = 0, gAbRound = 0, gAbShow = -1, gAbCenter = 0, gAbStep = 0; static bool gAbDone = false;
+static const int TUN_STEPS = 9;
+static const float TUX = 24, TUY = 92, TUW = 700, TUH = 584, TCX = 744, TCY = 92, TCW = 352, TCH = 584, TIX = TCX + 20, TIW = TCW - 40;
+static int TunM() { return std::max(0, std::min(std::min((int)MON.size(), MAXMON) - 1, gTunMon)); }
+static int& TunV(int k) { return gTune[TunM()][k]; }
+static int TunWinMon() {
+    RECT r; if (!hWnd || !GetWindowRect(hWnd, &r)) return 0;
+    POINT c = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+    for (int i = 0; i < (int)MON.size() && i < MAXMON; i++) if (PtInRect(&MON[i].rc, c)) return i;
+    return 0;
+}
+static void AbBegin(int dim) {
+    gAbDim = dim; gAbRound = 0; gAbShow = -1;
+    gAbCenter = dim == 0 ? TunV(TU_SAT) : (dim == 1 ? TunV(TU_WB) : TunV(TU_GAMALL));
+    gAbStep = dim == 0 ? 18 : (dim == 1 ? 36 : 12);
+}
+static void AbApply(int v) {
+    if (gAbDim == 0) TunV(TU_SAT) = std::max(TUMIN[TU_SAT], std::min(TUMAX[TU_SAT], v));
+    else if (gAbDim == 1) TunV(TU_WB) = std::max(-100, std::min(100, v));
+    else TunV(TU_GAMALL) = std::max(TUMIN[TU_GAMALL], std::min(TUMAX[TU_GAMALL], v));
+}
+static void AbShow(int w) { gAbShow = w; AbApply(gAbCenter + (w == 0 ? -gAbStep : gAbStep)); Kick(); }
+static void AbKeep() {
+    if (gAbShow < 0) return;
+    gAbCenter += gAbShow == 0 ? -gAbStep : gAbStep;
+    AbApply(gAbCenter);
+    gAbStep = std::max(2, gAbStep / 2); gAbShow = -1;
+    if (++gAbRound >= 3) { if (gAbDim < 2) AbBegin(gAbDim + 1); else gAbDone = true; }
+    Kick();
+}
+static void TunAuto() {
+    int m = TunM(); TuneReset(m);
+    const EdidI& e = MonEdid(m);
+    std::wstring what;
+    if (e.ok && e.area > 1.12f) { gTune[m][TU_GAMUT] = 70; what = L"wide color tamed"; }
+    else if (e.ok && e.area < 0.88f) { gTune[m][TU_SAT] = 114; gTune[m][TU_SHADOW] = 8; what = L"richer colors"; }
+    if (e.gamOk && fabsf(e.gamma - 2.2f) > 0.04f) {
+        gTune[m][TU_GAMALL] = std::max(TUMIN[TU_GAMALL], std::min(TUMAX[TU_GAMALL], (int)lroundf(100.f * e.gamma / 2.2f)));
+        what += what.empty() ? L"gamma fixed" : L", gamma fixed";
+    }
+    if (what.empty()) { gTune[m][TU_SAT] = 106; gTune[m][TU_SHADOW] = 6; what = e.ok ? L"small polish" : L"no data, gentle polish"; }
+    ShowToast(L"AUTO TUNED", what, -1.f);
+    Kick();
+}
+static void OpenTuner() {
+    if (MON.empty()) return;
+    if (gCompact) ToggleCompact();
+    gShare = false; if (gSettings) CloseSettings(); Unfocus();
+    memcpy(gTunBackup, gTune, sizeof gTune); gTunBackupOn = gTuneOn; gTuneOn = true; gTunBefore = false;
+    gTunMon = TunWinMon(); gTunStep = 0; gTunStepT = 0.f; gTunLvl = 0; gTunCol = 0; gAbDone = false; AbBegin(0);
+    DdcRead(gTunMon);
+    gTun = true; Kick();
+}
+static void CloseTuner(bool keep) {
+    if (!keep) {
+        memcpy(gTune, gTunBackup, sizeof gTune); gTuneOn = gTunBackupOn;
+        for (int i = 0; i < (int)MON.size() && i < MAXMON; i++) DdcRestore(i);
+    }
+    gTun = false; gTunBefore = false; gTunPadDrag = -1; SaveIni(); Kick();
+    if (keep) ShowToast(L"BEST COLORS", gTuneOn ? L"Saved for this screen" : L"Off", -1.f);
+}
+static void TunGo(int d) {
+    if (gTunStep == 7 && gAbShow >= 0) { AbApply(gAbCenter); gAbShow = -1; }   // leaving mid-round: keep the last pick
+    gTunStep = std::max(0, std::min(TUN_STEPS - 1, gTunStep + d)); gTunStepT = 0.f;
+    if (gTunStep == 7 && (gAbDone || gAbShow >= 0)) { gAbDone = false; AbBegin(0); }
+    Kick();
+}
+static void TunResetStep() {
+    int m = TunM();
+    auto rs = [&](int a, int b) { for (int k = a; k < b; k++) gTune[m][k] = TUDEF[k]; };
+    switch (gTunStep) {
+    case 1: DdcRestore(m); break;
+    case 2: rs(TU_BLK, TU_BLK + 4); gTune[m][TU_SHADOW] = 0; break;
+    case 3: rs(TU_WHT, TU_WHT + 4); gTune[m][TU_HIGH] = 0; break;
+    case 4: rs(TU_GAM, TU_GAM + 4); break;
+    case 5: if (gTunLvl == 0) rs(TU_WB, TU_WB + 2); else rs(TU_GS + (gTunLvl - 1) * 2, TU_GS + gTunLvl * 2); break;
+    case 6: rs(TU_COL + gTunCol * 3, TU_COL + gTunCol * 3 + 3); break;
+    case 7: gTune[m][TU_SAT] = 100; gTune[m][TU_WB] = 0; gTune[m][TU_GAMALL] = 100; gAbDone = false; AbBegin(0); break;
+    case 8: TuneReset(m); break;
+    }
+    Kick();
+}
+static bool TunItemOn(const Item& it) { return it.smask == 0 || ((it.smask >> gTunStep) & 1); }
+static int TunPadIdx() { return gTunLvl == 0 ? TU_WB : TU_GS + (gTunLvl - 1) * 2; }
+static void TunPadPick(const Item& it, float x, float y) {
+    float u = (x - (it.r.x + it.r.w / 2)) / (it.r.w / 2), v = -(y - (it.r.y + it.r.h / 2)) / (it.r.h / 2);
+    float l = sqrtf(u * u + v * v); if (l > 1.f) { u /= l; v /= l; }
+    int k = TunPadIdx();
+    TunV(k) = (int)lroundf(u * 100.f); TunV(k + 1) = (int)lroundf(v * 100.f);
+    Kick();
+}
 
 // ---- icons: one consistent line set, drawn as vectors
 enum { IC_SCREENS, IC_DISPLAY, IC_COLOR, IC_LOOKS, IC_PROFILES, IC_ZOOM, IC_RES, IC_XHAIR, IC_HOME,
@@ -2720,6 +3063,7 @@ static void BuildCompactTabs() {
     }
 }
 static void BuildUI() {
+    TuneRanges();
     IT.clear(); CARDS.clear();
     const float cx = 238, colW = 420, c2 = 672;
 
@@ -2771,7 +3115,8 @@ static void BuildUI() {
         LB(0, 786, 214, 290, 52, L"Click a screen to include or exclude it. Gamma and GPU vibrance only change on selected screens; the color layer covers every screen.", 2);
         BT(0, 786, 268, 136, 30, L"IDENTIFY", []() { Identify(); });
         BT(0, 932, 268, 140, 30, L"ALL SCREENS", []() { gMonMask = 0xFFFFFFFFu; SaveIni(); Kick(); });
-        BT(0, 786, 306, 286, 30, L"MATCH SCREENS", OpenWizard, 1);
+        BT(0, 786, 306, 140, 30, L"MATCH SCREENS", OpenWizard);
+        BT(0, 932, 306, 140, 30, L"BEST COLORS", OpenTuner, 1);
 
         bool hasN = false, hasA = false; for (auto& d : NV) { if (d.vendor) hasA = true; else hasN = true; }
         std::wstring vt = hasN && hasA ? L"GPU VIBRANCE  \u00B7  NVIDIA + AMD" : (hasA ? L"GPU VIBRANCE  \u00B7  AMD RADEON SATURATION" : L"GPU VIBRANCE  \u00B7  NVIDIA DIGITAL VIBRANCE");
@@ -3167,6 +3512,101 @@ static void BuildUI() {
         BT(PWZ, WZX + WZW - 30 - 130, WZY + WZH - 54, 130, 32, L"FINISH", []() { CloseWizard(true); }, 1); IT.back().smask = 1 << 4;
         TG(PWZ, WZX + 30, WZY + 240, 400, L"Screen matching on", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; }); IT.back().smask = 1 << 4;
         BT(PWZ, WZX + 30, WZY + 292, 190, 32, L"RESET ALL SCREENS", []() { CalResetAll(); Kick(); }); IT.back().smask = 1 << 4;
+    }
+    // ---------- best colors tuner
+    {
+        const int PT = PG_TUN; const float y0 = 222, sp = 48;
+        auto tsl = [&](int step, float y, const wchar_t* lab, int k, std::function<std::wstring(int)> f) {
+            SL(PT, TIX, y, TIW, lab, TUMIN[k], TUMAX[k], TUDEF[k], false, [k]() { return TunV(k); }, [k](int v) { TunV(k) = v; Kick(); }, f);
+            IT.back().smask = 1 << step;
+        };
+        auto pct = [](int v) { return F(L"%d%%", v); };
+        auto sg = [](int v) { return v == 0 ? std::wstring(L"0") : SignedF(v); };
+        auto gam = [](int v) { return v == 100 ? std::wstring(L"Neutral") : (v > 100 ? L"Brighter +" + std::to_wstring(v - 100) : L"Deeper " + std::to_wstring(v - 100)); };
+        // step 0: start
+        BT(PT, TIX, TCY + TCH - 112, TIW, 40, L"AUTO TUNE FOR THIS SCREEN", []() { TunAuto(); gTunStep = 8; gTunStepT = 0.f; Kick(); }, 1); IT.back().smask = 1 << 0;
+        // step 1: the monitor's own controls
+        static const wchar_t* dn[8] = { L"Monitor brightness", L"Monitor contrast", L"Red gain", L"Green gain", L"Blue gain", L"Red black level", L"Green black level", L"Blue black level" };
+        for (int k = 0; k < 8; k++) {
+            SL(PT, TIX, y0 + k * sp, TIW, dn[k], 0, 100, -1, false,
+               [k]() { return gDdc[TunM()].want[k]; }, [k](int v) { DdcSet(TunM(), k, v); Kick(); }, [](int v) { return F(L"%d", v); });
+            IT.back().def = INT_MIN; IT.back().smask = 1 << 1;
+            IT.back().shown = [k]() { return gDdc[TunM()].st == 2 && gDdc[TunM()].sup[k]; };
+        }
+        // step 2: blacks
+        tsl(2, y0, L"Black level", TU_BLKALL, sg);
+        tsl(2, y0 + sp, L"Shadow detail", TU_SHADOW, sg);
+        tsl(2, y0 + sp * 2 + 14, L"Red black", TU_BLK + 0, sg);
+        tsl(2, y0 + sp * 3 + 14, L"Green black", TU_BLK + 1, sg);
+        tsl(2, y0 + sp * 4 + 14, L"Blue black", TU_BLK + 2, sg);
+        // step 3: whites
+        tsl(3, y0, L"White level", TU_WHTALL, pct);
+        tsl(3, y0 + sp, L"Highlight roll-off", TU_HIGH, pct);
+        tsl(3, y0 + sp * 2 + 14, L"Red white", TU_WHT + 0, pct);
+        tsl(3, y0 + sp * 3 + 14, L"Green white", TU_WHT + 1, pct);
+        tsl(3, y0 + sp * 4 + 14, L"Blue white", TU_WHT + 2, pct);
+        // step 4: gamma
+        tsl(4, y0, L"Gamma", TU_GAMALL, gam);
+        tsl(4, y0 + sp + 14, L"Red gamma", TU_GAM + 0, gam);
+        tsl(4, y0 + sp * 2 + 14, L"Green gamma", TU_GAM + 1, gam);
+        tsl(4, y0 + sp * 3 + 14, L"Blue gamma", TU_GAM + 2, gam);
+        // step 5: gray balance at five levels
+        {
+            static const wchar_t* ln[6] = { L"ALL", L"10%", L"30%", L"50%", L"70%", L"90%" };
+            float bw = (TIW - 25) / 6.f;
+            for (int k = 0; k < 6; k++) {
+                BT(PT, TIX + k * (bw + 5), y0, bw, 30, ln[k], [k]() { gTunLvl = k; Kick(); }, 2);
+                IT.back().get = [k]() { return gTunLvl == k ? 1 : 0; }; IT.back().smask = 1 << 5;
+            }
+            Item it = MK(T_TUNPAD, PT, TIX + (TIW - 236) / 2, y0 + 46, 236, 236); it.smask = 1 << 5; IT.push_back(it);
+        }
+        // step 6: every color
+        {
+            static const wchar_t* cn[6] = { L"RED", L"YLW", L"GRN", L"CYN", L"BLU", L"MAG" };
+            float bw = (TIW - 25) / 6.f;
+            for (int k = 0; k < 6; k++) {
+                BT(PT, TIX + k * (bw + 5), y0, bw, 30, cn[k], [k]() { gTunCol = k; Kick(); }, 2);
+                IT.back().get = [k]() { return gTunCol == k ? 1 : 0; }; IT.back().smask = 1 << 6;
+            }
+            static const wchar_t* pn[3] = { L"Hue", L"Richness", L"Brightness" };
+            for (int q = 0; q < 3; q++) {
+                SL(PT, TIX, y0 + 44 + q * sp, TIW, pn[q], -100, 100, 0, false,
+                   [q]() { return TunV(TU_COL + gTunCol * 3 + q); }, [q](int v) { TunV(TU_COL + gTunCol * 3 + q) = v; Kick(); },
+                   [q](int v) {
+                       if (v == 0) return std::wstring(L"Neutral");
+                       if (q == 0) { static const wchar_t* tw[6][2] = { { L"to magenta", L"to orange" }, { L"to orange", L"to green" }, { L"to yellow", L"to cyan" },
+                                                                        { L"to green", L"to blue" }, { L"to cyan", L"to purple" }, { L"to purple", L"to red" } };
+                                     return std::wstring(tw[gTunCol][v > 0 ? 1 : 0]) + L" " + std::to_wstring(abs(v)); }
+                       return SignedF(v); });
+                IT.back().smask = 1 << 6;
+            }
+            tsl(6, y0 + 44 + sp * 3 + 16, L"Overall richness", TU_SAT, pct);
+            tsl(6, y0 + 44 + sp * 4 + 16, L"Tame wide-gamut colors", TU_GAMUT, [](int v) { return v == 0 ? std::wstring(L"Off") : F(L"%d%%", v); });
+            IT.back().shown = []() { return MonEdid(TunM()).ok; };
+        }
+        // step 7: taste test
+        BT(PT, TIX, y0 + 44, (TIW - 12) / 2, 84, L"A", []() { AbShow(0); }, 2); IT.back().get = []() { return gAbShow == 0 ? 1 : 0; };
+        IT.back().smask = 1 << 7; IT.back().shown = []() { return !gAbDone; };
+        BT(PT, TIX + (TIW - 12) / 2 + 12, y0 + 44, (TIW - 12) / 2, 84, L"B", []() { AbShow(1); }, 2); IT.back().get = []() { return gAbShow == 1 ? 1 : 0; };
+        IT.back().smask = 1 << 7; IT.back().shown = []() { return !gAbDone; };
+        BT(PT, TIX, y0 + 142, TIW, 36, L"KEEP THIS ONE", []() { AbKeep(); }, 1);
+        IT.back().smask = 1 << 7; IT.back().shown = []() { return !gAbDone && gAbShow >= 0; };
+        BT(PT, TIX, y0 + 190, TIW, 30, L"SKIP THIS ROUND", []() { gAbShow = -1; AbApply(gAbCenter); if (gAbDim < 2) AbBegin(gAbDim + 1); else gAbDone = true; Kick(); });
+        IT.back().smask = 1 << 7; IT.back().shown = []() { return !gAbDone; };
+        // step 8: done
+        TG(PT, TIX, y0, TIW, L"Best colors on\nUnder every profile on this screen", false, []() { return gTuneOn ? 1 : 0; }, [](int v) { gTuneOn = v != 0; Kick(); });
+        IT.back().r.h = 40; IT.back().smask = 1 << 8;
+        TG(PT, TIX, y0 + 54, TIW, L"Show before\nSee your screen without tuning", false, []() { return gTunBefore ? 1 : 0; }, [](int v) { gTunBefore = v != 0; Kick(); });
+        IT.back().r.h = 40; IT.back().smask = 1 << 8;
+        BT(PT, TIX, y0 + 116, TIW, 32, L"RUN AUTO TUNE AGAIN", []() { TunAuto(); }); IT.back().smask = 1 << 8;
+        // footer
+        float fy = TCY + TCH - 52, fw = (TIW - 16) / 3;
+        BT(PT, TIX, fy, fw, 32, L"CANCEL", []() { CloseTuner(false); }); IT.back().smask = 1 << 0;
+        BT(PT, TIX, fy, fw, 32, L"BACK", []() { TunGo(-1); }); IT.back().smask = 0x1FE;
+        BT(PT, TIX + fw + 8, fy, fw, 32, L"RESET", []() { TunResetStep(); }); IT.back().smask = 0x1FE;
+        BT(PT, TIX + (fw + 8) * 2, fy, fw, 32, L"GUIDED", []() { TunGo(1); }, 1); IT.back().smask = 1 << 0;
+        BT(PT, TIX + (fw + 8) * 2, fy, fw, 32, L"NEXT", []() { TunGo(1); }, 1); IT.back().smask = 0x0FE;
+        BT(PT, TIX + (fw + 8) * 2, fy, fw, 32, L"SAVE", []() { CloseTuner(true); }, 1); IT.back().smask = 1 << 8;
     }
     // ---------- share panel
     BT(PG_SHARE, SHX + 30, SHY + 196, 150, 32, L"COPY CODE", CopyCode, 1);
@@ -3664,6 +4104,7 @@ static void DrawItem(Item& it, int idx) {
           FillRR(qx, qy, qs, qs, 4, XCol((int)c, gA)); StrokeRR(qx, qy, qs, qs, 4, Cc(255, 255, 255, 0.4f)); }
         break;
     }
+    case T_TUNPAD: DrawTunPad(it, hv); break;
     case T_BGTILE: BgTile(it.arg, r.x, r.y, r.w, r.h, hv, gLiqBg == it.arg && (it.arg != 0 || gBgKind != 0)); break;
     case T_XPREV: break;                                             // drawn by the card; this item only takes input
     case T_XSW: {
@@ -4098,6 +4539,253 @@ static void FloatCard(RF r, float e, float rad) {
     FillRR(r.x + 1, r.y + 1, r.w - 2, 44, rad, Cc(255, 255, 255, 0.025f));
     StrokeRR(r.x, r.y, r.w, r.h, rad, Cc(255, 255, 255, 0.13f));
 }
+// ---- best colors tuner: test patterns and overlay
+static ID2D1BitmapBrush* gTunStripe[4] = {}; static void* gTunStripeOwner = nullptr; static float gTunStripeS = 0.f;
+static ID2D1Brush* TunStripes(int ch) {                                // 1-pixel alternating lines in real device pixels (gamma test)
+    if (gTunStripeOwner != (void*)C->rt || gTunStripeS != gS) {
+        for (auto& b : gTunStripe) SafeRelease(b);
+        gTunStripeOwner = C->rt; gTunStripeS = gS;
+        for (int c = 0; c < 4; c++) {
+            UINT32 on = c == 0 ? 0xFFFFFFFFu : (c == 1 ? 0xFFFF0000u : (c == 2 ? 0xFF00FF00u : 0xFF0000FFu)), px[2] = { on, 0xFF000000u };
+            ID2D1Bitmap* bm = nullptr;
+            if (SUCCEEDED(C->rt->CreateBitmap(D2D1::SizeU(1, 2), px, 4, D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f * gS, 96.f * gS), &bm))) {
+                C->rt->CreateBitmapBrush(bm, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR), &gTunStripe[c]);
+                bm->Release();
+            }
+        }
+    }
+    return gTunStripe[ch];
+}
+static void TunFill(float x, float y, float w, float h, float r, float g, float b) { C->rt->FillRectangle(Rc(x, y, w, h), B(D2D1::ColorF(r, g, b, 1.f))); }
+static void TunFillU(float x, float y, float w, float h, unsigned c) { TunFill(x, y, w, h, ((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f); }
+static void TunLabel(const std::wstring& t, float x, float y, float w, float v) { Txt(t, x, y, w, 14, 9.5f, 1, D2D1::ColorF(v, v, v, 1.f), 1); }
+// A natural-looking test scene: hue/richness field, gray ramp and the "memory colours" eyes judge best.
+static void TunScene(float x, float y, float w, float h) {
+    TunFill(x, y, w, h, 0.07f, 0.07f, 0.07f);
+    float fh = h * 0.42f; int nx = 60, ny = 8;
+    for (int i = 0; i < nx; i++) for (int j = 0; j < ny; j++) {
+        unsigned c = HsvToRgb(i * 360.f / nx, 1.f - j / (float)ny, 1.f - 0.25f * j / ny);
+        TunFillU(x + i * w / nx, y + j * fh / ny, w / nx + 0.6f, fh / ny + 0.6f, c);
+    }
+    float gy = y + fh + 10, gh = h * 0.12f; int ng = 32;
+    for (int i = 0; i < ng; i++) { float v = i / (float)(ng - 1); TunFill(x + i * w / ng, gy, w / ng + 0.6f, gh * 0.55f, v, v, v); }
+    for (int i = 0; i < 256; i++) { float v = i / 255.f; TunFill(x + i * w / 256.f, gy + gh * 0.55f, w / 256.f + 0.6f, gh * 0.45f, v, v, v); }
+    float my = gy + gh + 14, mh = h - (my - y) - 26;
+    static const unsigned mc[10] = { 0xF6D3B8u, 0xE7B08Au, 0xC68642u, 0x8D5524u, 0x6CA6D9u, 0x3F7F3Au, 0x8BB63Eu, 0xF2A23Au, 0xC0392Bu, 0x1E5F8Cu };
+    static const wchar_t* mn[10] = { L"SKIN", L"SKIN", L"SKIN", L"SKIN", L"SKY", L"FOLIAGE", L"GRASS", L"ORANGE", L"BRICK", L"OCEAN" };
+    float cw = w / 10.f;
+    for (int i = 0; i < 10; i++) { TunFillU(x + i * cw + 3, my, cw - 6, mh, mc[i]); TunLabel(mn[i], x + i * cw, my + mh + 6, cw, 0.5f); }
+}
+static void TunPattern(int step, float x, float y, float w, float h) {
+    C->rt->PushAxisAlignedClip(Rc(x, y, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
+    switch (step) {
+    case 0: case 7: case 8: TunScene(x, y, w, h); break;
+    case 1: {                                                          // gray steps + primaries for the monitor's own controls
+        TunFill(x, y, w, h, 0.f, 0.f, 0.f);
+        int n = 11; float bw = w / n;
+        for (int i = 0; i < n; i++) { float v = i / 10.f; TunFill(x + i * bw, y, bw + 0.6f, h * 0.45f, v, v, v); TunLabel(std::to_wstring(i * 10) + L"%", x + i * bw, y + h * 0.45f + 6, bw, 0.55f); }
+        static const float bars[6][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 1, 0 }, { 0, 1, 1 }, { 1, 0, 1 } };
+        float by = y + h * 0.55f, bh = h * 0.2f;
+        for (int i = 0; i < 6; i++) TunFill(x + i * w / 6, by, w / 6 + 0.6f, bh, bars[i][0], bars[i][1], bars[i][2]);
+        int m = 20; float sw = w / m;                                   // near-white and near-black steps to check contrast and brightness
+        for (int i = 0; i < m; i++) { float v = (235 + i) / 255.f; TunFill(x + i * sw, by + bh + 12, sw + 0.6f, h * 0.09f, v, v, v); }
+        for (int i = 0; i < m; i++) { float v = i / 255.f; TunFill(x + i * sw, by + bh + 12 + h * 0.09f, sw + 0.6f, h * 0.09f, v, v, v); }
+        break;
+    }
+    case 2: {                                                          // blacks
+        TunFill(x, y, w, h, 0.f, 0.f, 0.f);
+        static const int lv[10] = { 2, 4, 6, 8, 10, 13, 16, 20, 25, 30 };
+        float bw = w / 12.f, sy = y + h * 0.12f, sh = h * 0.4f;
+        for (int i = 0; i < 10; i++) { float v = lv[i] / 255.f; TunFill(x + bw * (1 + i) + 6, sy, bw - 12, sh, v, v, v); TunLabel(std::to_wstring(i + 1), x + bw * (1 + i), sy + sh + 8, bw, 0.32f); }
+        for (int c = 0; c < 3; c++) for (int i = 0; i < 4; i++) {
+            float v = (3 + i * 3) / 255.f, col[3] = { 0, 0, 0 }; col[c] = v;
+            float cx = x + w * (0.12f + c * 0.27f) + i * (w * 0.06f), cy = y + h * 0.7f;
+            TunFill(cx, cy, w * 0.05f, h * 0.18f, col[0], col[1], col[2]);
+        }
+        break;
+    }
+    case 3: {                                                          // whites
+        TunFill(x, y, w, h, 1.f, 1.f, 1.f);
+        static const int lv[10] = { 254, 252, 250, 248, 246, 244, 241, 238, 234, 230 };
+        float bw = w / 12.f, sy = y + h * 0.12f, sh = h * 0.4f;
+        for (int i = 0; i < 10; i++) { float v = lv[i] / 255.f; TunFill(x + bw * (1 + i) + 6, sy, bw - 12, sh, v, v, v); TunLabel(std::to_wstring(i + 1), x + bw * (1 + i), sy + sh + 8, bw, 0.7f); }
+        for (int c = 0; c < 3; c++) for (int i = 0; i < 4; i++) {
+            float v = (252 - i * 4) / 255.f, col[3] = { 1, 1, 1 }; col[c] = v;
+            float cx = x + w * (0.12f + c * 0.27f) + i * (w * 0.06f), cy = y + h * 0.7f;
+            TunFill(cx, cy, w * 0.05f, h * 0.18f, col[0], col[1], col[2]);
+        }
+        break;
+    }
+    case 4: {                                                          // gamma: striped frame vs solid middle
+        TunFill(x, y, w, h, 0.f, 0.f, 0.f);
+        float mid = powf(0.5f, 1.f / 2.2f);
+        static const wchar_t* gn[4] = { L"ALL", L"RED", L"GREEN", L"BLUE" };
+        for (int c = 0; c < 4; c++) {
+            float bx = x + (c % 2) * w / 2 + 10, byy = y + (c / 2) * h / 2 + 10, bw = w / 2 - 20, bh = h / 2 - 34;
+            C->rt->FillRectangle(Rc(bx, byy, bw, bh), TunStripes(c));
+            float pr = c == 0 ? mid : (c == 1 ? mid : 0.f), pg = c == 0 ? mid : (c == 2 ? mid : 0.f), pb = c == 0 ? mid : (c == 3 ? mid : 0.f);
+            TunFill(bx + bw * 0.3f, byy + bh * 0.3f, bw * 0.4f, bh * 0.4f, pr, pg, pb);
+            TunLabel(gn[c], bx, byy + bh + 6, bw, 0.5f);
+        }
+        break;
+    }
+    case 5: {                                                          // gray balance bands
+        TunFill(x, y, w, h, 0.f, 0.f, 0.f);
+        static const float lv[5] = { 0.1f, 0.3f, 0.5f, 0.7f, 0.9f };
+        float bh = (h - 70) / 5.f;
+        for (int i = 0; i < 5; i++) {
+            float v = powf(lv[i], 1.f / 2.2f);
+            TunFill(x, y + i * bh, w, bh - 4, v, v, v);
+            bool sel = gTunLvl == i + 1 || gTunLvl == 0;
+            Txt(F(L"%d%%", (int)(lv[i] * 100)), x + 14, y + i * bh + bh / 2 - 9, 80, 18, 11, 1, D2D1::ColorF(v > 0.5f ? 0.f : 1.f, v > 0.5f ? 0.f : 1.f, v > 0.5f ? 0.f : 1.f, sel ? 0.9f : 0.35f));
+            if (gTunLvl == i + 1) C->rt->DrawRectangle(Rc(x + 2, y + i * bh + 2, w - 4, bh - 8), B(D2D1::ColorF(1.f, 0.f, 0.5f, 0.9f)), 3.f);
+        }
+        for (int i = 0; i < 256; i++) { float v = i / 255.f; TunFill(x + i * w / 256.f, y + h - 60, w / 256.f + 0.6f, 60, v, v, v); }
+        break;
+    }
+    case 6: {                                                          // every colour: ramps from gray to full, plus memory colours
+        TunFill(x, y, w, h, 0.06f, 0.06f, 0.06f);
+        static const float base[6][3] = { { 1, 0, 0 }, { 1, 1, 0 }, { 0, 1, 0 }, { 0, 1, 1 }, { 0, 0, 1 }, { 1, 0, 1 } };
+        float rh = (h * 0.62f) / 6.f; int n = 24;
+        for (int k = 0; k < 6; k++) {
+            float ry = y + k * rh;
+            for (int i = 0; i < n; i++) {
+                float t = i / (float)(n - 1), g = 0.5f;
+                TunFill(x + i * w / n, ry, w / n + 0.6f, rh - 4, g + (base[k][0] - g) * t, g + (base[k][1] - g) * t, g + (base[k][2] - g) * t);
+            }
+            if (k == gTunCol) C->rt->DrawRectangle(Rc(x + 2, ry + 1, w - 4, rh - 6), B(D2D1::ColorF(1, 1, 1, 0.95f)), 2.5f);
+        }
+        float my = y + h * 0.66f, mh = h * 0.27f;
+        static const unsigned mc[8] = { 0xF6D3B8u, 0xE7B08Au, 0xC68642u, 0x8D5524u, 0x6CA6D9u, 0x3F7F3Au, 0x8BB63Eu, 0xF2A23Au };
+        static const wchar_t* mn[8] = { L"SKIN", L"SKIN", L"SKIN", L"SKIN", L"SKY", L"FOLIAGE", L"GRASS", L"SUNSET" };
+        for (int i = 0; i < 8; i++) { TunFillU(x + i * w / 8 + 3, my, w / 8 - 6, mh, mc[i]); TunLabel(mn[i], x + i * w / 8, my + mh + 6, w / 8, 0.5f); }
+        break;
+    }
+    }
+    C->rt->PopAxisAlignedClip();
+}
+static void DrawTunPad(const Item& it, float hv) {
+    const RF& r = it.r;
+    float cx = r.x + r.w / 2, cy = r.y + r.h / 2, R = r.w / 2;
+    int n = 26;
+    for (int j = 0; j < n; j++) for (int i = 0; i < n; i++) {
+        float u = (i + 0.5f) / n * 2.f - 1.f, v = -((j + 0.5f) / n * 2.f - 1.f);
+        if (u * u + v * v > 1.f) continue;
+        float d[3]; TunUV(u, v, d);
+        float base = gTunLvl == 0 ? 0.62f : powf(0.1f + 0.2f * (gTunLvl - 1), 1.f / 2.2f);
+        C->rt->FillRectangle(Rc(r.x + i * r.w / n, r.y + j * r.h / n, r.w / n + 0.6f, r.h / n + 0.6f),
+                             B(D2D1::ColorF(Clamp01(base + d[0] * 0.55f), Clamp01(base + d[1] * 0.55f), Clamp01(base + d[2] * 0.55f), gA)));
+    }
+    C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), B(Cc(255, 255, 255, 0.3f + 0.3f * hv)), 1.5f);
+    FillRR(cx - R, cy - 0.5f, 2 * R, 1, 0, Cc(255, 255, 255, 0.18f)); FillRR(cx - 0.5f, cy - R, 1, 2 * R, 0, Cc(255, 255, 255, 0.18f));
+    Txt(L"WARMER", cx + R - 60, cy + 4, 60, 12, 8, 1, Cc(255, 255, 255, 0.6f), 2); Txt(L"COOLER", cx - R, cy + 4, 60, 12, 8, 1, Cc(255, 255, 255, 0.6f));
+    Txt(L"PINK", cx - 30, cy - R + 6, 60, 12, 8, 1, Cc(255, 255, 255, 0.6f), 1); Txt(L"GREEN", cx - 30, cy + R - 18, 60, 12, 8, 1, Cc(255, 255, 255, 0.6f), 1);
+    int k = TunPadIdx();
+    float px = cx + TunV(k) / 100.f * R, py = cy - TunV(k + 1) / 100.f * R;
+    GlowCircle(px, py, 9, 0.9f);
+    C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), 9.f, 9.f), B(Cc(0, 0, 0, 0.7f)), 3.f);
+    C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), 9.f, 9.f), B(Cc(255, 255, 255)), 1.6f);
+    Txt(F(L"%+d", TunV(k)) + L"  /  " + F(L"%+d", TunV(k + 1)), r.x, r.y + r.h + 8, r.w, 14, 10, 0, Cc(130, 130, 130), 1);
+}
+static void DrawTunerOverlay() {
+    if (gTunSp.x <= 0.003f && !gTun) return;
+    float e = Clamp01(gTunSp.x);
+    FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0.02f, 0.02f, 0.02f, e));
+    float sA = gA; gA = e;
+    static const wchar_t* SN[TUN_STEPS] = { L"START", L"MONITOR", L"BLACKS", L"WHITES", L"GAMMA", L"GRAYS", L"COLORS", L"TASTE", L"DONE" };
+    Txt(L"Best colors", 28, 18, 400, 40, 26, 2, Cc(255, 255, 255));
+    int m = TunM();
+    Tracked(MON.empty() ? std::wstring(L"") : (L"TUNING  \u00B7  " + MON[m].name), 30, 60, 10.5f, 1, Cc(125, 125, 125), 2.2f);
+    {   // progress nodes
+        float x0 = W - 560, x1 = W - 40, y = 38;
+        FillRR(x0, y - 1, x1 - x0, 2, 1, Cc(45, 45, 45));
+        FillRR(x0, y - 1, (x1 - x0) * Clamp01(gTunStep / (float)(TUN_STEPS - 1)), 2, 1, Cc(255, 255, 255));
+        for (int i = 0; i < TUN_STEPS; i++) {
+            float cx = x0 + (x1 - x0) * i / (TUN_STEPS - 1); bool done = i <= gTunStep;
+            if (i == gTunStep) GlowCircle(cx, y, 6, 0.8f);
+            Circle(cx, y, i == gTunStep ? 6.f : 4.5f, done ? Cc(255, 255, 255) : Cc(60, 60, 60));
+            Tracked(SN[i], cx - TextW(SN[i], 8, 1, 1.2f) / 2, y + 12, 8, 1, done ? Cc(170, 170, 170) : Cc(80, 80, 80), 1.2f);
+        }
+    }
+    float te = gAnim ? Ease(gTunStepT / 0.35f) : 1.f;
+    {   // the test pattern, full strength (it's what you judge)
+        float sa2 = gA; gA = 1.f;
+        C->rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), e * (0.4f + 0.6f * te)), nullptr);
+        TunPattern(gTunStep, TUX, TUY, TUW, TUH);
+        C->rt->PopLayer();
+        gA = sa2;
+        StrokeRR(TUX - 1, TUY - 1, TUW + 2, TUH + 2, 4, Cc(255, 255, 255, 0.12f));
+    }
+    {   // floating control card
+        XF fl(D2D1::Matrix3x2F::Translation((1.f - te) * 18.f, 0));
+        RF cr = { TCX, TCY, TCW, TCH };
+        FloatCard(cr, e, 18);
+        gA = e * te;
+        static const wchar_t* TT[TUN_STEPS] = { L"Make this screen its best", L"Your monitor's own controls", L"Deep blacks, no lost shadows", L"Bright whites, no lost detail",
+                                               L"Midtones that look right", L"Perfectly neutral grays", L"Every color, one by one", L"Pick what you like", L"Tuned" };
+        static const wchar_t* HELP[TUN_STEPS] = {
+            L"One click uses what your monitor reports about itself. Guided tuning walks you through every part of the picture by eye. Profiles pause while this is open.",
+            L"These change the monitor itself over the cable (DDC/CI), which is cleaner than software for big changes. Raise contrast until the top white steps still look separate.",
+            L"Set Black level so square 2 is barely visible and square 1 is gone. Then make the red, green and blue squares equally faint with their sliders.",
+            L"Lower White level or add roll-off until every near-white square looks separate. Then even out the red, green and blue squares.",
+            L"Lean back or squint. Slide each gamma until the solid middle melts into the striped frame around it.",
+            L"Pick a level, then drag the dot away from any tint you see in that gray band until it looks perfectly neutral.",
+            L"Pick a color, then set its hue, richness and brightness. Skin, sky and grass should look natural, not cartoonish.",
+            L"Three quick rounds each for richness, warmth and contrast. Tap A and B to compare the scene, then keep the one you like.",
+            L"Best Colors now sits under every profile on this screen. Flip Show before to compare." };
+        Txt(TT[gTunStep], TIX, TCY + 18, TIW, 26, 16, 2, Cc(255, 255, 255));
+        TxtWrap(HELP[gTunStep], TIX, TCY + 50, TIW, 80, 11, Cc(140, 140, 140));
+        FillRR(TIX, TCY + 120, TIW, 1, 0, Cc(255, 255, 255, 0.07f));
+        if (gTunStep == 0) {
+            const EdidI& ed = MonEdid(m);
+            std::wstring L1 = MON.empty() ? L"" : MON[m].name + L"  \u00B7  " + std::to_wstring(MON[m].rc.right - MON[m].rc.left) + L"x" + std::to_wstring(MON[m].rc.bottom - MON[m].rc.top) + L"  \u00B7  " + std::to_wstring(MON[m].hz) + L" Hz";
+            std::wstring L2 = !ed.ok ? std::wstring(L"Not reported") : (ed.area > 1.12f ? L"Wide, about " + std::to_wstring((int)lroundf(ed.area * 100)) + L"% of standard" :
+                              (ed.area < 0.88f ? L"Limited, about " + std::to_wstring((int)lroundf(ed.area * 100)) + L"% of standard" : std::wstring(L"Standard (sRGB-like)")));
+            std::wstring L3 = ed.gamOk ? F(L"%d", (int)lroundf(ed.gamma * 10)).insert(1, L".") : std::wstring(L"Not reported");
+            bool hdr = ((gHdrMask >> m) & 1) != 0;
+            LONG st = gDdc[m].st;
+            std::wstring L4 = st == 2 ? L"Available" : (st == 3 ? L"Not available on this screen" : L"Checking...");
+            const wchar_t* lab[5] = { L"SCREEN", L"COLOR RANGE", L"REPORTED GAMMA", L"HDR", L"MONITOR CONTROLS" };
+            std::wstring val[5] = { L1, L2, L3, hdr ? L"On: gamma steps are skipped by Windows" : L"Off", L4 };
+            for (int i = 0; i < 5; i++) {
+                Tracked(lab[i], TIX, TCY + 140 + i * 50, 8.5f, 1, Cc(110, 110, 110), 1.6f);
+                Txt(val[i], TIX, TCY + 154 + i * 50, TIW, 20, 12.5f, 1, Cc(230, 230, 230));
+            }
+        }
+        if (gTunStep == 1 && gDdc[m].st != 2)
+            TxtWrap(gDdc[m].st == 1 || gDdc[m].st == 0 ? L"Asking the monitor..." : L"This monitor doesn't accept commands over the cable (common on laptops, TVs and some docks). Turn on DDC/CI in the monitor's own menu if it has it, or skip this step: the next steps do everything in software.",
+                    TIX, TCY + 140, TIW, 120, 12, Cc(210, 210, 210));
+        if (gTunStep == 1 && gDdc[m].st == 2)
+            TxtWrap(L"If red, green and blue don't change, set the monitor's color mode to User or Custom in its menu.", TIX, TCY + TCH - 104, TIW, 40, 10, Cc(110, 110, 110));
+        if (gTunStep == 2 || gTunStep == 3) Tracked(L"PER COLOR", TIX, 222 + 96 - 2, 8.5f, 1, Cc(110, 110, 110), 1.6f);
+        if (gTunStep == 4) Tracked(L"PER COLOR", TIX, 222 + 48 - 2, 8.5f, 1, Cc(110, 110, 110), 1.6f);
+        if (gTunStep == 7) {
+            static const wchar_t* dn[3] = { L"RICHNESS", L"WARMTH", L"CONTRAST" };
+            std::wstring s = gAbDone ? std::wstring(L"ALL ROUNDS DONE") : std::wstring(dn[gAbDim]) + L"  \u00B7  ROUND " + std::to_wstring(gAbRound + 1) + L" OF 3";
+            Tracked(s, TIX, TCY + 140, 10, 1, Cc(200, 200, 200), 1.8f);
+            for (int d = 0; d < 3; d++) for (int r = 0; r < 3; r++) {
+                bool done = gAbDone || d < gAbDim || (d == gAbDim && r < gAbRound);
+                Circle(TIX + 6 + (d * 3 + r) * 16.f + d * 10, TCY + 166, 4, done ? Cc(255, 255, 255) : Cc(60, 60, 60));
+            }
+            if (gAbDone) TxtWrap(L"Your picks are in. Press Next to review and save.", TIX, TCY + 190, TIW, 40, 12, Cc(210, 210, 210));
+            else if (gAbShow < 0) TxtWrap(L"Tap A or B to see each on the scene.", TIX, TCY + 360, TIW, 40, 11, Cc(130, 130, 130));
+        }
+        if (gTunStep == 8) {
+            const int* t = gTune[m];
+            int changed = 0; for (int k = 0; k < NTU; k++) if (t[k] != TUDEF[k]) changed++;
+            TxtWrap(changed ? L"Adjusted " + std::to_wstring(changed) + L" settings for this screen. Saving keeps them; Cancel on the first step throws them away." : std::wstring(L"Nothing changed yet."),
+                    TIX, TCY + 300, TIW, 60, 11, Cc(140, 140, 140));
+        }
+        for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_TUN && TunItemOn(IT[i]) && ItemVisible(IT[i])) DrawItem(IT[i], i);
+        if (gTunStep == 6) {                                           // colour strips on the colour chips
+            static const unsigned cc[6] = { 0xFF3B30u, 0xFFD60Au, 0x34C759u, 0x32D3E0u, 0x0A84FFu, 0xD040E0u };
+            float bw = (TIW - 25) / 6.f;
+            for (int k = 0; k < 6; k++) FillRR(TIX + k * (bw + 5) + 6, 222 + 24, bw - 12, 3, 1.5f, Cc((cc[k] >> 16) & 255, (cc[k] >> 8) & 255, cc[k] & 255));
+        }
+        DrawNumEdit();
+    }
+    gA = sA;
+}
 static void DrawPopups() {
     float e = std::max(gPartT, gColT);
     if (e <= 0.003f) return;
@@ -4288,6 +4976,7 @@ static void RenderMain() {
         DrawNote(W, H - PRV);
         DrawShareOverlay();
         DrawWizardOverlay();
+        DrawTunerOverlay();
         DrawResConfirm();
         if (!gSettings) DrawPopups();
         if (!gSettings && !gWiz) DrawNumEdit();
@@ -4350,7 +5039,7 @@ static void TargetState(float* tg, float* tm, float* tnv, float& tmag) {
     for (int i = 0; i < NM; i++) tm[i] = (float)MDEF[i];
     for (int d = 0; d < 4; d++) tnv[d] = d < (int)NV.size() ? (float)NV[d].orig : 0.f;
     tmag = 0.f;
-    if (!gEnabled || gCompare || gCompareHold || gWiz) return;          // wizard compares the bare screens
+    if (!gEnabled || gCompare || gCompareHold || gWiz || gTun) return;          // wizard compares the bare screens
     Profile src = P[cur];
     if (gPreviewLook >= 0 && gPreviewLook < NLOOKS) ApplyLookTo(src, LOOKS[gPreviewLook]);
     float k = gIntensity / 100.f;
@@ -4383,6 +5072,15 @@ static bool UpdateLive(float dt) {
     s.mask = gMonMask;
     for (int i = 0; i < MAXMON; i++) for (int k = 0; k < NCAL; k++) s.cal[i][k] = (float)gCal[i][k];
     s.calOn = gCalOn ? 1 : 0;
+    for (int i = 0; i < MAXMON; i++) for (int k = 0; k < NTU; k++) s.tune[i][k] = (float)gTune[i][k];
+    s.tuneOn = (gTuneOn && (gEnabled || gTun) && !gTunBefore && !gCompare && !gCompareHold) ? 1 : 0;
+    {   // the colour part covers every screen: use the screen being tuned, otherwise the main one
+        int mm = 0; for (int i = 0; i < (int)MON.size() && i < MAXMON; i++) if (MON[i].primary) mm = i;
+        if (gTun) mm = TunM();
+        float M[3][3]; bool any = TuneMat(s.tune[mm], mm, M);
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) s.tm[r * 3 + c] = M[r][c];
+        s.tmOn = s.tuneOn && any && gMagOk ? 1 : 0;
+    }
     PostState(s, false);
     if (moving) gWDirty = true;
     return moving;
@@ -4407,6 +5105,8 @@ static bool Eligible(const Item& it) {
     if (gColPop || gPartPop) return false;
     if (gResConfirm) return it.page == PG_RESC;
     if (it.page == PG_RESC) return false;
+    if (gTun) return it.page == PG_TUN && TunItemOn(it) && gTunSp.x > 0.5f;
+    if (it.page == PG_TUN) return false;
     if (gWiz) {
         if (it.page != PG_WIZ || !WizItemOn(it)) return false;
         if (it.t == T_SLIDER && (gWizTgt < 0 || (gWizTgt == gWizRef && MON.size() > 1))) return false;
@@ -4509,6 +5209,13 @@ static void Update(float dt) {
     busy |= gWizSp.Step(gWiz ? 1.f : 0.f, dt, 230.f, 24.f);
     busy |= gWizProg.Step((float)gWizStep, dt, 160.f, 20.f);
     if (gAnim) { gWizStepT += dt; if (gWizStepT < 0.5f) busy = true; } else gWizStepT = 10.f;
+    busy |= gTunSp.Step(gTun ? 1.f : 0.f, dt, 230.f, 24.f);
+    if (gAnim) { gTunStepT += dt; if (gTunStepT < 0.5f) busy = true; } else gTunStepT = 10.f;
+    if (gTun) {                                                        // the tuner follows whichever screen the window is on
+        int wm = TunWinMon();
+        if (wm != gTunMon) { gTunMon = wm; DdcRead(wm); gAbDone = false; AbBegin(0); }
+        if (gDdc[TunM()].st == 1) busy = true;
+    }
     if (gNoteTarget == 1 && GetTickCount() > gNoteUntil) gNoteTarget = 0;
     busy |= Approach(gNoteT, (float)gNoteTarget, dt, gNoteTarget ? 14.f : 9.f);
     if (gFocus >= 0) { gCaretT += dt; busy = true; }
@@ -4571,6 +5278,8 @@ static void Update(float dt) {
         bool vis = gCompact ? it.page == PG_COMPACT : (it.page == gPage || it.page == PG_GLOBAL || (setVis && it.page >= PG_S0 && it.page <= PG_SC));
         if (it.page == PG_SHARE) vis = gShare || gShareSp.x > 0.003f;
         if (it.page == PG_WIZ) vis = gWiz || gWizSp.x > 0.003f;
+        if (it.page == PG_TUN) vis = gTun || gTunSp.x > 0.003f;
+        if (it.page == PG_S5) vis = setVis;
         if (it.page == PG_RESC) vis = gResConfirm || gResT > 0.003f;
         if (it.page == PG_XPOP || it.page == PG_XPOPC) vis = it.page == (gCompact ? PG_XPOPC : PG_XPOP) && (gPartPop || gPartT > 0.003f);
         if (it.page == PG_CPOP || it.page == PG_CPOPC) vis = it.page == (gCompact ? PG_CPOPC : PG_CPOP) && (gColPop || gColT > 0.003f);
@@ -6502,6 +7211,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Kick(); return 0;
         }
         if (it.t == T_CPICK) { gCPItem = i; gCPDrag = true; CPPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
+        if (it.t == T_TUNPAD) { gTunPadDrag = i; TunPadPick(it, x, y); SetCapture(h); return 0; }
         if (it.t == T_XCOLOR) { gXCDrag = i; XColorPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
         if (it.t == T_XPREV) { gXTest = true; SetCapture(h); Kick(); return 0; }
         if (it.t == T_XGAL) {
@@ -6574,6 +7284,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gDrag >= 0) { SliderFromX(IT[gDrag], x); return 0; }
         if (gXCDrag >= 0 && gXCDrag < (int)IT.size()) { XColorPick(IT[gXCDrag], x, y, false); return 0; }
         if (gCPDrag && gCPItem >= 0 && gCPItem < (int)IT.size()) { CPPick(IT[gCPItem], x, y, false); return 0; }
+        if (gTunPadDrag >= 0 && gTunPadDrag < (int)IT.size()) { TunPadPick(IT[gTunPadDrag], x, y); return 0; }
         if (gXGDrag) {
             LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
             float dts = std::max(0.001f, (float)((double)(now.QuadPart - gXGT.QuadPart) / (double)fq.QuadPart));
@@ -6600,6 +7311,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE: gHot = -1; gMX = gMY = -999.f; Kick(); return 0;
     case WM_LBUTTONUP:
+        if (gTunPadDrag >= 0) { gTunPadDrag = -1; ReleaseCapture(); gDown = -1; Kick(); return 0; }
         if (gXCDrag >= 0 || gXTest || gCPDrag) { gXCDrag = -1; gXTest = false; gCPDrag = false; ReleaseCapture(); gDown = -1; Kick(); return 0; }
         if (gXGDrag) {
             gXGDrag = false; ReleaseCapture(); gDown = -1;
@@ -6623,7 +7335,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             gDrag = -1; gCompareHold = false;
             if (gWDrag >= 0 && gWDrag < (int)IT.size()) { Wheel& wh = gWh[IT[gWDrag].arg]; wh.drag = false; wh.tgt = WClamp(IT[gWDrag].arg, roundf(wh.pos)); }
             gWDrag = -1;
-            gXGDrag = false; gXCDrag = -1; gXTest = false; gCPDrag = false;
+            gXGDrag = false; gXCDrag = -1; gXTest = false; gCPDrag = false; gTunPadDrag = -1;
         }
         return 0;
     case WM_SETCURSOR:
@@ -6699,6 +7411,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (vk == VK_RETURN && gColPop) { CPClose(); return 0; }
         if (gResConfirm && (vk == VK_ESCAPE || vk == VK_RETURN)) { if (vk == VK_RETURN) ResKeep(); else ResRevert(); return 0; }
         if (vk == VK_ESCAPE && gWiz) { CloseWizard(false); return 0; }
+        if (vk == VK_ESCAPE && gTun) { CloseTuner(false); return 0; }
         if (vk == VK_ESCAPE && gShare) { CloseShare(); return 0; }
         if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
         if (ctrl && vk == 'Z' && !gShare && !gWiz) { DoUndoRedo(false); return 0; }
