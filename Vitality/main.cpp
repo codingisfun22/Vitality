@@ -707,7 +707,7 @@ static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
 static bool gResStretch = false, gResRaw = false;
 static bool gComp = false, gCompActive = false, gGlass = false, gGlassEdge = true;
-static int gGlassAmt = 60, gGlassBlur = 2, gGlassFrost = 25, gGlassGrain = 20, gGlassPanel = 45, gGlassTint = (int)0x40202030u;   // blur: 0 off, 1 soft, 2 acrylic
+static int gGlassAmt = 60, gGlassBlur = 2, gGlassFrost = 25, gGlassGrain = 20, gGlassPanel = 45, gGlassTint = (int)0x40202030u;   // blur: 0 off, 2 acrylic
 struct DMode { int w, h, hz; };
 static std::vector<DMode> gCustom;                  // your own resolutions (hz 0 = best available)
 static std::wstring gCustW, gCustH, gCustHz;
@@ -812,7 +812,7 @@ static void LoadIni() {
     {
         XhInitPresets();
         gGlass = RI(L"App", L"Glass", 0) != 0; gGlassAmt = std::max(0, std::min(100, RI(L"App", L"GlassAmt", 60)));
-        gGlassBlur = std::max(0, std::min(2, RI(L"App", L"GlassBlurMode", RI(L"App", L"GlassBlur", 1) ? 2 : 0)));
+        gGlassBlur = RI(L"App", L"GlassBlurMode", RI(L"App", L"GlassBlur", 1) ? 2 : 0) > 0 ? 2 : 0;   // off or acrylic
         gGlassFrost = std::max(0, std::min(100, RI(L"App", L"GlassFrost", 25))); gGlassGrain = std::max(0, std::min(100, RI(L"App", L"GlassGrain", 20)));
         gGlassPanel = std::max(0, std::min(100, RI(L"App", L"GlassPanel", 45))); gGlassTint = RI(L"App", L"GlassTint", (int)0x40202030u); gGlassEdge = RI(L"App", L"GlassEdge", 1) != 0;
         gXOn = RI(L"Crosshair", L"On", 0) != 0; gXCursor = RI(L"Crosshair", L"Cursor", 0) != 0; gXAds = RI(L"Crosshair", L"Ads", 0) != 0; gXRec = RI(L"Crosshair", L"Rec", 0) != 0;
@@ -3017,7 +3017,7 @@ static void BuildUI() {
             struct GP { const wchar_t* n; int amt, blur, frost, grain, panel; unsigned tint; };
             static const GP gp[6] = {
                 { L"CLEAR",    88, 0,  0,  0, 70, 0x00000000u }, { L"FROSTED", 70, 2, 45, 30, 50, 0x30FFFFFFu }, { L"SMOKED",  55, 2, 10, 18, 35, 0xB0000000u },
-                { L"ICE",      72, 2, 35, 22, 50, 0x5880D8FFu }, { L"NEON",    66, 1,  6, 12, 45, 0x60FF2BD6u }, { L"MIDNIGHT", 60, 2, 14, 26, 40, 0x803050FFu } };
+                { L"ICE",      72, 2, 35, 22, 50, 0x5880D8FFu }, { L"NEON",    66, 2,  6, 12, 45, 0x60FF2BD6u }, { L"MIDNIGHT", 60, 2, 14, 26, 40, 0x803050FFu } };
             float bw = (cw - 12) / 3;
             for (int k = 0; k < 6; k++) {
                 BT(PG_S4, lx + (k % 3) * (bw + 6), SPY + 184 + (k / 3) * 34.f, bw, 28, gp[k].n, [k]() {
@@ -3031,11 +3031,12 @@ static void BuildUI() {
         SL(PG_S4, lx, SPY + 354, cw, L"Frost", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
         LB(PG_S4, rx, SPY + 114, cw, 18, L"Blur behind the window", 0);
         {
-            static const wchar_t* bn[3] = { L"OFF", L"SOFT BLUR", L"ACRYLIC" };
-            float bw = (cw - 12) / 3;
-            for (int k = 0; k < 3; k++) {
-                BT(PG_S4, rx + k * (bw + 6), SPY + 136, bw, 28, bn[k], [k]() { gGlassBlur = k; ApplyBackdrop(); SaveIni(); Kick(); }, 2);
-                IT.back().get = [k]() { return gGlassBlur == k ? 1 : 0; };
+            static const wchar_t* bn[2] = { L"OFF", L"ACRYLIC" };
+            float bw = (cw - 6) / 2;
+            for (int k = 0; k < 2; k++) {
+                int mode = k ? 2 : 0;
+                BT(PG_S4, rx + k * (bw + 6), SPY + 136, bw, 28, bn[k], [mode]() { gGlassBlur = mode; ApplyBackdrop(); SaveIni(); Kick(); }, 2);
+                IT.back().get = [mode]() { return gGlassBlur == mode ? 1 : 0; };
             }
         }
         SL(PG_S4, rx, SPY + 174, cw, L"Grain", 0, 100, 20, false, []() { return gGlassGrain; }, [](int v) { gGlassGrain = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
@@ -5560,7 +5561,7 @@ static void ApplyBackdrop() {
     typedef BOOL (WINAPI *PFN_SWCA)(HWND, WCAD*);
     PFN_SWCA swca = (PFN_SWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
     if (swca) {
-        ACCENT a = { on ? (gGlassBlur == 1 ? 3 : 4) : 0, 2, 0x01101010u, 0 };   // 3 = blur, 4 = acrylic
+        ACCENT a = { on ? 4 : 0, 2, 0x01101010u, 0 };                 // 4 = acrylic
         WCAD d = { 19, &a, sizeof a };
         if (!swca(hWnd, &d) && on) { a.state = 3; swca(hWnd, &d); }   // older Windows 10: plain blur
     }

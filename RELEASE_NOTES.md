@@ -16,7 +16,7 @@ By **slep** · built with **Claude** by Anthropic
 - **Ctrl+Alt+X** turns the crosshair on or off anywhere, also from the tray menu.
 
 ### Look and feel
-- **Glass mode** (new Settings > Glass tab): a see-through window while the controls stay solid. Six presets (Clear, Frosted, Smoked, Ice, Neon, Midnight); adjustable see-through, panel see-through, frost, grain and tint color; blur style (off, soft blur, acrylic); and an edge light that travels around the window.
+- **Glass mode** (new Settings > Glass tab): a see-through window while the controls stay solid. Six presets (Clear, Frosted, Smoked, Ice, Neon, Midnight); adjustable see-through, panel see-through, frost, grain and tint color; blur (off or acrylic); and an edge light that travels around the window.
 - **New compact mode:** every page in a small window with an icon tab bar, tabs that slide, and scrolling.
 - **Icons** throughout: sidebar, crosshair tiles, editors and compact tabs.
 - **Floating panels** with spring animations, and the live preview stays lit while you edit.
