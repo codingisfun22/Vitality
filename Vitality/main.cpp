@@ -885,13 +885,14 @@ static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
 static bool gResStretch = false, gResRaw = false;
 static bool gComp = false, gCompActive = false, gGlass = false, gGlassEdge = true;
+static int gGlassLook = 1, gGlassRefr = 100; static bool gBgAnim = true;
 static int gGlassAmt = 60, gGlassBlur = 2, gGlassFrost = 25, gGlassGrain = 20, gGlassPanel = 45, gGlassTint = (int)0x40202030u;   // blur: 0 off, 2 acrylic, 3 liquid
 static bool gLensOn = true, gLensDown = false; static int gLensSize = 120, gLensBlur = 100, gLensRefr = 100;
 static int gBgSel = 1; static std::wstring gBgFile, gBgSelName; static bool gBgNeedLoad;
 static int gBgCat = 0, gBgHover = -1; static float gBgScr = 0.f, gBgScrT = 0.f;
 static std::wstring BgName(int id); static int BgFind(const std::wstring& n); static int NBg();
-enum { BC_ALL, BC_GRADIENT, BC_SCENERY, BC_SPACE, BC_ABSTRACT, BC_NEON, BC_MOTION, BC_PATTERN, NBC };
-static const wchar_t* BCN[NBC] = { L"ALL", L"GRADIENTS", L"SCENERY", L"SPACE", L"ABSTRACT", L"NEON", L"MOTION", L"PATTERNS" };
+enum { BC_ALL, BC_GRADIENT, BC_SCENERY, BC_SPACE, BC_ABSTRACT, BC_NEON, BC_MOTION, NBC, BC_PATTERN = BC_ABSTRACT };
+static const wchar_t* BCN[NBC] = { L"ALL", L"GRADIENTS", L"SCENERY", L"SPACE", L"ABSTRACT", L"NEON", L"MOTION" };
 struct DMode { int w, h, hz; };
 static std::vector<DMode> gCustom;                  // your own resolutions (hz 0 = best available)
 static std::wstring gCustW, gCustH, gCustHz;
@@ -925,7 +926,7 @@ static void WriteIniNow() {
     WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
     WI(L"App", L"Glass", gGlass); WI(L"App", L"GlassAmt", gGlassAmt); WI(L"App", L"GlassBlurMode", gGlassBlur); WI(L"App", L"GlassFrost", gGlassFrost);
-    WI(L"App", L"GlassGrain", gGlassGrain); WI(L"App", L"GlassPanel", gGlassPanel); WI(L"App", L"GlassTint", gGlassTint); WI(L"App", L"GlassEdge", gGlassEdge); WS(L"App", L"Backdrop", BgName(gBgSel)); WS(L"App", L"BackdropFile", gBgFile);
+    WI(L"App", L"GlassGrain", gGlassGrain); WI(L"App", L"GlassPanel", gGlassPanel); WI(L"App", L"GlassTint", gGlassTint); WI(L"App", L"GlassEdge", gGlassEdge); WI(L"App", L"GlassLook", gGlassLook); WI(L"App", L"GlassRefr", gGlassRefr); WI(L"App", L"BackdropAnim", gBgAnim); WS(L"App", L"Backdrop", BgName(gBgSel)); WS(L"App", L"BackdropFile", gBgFile);
     WI(L"Crosshair", L"On", gXOn); WI(L"Crosshair", L"Cursor", gXCursor); WI(L"Crosshair", L"Ads", gXAds); WI(L"Crosshair", L"Rec", gXRec); WI(L"Crosshair", L"Focus", gXHideFocus);
     WI(L"Crosshair", L"GameWin", gXGameWin); WI(L"Crosshair", L"Crisp", gXCrisp); WI(L"Crosshair", L"Cat", gXCat); WI(L"Crosshair", L"Tab", gXTab);
     WI(L"Crosshair", L"Bg", gXBg); WI(L"Crosshair", L"Zoom", gXZoom); WI(L"Crosshair", L"SelMine", gXSelMine); WI(L"Crosshair", L"SelPre", gXSelPre);
@@ -1007,6 +1008,7 @@ static void LoadIni() {
         gBgNeedLoad = !gBgFile.empty();
         gGlassFrost = std::max(0, std::min(100, RI(L"App", L"GlassFrost", 25))); gGlassGrain = std::max(0, std::min(100, RI(L"App", L"GlassGrain", 20)));
         gGlassPanel = std::max(0, std::min(100, RI(L"App", L"GlassPanel", 45))); gGlassTint = RI(L"App", L"GlassTint", (int)0x40202030u); gGlassEdge = RI(L"App", L"GlassEdge", 1) != 0;
+        gGlassLook = std::max(0, std::min(3, RI(L"App", L"GlassLook", 1))); gGlassRefr = std::max(0, std::min(300, RI(L"App", L"GlassRefr", 100))); gBgAnim = RI(L"App", L"BackdropAnim", 1) != 0;
         gXOn = RI(L"Crosshair", L"On", 0) != 0; gXCursor = RI(L"Crosshair", L"Cursor", 0) != 0; gXAds = RI(L"Crosshair", L"Ads", 0) != 0; gXRec = RI(L"Crosshair", L"Rec", 0) != 0;
         gXHideFocus = RI(L"Crosshair", L"Focus", 0) != 0; gXGameWin = RI(L"Crosshair", L"GameWin", 0) != 0; gXCrisp = RI(L"Crosshair", L"Crisp", 1) != 0;
         gXCat = std::max(0, std::min(8, RI(L"Crosshair", L"Cat", 0))); gXTab = std::max(0, std::min(10, RI(L"Crosshair", L"Tab", 0)));
@@ -1099,7 +1101,8 @@ static Spring gNavSp, gSetSp, gTabSp, gShareSp, gWizSp, gWizProg, gCTabSp, gCPil
 static bool  gWiz = false, gWizBackupOn = true, gPatchDirty = true; static int gWizStep = 0, gWizRef = 0, gWizTgt = -1;
 static int   gWizBackup[MAXMON][NCAL]; static float gWizStepT = 10.f, gPatchT = 0.f;
 static const float WZX = 150, WZY = 96, WZW = 820, WZH = 508;     // match-screens wizard panel
-static bool  gSettings = false; static float gSetT = 0.f, gGear = 0.f; static int gSetTab = 0; static float gTabClock = 10.f;
+static const int STAB_SLOT[6] = { 4, 0, 1, 5, 2, 3 };   // tab -> place: General, Appearance, Glass, Backdrop, Keybinds, About
+static bool  gSettings = false; static float gSetT = 0.f, gGear = 0.f; static int gSetTab = 1; static float gTabClock = 10.f;
 static float gShowT = 0.f, gIntroT = 0.f; static int gShowTarget = 1;
 static int   gCap = -1, gHot = -1, gDown = -1, gDrag = -1;
 static float gRipX = 0, gRipY = 0, gRipW = 0, gRipH = 0, gRipPX = 0, gRipPY = 0, gRipT = 1.f;
@@ -1136,6 +1139,7 @@ static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; } 
 static float GCard() { return GlassOn() ? 0.86f * (1.f - gGlassPanel / 100.f * 0.88f) : 0.86f; }
 static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy();
 static ID2D1Image* LensBegin(); static void LensEnd(ID2D1Image* back); static bool LensUpdate(float dt); static void LensFree();
+static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow); static void GlFree();
 struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
@@ -1305,6 +1309,9 @@ static const float RCX = 340, RCY = 220, RCW = 440, RCH = 240;     // display-mo
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
 static const int PG_XPOP = 19, PG_XPOPC = 20, PG_CPOP = 21, PG_CPOPC = 22, PG_S5 = 23, PG_TUN = 24;
 static int SetPg(int t) { return t < 5 ? PG_S0 + t : PG_S5; }   // floating editors (full / compact)
+static const int NAV_ORDER[8] = { 0, 1, 2, 3, 6, 7, 5, 4 };   // sidebar place -> page
+static const int NAV_SLOT[8] = { 0, 1, 2, 3, 7, 6, 4, 5 };    // page -> sidebar place
+static const int CSLOT[9] = { 0, 1, 2, 3, 4, 8, 7, 5, 6 };    // compact tab -> place (home, screens, display, color, looks, res, crosshair, zoom, profiles)
 static const float CTOP = 108.f, CTW = (380.f - 28.f) / 9.f;              // compact: content top, tab width
 static bool gPartPop = false, gColPop = false; static float gPartT = 0.f, gColT = 0.f;
 static int gXPopPart = 0, gCPKey = XK_LNCOL, gCPItem = -1; static bool gCPDrag = false; static int gCPZone = 0;
@@ -2948,7 +2955,7 @@ static void BuildColorPopup(int page, RF r) {
 static void BuildCompactTabs() {
     AssignCards();
     const int base = (int)IT.size(), baseCards = (int)CARDS.size();
-    auto tabShown = [](int t) { return [t]() { return fabsf(gCTabSp.x - t * CW) < CW * 1.02f; }; };
+    auto tabShown = [](int t) { return [t]() { return fabsf(gCTabSp.x - CSLOT[t] * CW) < CW * 1.02f; }; };
     static const int pageOf[9] = { -1, 0, 1, 2, 3, 4, 5, 6, 7 };
     auto clone = [](int t) {
         (void)t;
@@ -2962,7 +2969,7 @@ static void BuildCompactTabs() {
     };
     for (int t = 1; t <= 7; t++) {
         int pg = pageOf[t];
-        float x0 = t * CW + 18, w = CW - 36, y = CTOP + 50;
+        float x0 = CSLOT[t] * CW + 18, w = CW - 36, y = CTOP + 50;
         { static const wchar_t* tn[8] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles", L"Zoom", L"Resolution", L"Crosshair" };
           LB(PG_COMPACT, x0, CTOP + 8, w, 34, tn[pg], 5); IT.back().shown = tabShown(t); }
         if (t == 1) {                                                   // screens: quick chips
@@ -3033,7 +3040,7 @@ static void BuildCompactTabs() {
     }
     // crosshair tab
     {
-        const int t = 8; float x0 = t * CW + 18, w = CW - 36, y = CTOP + 50;
+        const int t = 8; float x0 = CSLOT[t] * CW + 18, w = CW - 36, y = CTOP + 50;
         auto sh = tabShown(t);
         LB(PG_COMPACT, x0, CTOP + 8, w, 34, L"Crosshair", 5); IT.back().shown = sh;
         TG(PG_COMPACT, x0, y, w, L"On screen\nCtrl+Alt+X anywhere", false, []() { return gXOn ? 1 : 0; },
@@ -3079,7 +3086,7 @@ static void BuildUI() {
     IT.back().dyn = []() { return L"UPDATE  " + gUpdTag; }; IT.back().shown = []() { return gUpdState == 2; };
     const wchar_t* nav[NPAGES] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES", L"ZOOM", L"RESOLUTION", L"CROSSHAIR" };
     for (int i = 0; i < NPAGES; i++) {
-        Item it = MK(T_NAV, PG_GLOBAL, 0, NAVY + i * NAVS, SBW, NAVS - 2); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
+        Item it = MK(T_NAV, PG_GLOBAL, 0, NAVY + NAV_SLOT[i] * NAVS, SBW, NAVS - 2); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
     }
     SLA(PG_GLOBAL, 22, 420, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
     LB(PG_GLOBAL, 22, H - PRV - 122, 160, 16, L"ACTIVE PROFILE", 2);
@@ -3317,9 +3324,9 @@ static void BuildUI() {
     }
     // ---------- settings panel
     {
-        const wchar_t* tabs[6] = { L"KEYBINDS", L"GENERAL", L"VISUALS", L"ABOUT", L"GLASS", L"BACKDROP" };
+        const wchar_t* tabs[6] = { L"KEYBINDS", L"GENERAL", L"APPEARANCE", L"ABOUT", L"GLASS", L"BACKDROP" };
         for (int i = 0; i < 6; i++) {
-            Item it = MK(T_TAB, PG_SC, SPX + 30 + i * 120.f, SPY + 64, 110, 32); it.text = tabs[i]; it.arg = i;
+            Item it = MK(T_TAB, PG_SC, SPX + 30 + STAB_SLOT[i] * 120.f, SPY + 64, 110, 32); it.text = tabs[i]; it.arg = i;
             it.click = [i]() { if (gSetTab != i) { gSetTab = i; gTabClock = 0.f; if (gCap >= 0) { gCap = -1; RegAll(); } } Kick(); };
             IT.push_back(it);
         }
@@ -3336,28 +3343,41 @@ static void BuildUI() {
             gCap = -1; RegAll(); SaveIni(); Kick(); });
         // general
         float lx = SPX + 30, rx = SPX + 450, cw = 380;
-        TG(PG_S1, lx, SPY + 116, cw, L"Close button hides to tray", false, []() { return gCloseTray ? 1 : 0; }, [](int v) { gCloseTray = v != 0; });
-        TG(PG_S1, lx, SPY + 156, cw, L"Start hidden in tray", false, []() { return gStartHidden ? 1 : 0; }, [](int v) { gStartHidden = v != 0; });
-        TG(PG_S1, lx, SPY + 196, cw, L"Start with Windows", false, []() { return gStartup ? 1 : 0; }, [](int v) { gStartup = v != 0; SetStartup(gStartup); });
-        TG(PG_S1, lx, SPY + 236, cw, L"Keep re-applying (fixes fullscreen resets)", false, []() { return gKeep ? 1 : 0; }, [](int v) { gKeep = v != 0; });
-        TG(PG_S1, lx, SPY + 276, cw, L"Auto-switch profile by window title", false, []() { return gAuto ? 1 : 0; }, [](int v) { gAuto = v != 0; });
-        TG(PG_S1, lx, SPY + 316, cw, L"Hide pop-ups over fullscreen apps", false, []() { return gHideFS ? 1 : 0; }, [](int v) { gHideFS = v != 0; });
-        TG(PG_S1, lx, SPY + 356, cw, L"Screen matching (from Match screens)", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; });
-        SL(PG_S1, rx, SPY + 116, cw, L"Re-apply interval", 1, 10, 2, false, []() { return gReapplyS; }, [](int v) { gReapplyS = v; }, [](int v) { return F(L"%d s", v); });
-        TG(PG_S1, rx, SPY + 274, cw, L"Max ranges (unlock every slider)", false, []() { return gExt ? 1 : 0; }, [](int v) { gExt = v != 0; gRebuild = true; SaveIni(); });
-        BT(PG_S1, rx, SPY + 318, 236, 30, L"UNLOCK FULL GAMMA", UnlockGamma);
-        LB(PG_S1, rx, SPY + 354, cw, 40, L"Windows caps how far gamma can go. Unlocking needs admin once, then sign out or restart.", 2);
-        LB(PG_S1, rx, SPY + 176, cw, 96, L"Change pop-ups are separate windows on top of the screen, which can resemble overlays that cheats draw. Keep \u201CHide pop-ups over fullscreen apps\u201D on for anti-cheat games. Nothing in this app touches a game process.", 2);
-        // visuals
-        TG(PG_S2, lx, SPY + 116, cw, L"Animations", false, []() { return gAnim ? 1 : 0; }, [](int v) { gAnim = v != 0; });
-        TG(PG_S2, lx, SPY + 154, cw, L"Smooth screen transitions", false, []() { return gSmooth ? 1 : 0; }, [](int v) { gSmooth = v != 0; });
-        TG(PG_S2, lx, SPY + 192, cw, L"Live preview when hovering looks", false, []() { return gHoverPrev ? 1 : 0; }, [](int v) { gHoverPrev = v != 0; });
-        TG(PG_S2, lx, SPY + 230, cw, L"Ambient motion (orbs, particles)", false, []() { return gAmbient ? 1 : 0; }, [](int v) { gAmbient = v != 0; });
-        TG(PG_S2, lx, SPY + 268, cw, L"Cursor spotlight", false, []() { return gSpot ? 1 : 0; }, [](int v) { gSpot = v != 0; });
-        TG(PG_S2, lx, SPY + 306, cw, L"Parallax depth", false, []() { return gParallax ? 1 : 0; }, [](int v) { gParallax = v != 0; });
-        TG(PG_S2, lx, SPY + 344, cw, L"Change pop-ups (OSD)", false, []() { return gToasts ? 1 : 0; }, [](int v) { gToasts = v != 0; });
-        SL(PG_S2, rx, SPY + 116, cw, L"Glow intensity", 0, 100, 70, false, []() { return gGlow; }, [](int v) { gGlow = v; }, [](int v) { return F(L"%d%%", v); });
-        // about: updates + safe exit
+        LB(PG_S1, lx, SPY + 108, cw, 22, L"Startup and tray", 1);
+        TG(PG_S1, lx, SPY + 136, cw, L"Start with Windows", false, []() { return gStartup ? 1 : 0; }, [](int v) { gStartup = v != 0; SetStartup(gStartup); });
+        TG(PG_S1, lx, SPY + 172, cw, L"Start hidden in tray", false, []() { return gStartHidden ? 1 : 0; }, [](int v) { gStartHidden = v != 0; });
+        TG(PG_S1, lx, SPY + 208, cw, L"Close button hides to tray", false, []() { return gCloseTray ? 1 : 0; }, [](int v) { gCloseTray = v != 0; });
+        LB(PG_S1, lx, SPY + 252, cw, 22, L"Keeping your colors", 1);
+        TG(PG_S1, lx, SPY + 280, cw, L"Keep re-applying (fixes fullscreen resets)", false, []() { return gKeep ? 1 : 0; }, [](int v) { gKeep = v != 0; });
+        SL(PG_S1, lx, SPY + 316, cw, L"Re-apply interval", 1, 10, 2, false, []() { return gReapplyS; }, [](int v) { gReapplyS = v; }, [](int v) { return F(L"%d s", v); }, []() { return gKeep; });
+        TG(PG_S1, lx, SPY + 364, cw, L"Auto-switch profile by window title", false, []() { return gAuto ? 1 : 0; }, [](int v) { gAuto = v != 0; });
+        LB(PG_S1, rx, SPY + 108, cw, 22, L"Safety", 1);
+        TG(PG_S1, rx, SPY + 136, cw, L"Restore screens if Vitality crashes", false, []() { return gGuardOn ? 1 : 0; },
+           [](int v) { gGuardOn = v != 0; if (gGuardOn) GuardArm(); else GuardDisarm(); SaveIni(); });
+        TG(PG_S1, rx, SPY + 172, cw, L"Hide pop-ups over fullscreen apps", false, []() { return gHideFS ? 1 : 0; }, [](int v) { gHideFS = v != 0; });
+        LB(PG_S1, rx, SPY + 210, cw, 40, L"Closing Vitality always puts every screen back the way it was. Keep pop-ups hidden over fullscreen for anti-cheat games.", 2);
+        LB(PG_S1, rx, SPY + 252, cw, 22, L"Advanced", 1);
+        TG(PG_S1, rx, SPY + 280, cw, L"Screen matching (from Match screens)", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; });
+        TG(PG_S1, rx, SPY + 316, cw, L"Max ranges (unlock every slider)", false, []() { return gExt ? 1 : 0; }, [](int v) { gExt = v != 0; gRebuild = true; SaveIni(); });
+        BT(PG_S1, rx, SPY + 356, 220, 30, L"UNLOCK FULL GAMMA", UnlockGamma);
+        // appearance
+        LB(PG_S2, lx, SPY + 108, cw, 22, L"Motion", 1);
+        TG(PG_S2, lx, SPY + 134, cw, L"Animations", false, []() { return gAnim ? 1 : 0; }, [](int v) { gAnim = v != 0; });
+        TG(PG_S2, lx, SPY + 170, cw, L"Smooth screen transitions", false, []() { return gSmooth ? 1 : 0; }, [](int v) { gSmooth = v != 0; });
+        SL(PG_S2, lx, SPY + 206, cw, L"Transition speed", 1, 100, 55, false, []() { return gTransSpeed; }, [](int v) { gTransSpeed = v; }, [](int v) { return F(L"%d", v); }, []() { return gSmooth; });
+        TG(PG_S2, lx, SPY + 256, cw, L"Floating orbs and particles", false, []() { return gAmbient ? 1 : 0; }, [](int v) { gAmbient = v != 0; });
+        TG(PG_S2, lx, SPY + 292, cw, L"Cursor spotlight", false, []() { return gSpot ? 1 : 0; }, [](int v) { gSpot = v != 0; });
+        TG(PG_S2, lx, SPY + 328, cw, L"Parallax depth", false, []() { return gParallax ? 1 : 0; }, [](int v) { gParallax = v != 0; });
+        TG(PG_S2, lx, SPY + 364, cw, L"Live preview when hovering looks", false, []() { return gHoverPrev ? 1 : 0; }, [](int v) { gHoverPrev = v != 0; });
+        LB(PG_S2, rx, SPY + 108, cw, 22, L"Look", 1);
+        SL(PG_S2, rx, SPY + 134, cw, L"Glow intensity", 0, 100, 70, false, []() { return gGlow; }, [](int v) { gGlow = v; }, [](int v) { return F(L"%d%%", v); });
+        TG(PG_S2, rx, SPY + 184, cw, L"Change pop-ups (OSD)", false, []() { return gToasts ? 1 : 0; }, [](int v) { gToasts = v != 0; });
+        LB(PG_S2, rx, SPY + 228, cw, 22, L"Cursor lens", 1);
+        TG(PG_S2, rx, SPY + 254, cw, L"Cursor lens\nLiquid glass around your mouse (needs Backdrop)", false, []() { return gLensOn ? 1 : 0; }, [](int v) { gLensOn = v != 0; SaveIni(); Kick(); });
+        IT.back().r.h = 40;
+        SL(PG_S2, rx, SPY + 300, cw, L"Lens size", 50, 320, 120, false, []() { return gLensSize; }, [](int v) { gLensSize = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d", v); }, []() { return gLensOn && gGlass && gGlassBlur == 3; });
+        SL(PG_S2, rx, SPY + 346, cw, L"Lens refraction", 0, 300, 100, false, []() { return gLensRefr; }, [](int v) { gLensRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gLensOn && gGlass && gGlassBlur == 3; });
+        // about: version and updates
         LB(PG_S3, lx, SPY + 114, cw, 32, L"", 5, []() { return std::wstring(L"Vitality ") + APP_VER; });
         LB(PG_S3, lx, SPY + 150, cw, 18, L"by slep  \u00B7  made with Claude  \u00B7  MIT license", 2);
         LB(PG_S3, lx, SPY + 184, cw, 24, L"", 1, []() { return UpdText(); });
@@ -3366,36 +3386,23 @@ static void BuildUI() {
         BT(PG_S3, lx + 152, SPY + 262, 228, 30, L"", OpenUpdatePage, 1);
         IT.back().dyn = []() { return gUpdState == 2 ? L"DOWNLOAD " + gUpdTag : std::wstring(L"OPEN RELEASES PAGE"); };
         LB(PG_S3, lx, SPY + 304, cw, 44, L"The check only asks GitHub for the newest version number. Nothing about you or your PC is sent.", 2);
-        LB(PG_S3, rx, SPY + 114, cw, 24, L"Safe exit", 1);
-        TG(PG_S3, rx, SPY + 146, cw, L"Restore screens if Vitality crashes", false, []() { return gGuardOn ? 1 : 0; },
-           [](int v) { gGuardOn = v != 0; if (gGuardOn) GuardArm(); else GuardDisarm(); SaveIni(); });
-        LB(PG_S3, rx, SPY + 188, cw, 120, L"Closing Vitality always puts gamma, GPU vibrance and the color layer back to normal, and so does signing out or shutting down. With this on, a tiny watchdog also restores them if Vitality crashes or is ended from Task Manager.", 2);
-        TG(PG_S2, rx, SPY + 222, cw, L"Cursor lens\nLiquid glass that follows your mouse", false, []() { return gLensOn ? 1 : 0; }, [](int v) { gLensOn = v != 0; SaveIni(); Kick(); });
         IT.back().r.h = 40;
-        SL(PG_S2, rx, SPY + 268, cw, L"Lens size", 50, 320, 120, false, []() { return gLensSize; }, [](int v) { gLensSize = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d", v); }, []() { return gLensOn; });
-        SL(PG_S2, rx, SPY + 312, cw, L"Lens blur", 0, 250, 100, false, []() { return gLensBlur; }, [](int v) { gLensBlur = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Clear") : F(L"%d%%", v); }, []() { return gLensOn; });
-        SL(PG_S2, rx, SPY + 356, cw, L"Lens refraction", 0, 300, 100, false, []() { return gLensRefr; }, [](int v) { gLensRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gLensOn; });
         // glass tab
         TG(PG_S4, lx, SPY + 114, cw, L"Glass mode\nSee-through window, solid controls", false, []() { return gGlass ? 1 : 0; },
-           [](int v) { gGlass = v != 0; ApplyBackdrop(); SaveIni(); Kick(); if (gGlass && !gCompActive) ShowToast(L"GLASS", L"Needs Windows 8 or newer", -1.f); });
+           [](int v) { gGlass = v != 0; if (gGlass && gGlassBlur == 0) gGlassBlur = 3; ApplyBackdrop(); SaveIni(); Kick(); if (gGlass && !gCompActive) ShowToast(L"GLASS", L"Needs Windows 8 or newer", -1.f); });
         IT.back().r.h = 40;
-        LB(PG_S4, lx, SPY + 162, cw, 18, L"Presets", 0);
+        LB(PG_S4, lx, SPY + 162, cw, 18, L"Glass look", 0);
         {
-            struct GP { const wchar_t* n; int amt, blur, frost, grain, panel; unsigned tint; };
-            static const GP gp[6] = {
-                { L"CLEAR",    88, 0,  0,  0, 70, 0x00000000u }, { L"FROSTED", 70, 2, 45, 30, 50, 0x30FFFFFFu }, { L"SMOKED",  55, 2, 10, 18, 35, 0xB0000000u },
-                { L"ICE",      72, 2, 35, 22, 50, 0x5880D8FFu }, { L"NEON",    66, 2,  6, 12, 45, 0x60FF2BD6u }, { L"MIDNIGHT", 60, 2, 14, 26, 40, 0x803050FFu } };
-            float bw = (cw - 12) / 3;
-            for (int k = 0; k < 6; k++) {
-                BT(PG_S4, lx + (k % 3) * (bw + 6), SPY + 184 + (k / 3) * 34.f, bw, 28, gp[k].n, [k]() {
-                    const GP& g = gp[k]; gGlass = true; gGlassAmt = g.amt; gGlassBlur = g.blur; gGlassFrost = g.frost; gGlassGrain = g.grain; gGlassPanel = g.panel; gGlassTint = (int)g.tint;
-                    ApplyBackdrop(); SaveIni(); ShowToast(L"GLASS", g.n, -1.f); Kick(); }, 2);
-                IT.back().get = [k]() { const GP& g = gp[k]; return gGlass && gGlassAmt == g.amt && gGlassBlur == g.blur && gGlassFrost == g.frost && gGlassTint == (int)g.tint ? 1 : 0; };
+            static const wchar_t* gl[4] = { L"CLEAR", L"REGULAR", L"THICK", L"TINTED" };
+            float bw = (cw - 18) / 4;
+            for (int k = 0; k < 4; k++) {
+                BT(PG_S4, lx + k * (bw + 6), SPY + 184, bw, 30, gl[k], [k]() { gGlassLook = k; gGlass = true; if (gGlassBlur != 3) gGlassBlur = 3; ApplyBackdrop(); SaveIni(); Kick(); }, 2);
+                IT.back().get = [k]() { return gGlassLook == k ? 1 : 0; };
             }
         }
         SL(PG_S4, lx, SPY + 258, cw, L"See-through", 0, 100, 60, false, []() { return gGlassAmt; }, [](int v) { gGlassAmt = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
         SL(PG_S4, lx, SPY + 306, cw, L"Panels see-through", 0, 100, 45, false, []() { return gGlassPanel; }, [](int v) { gGlassPanel = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
-        SL(PG_S4, lx, SPY + 354, cw, L"Frost", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
+        SL(PG_S4, lx, SPY + 354, cw, L"Frost (blur)", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
         LB(PG_S4, rx, SPY + 114, cw, 18, L"Window background", 0);
         {
             static const wchar_t* bn[3] = { L"OFF", L"ACRYLIC", L"BACKDROP" };
@@ -3412,7 +3419,7 @@ static void BuildUI() {
         IT.back().shown = []() { return gGlass && gGlassBlur == 3; };
         // backdrop tab
         {
-            float bw = (SPW - 60 - 7 * 6) / 8.f;
+            float bw = (SPW - 60 - (NBC - 1) * 6) / (float)NBC;
             for (int k = 0; k < NBC; k++) {
                 BT(PG_S5, SPX + 30 + k * (bw + 6), SPY + 108, bw, 28, BCN[k], [k]() { gBgCat = k; gBgScr = gBgScrT = 0.f; Kick(); }, 2);
                 IT.back().get = [k]() { return gBgCat == k ? 1 : 0; };
@@ -3422,15 +3429,13 @@ static void BuildUI() {
         BT(PG_S5, SPX + 30, SPY + 408, 230, 30, L"UPLOAD PICTURE OR VIDEO", []() { BgPickFile(); }, 1);
         BT(PG_S5, SPX + 268, SPY + 408, 90, 30, L"REMOVE", []() { BgClearFile(); });
         IT.back().shown = []() { return gBgKind != 0; };
-        LB(PG_S5, SPX + 372, SPY + 404, 300, 40, L"", 2, []() {
-            if (!(gGlass && gGlassBlur == 3)) return std::wstring(L"Picking one makes it your window background. You can also drop a picture or video on the window.");
-            return std::to_wstring(NBg() - 1) + L" live backdrops. Videos loop and only play while this window is open.";
-        });
+        TG(PG_S5, SPX + 372, SPY + 406, 300, L"Animated backdrop", false, []() { return gBgAnim ? 1 : 0; }, [](int v) { gBgAnim = v != 0; SaveIni(); Kick(); });
         SL(PG_S4, rx, SPY + 180, cw, L"Grain", 0, 100, 20, false, []() { return gGlassGrain; }, [](int v) { gGlassGrain = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
         { Item it = MK(T_XSWR, PG_S4, rx, SPY + 228, cw, 40); it.arg = 1000; it.text = L"Tint\nColor and strength of the glass"; it.click = []() { CPOpen(1000); }; IT.push_back(it); }
         TG(PG_S4, rx, SPY + 276, cw, L"Edge light\nA light that travels around the window", false, []() { return gGlassEdge ? 1 : 0; }, [](int v) { gGlassEdge = v != 0; SaveIni(); Kick(); });
         IT.back().r.h = 40;
-        SL(PG_S2, rx, SPY + 166, cw, L"Transition speed", 1, 100, 55, false, []() { return gTransSpeed; }, [](int v) { gTransSpeed = v; }, [](int v) { return F(L"%d", v); });
+        SL(PG_S4, rx, SPY + 324, cw, L"Glass refraction", 0, 300, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gGlass; });
+        LB(PG_S4, rx, SPY + 372, cw, 30, L"", 2, []() { return gGlass && gGlassBlur != 3 ? std::wstring(L"Glass bends the backdrop: pick BACKDROP above for the full effect.") : std::wstring(L""); });
     }
     // ---------- compact mode: header, tab bar, home tab
     {
@@ -3438,7 +3443,7 @@ static void BuildUI() {
         { Item it = MK(T_ICON, PC, CW - 122, 11, 34, 34); it.arg = 6; it.click = []() { ToggleCompact(); }; IT.push_back(it); }
         { Item it = MK(T_ICON, PC, CW - 84, 11, 34, 34);  it.arg = 1; it.click = []() { ShowWindow(hWnd, SW_MINIMIZE); }; IT.push_back(it); }
         { Item it = MK(T_ICON, PC, CW - 46, 11, 34, 34);  it.arg = 2; it.click = []() { if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); }; IT.push_back(it); }
-        for (int t = 0; t < 9; t++) { Item it = MK(T_CTAB, PC, 14 + t * CTW, 62, CTW, 38); it.arg = t; it.click = [t]() { gCTab = t; Kick(); }; IT.push_back(it); }
+        for (int t = 0; t < 9; t++) { Item it = MK(T_CTAB, PC, 14 + CSLOT[t] * CTW, 62, CTW, 38); it.arg = t; it.click = [t]() { gCTab = t; Kick(); }; IT.push_back(it); }
         auto sh = []() { return fabsf(gCTabSp.x) < CW * 1.02f; };
         float y = CTOP + 50;
         LB(PC, 18, CTOP + 8, CW - 36, 34, L"Home", 5); IT.back().shown = sh;
@@ -4070,7 +4075,7 @@ static void DrawItem(Item& it, int idx) {
     }
     case T_CTAB: {
         static const int ic[9] = { IC_HOME, IC_SCREENS, IC_DISPLAY, IC_COLOR, IC_LOOKS, IC_PROFILES, IC_ZOOM, IC_RES, IC_XHAIR };
-        float d = fabsf(gCPillSp.x - (14 + it.arg * CTW)) / CTW, sel = Clamp01(1.f - d);
+        float d = fabsf(gCPillSp.x - (14 + CSLOT[it.arg] * CTW)) / CTW, sel = Clamp01(1.f - d);
         D2D1_COLOR_F c = sel > 0.5f ? Cc(0, 0, 0) : Mix(110, 245, hv);
         DrawIcon(ic[it.arg], r.x + r.w / 2, r.y + r.h / 2 - 2.f * hv * (1.f - sel), 16.f + 1.5f * hv, c, 1.5f);
         break;
@@ -4272,7 +4277,8 @@ static void DrawPageContents(int page) {
         XF xf(D2D1::Matrix3x2F::Translation(0, (1.f - e) * 20.f - 2.5f * hv));
         gA = baseA * e;
         GlowRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, 0.2f * hv);
-        FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), GCard()));
+        if (GlassPanel(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, true)) { if (hv > 0.01f) FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(255, 255, 255, 0.045f * hv)); }
+        else FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), GCard()));
         if (GlassOn()) FillRR(cd.r.x + 14, cd.r.y + 1, cd.r.w - 28, 1, 0, Cc(255, 255, 255, 0.10f + 0.08f * hv));   // glass edge highlight
         StrokeRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Mix(34, 70, hv));
         Spotlight(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14);
@@ -4531,7 +4537,7 @@ static void DrawResConfirm() {
 static void FloatCard(RF r, float e, float rad) {
     GlowRR(r.x, r.y + 8, r.w, r.h, rad, 0.5f * e);
     FillRR(r.x - 6, r.y + 10, r.w + 12, r.h + 8, rad + 6, Cc(0, 0, 0, 0.45f));
-    FillRR(r.x, r.y, r.w, r.h, rad, Cc(13, 13, 14, GlassOn() ? 0.62f + 0.34f * GBg() : 0.985f));
+    if (!GlassPanel(r.x, r.y, r.w, r.h, rad, true)) FillRR(r.x, r.y, r.w, r.h, rad, Cc(13, 13, 14, GlassOn() ? 0.62f + 0.34f * GBg() : 0.985f));
     FillRR(r.x + 1, r.y + 1, r.w - 2, 44, rad, Cc(255, 255, 255, 0.025f));
     StrokeRR(r.x, r.y, r.w, r.h, rad, Cc(255, 255, 255, 0.13f));
 }
@@ -4844,16 +4850,20 @@ static std::wstring ItemTip(const Item& it) {
             { L"CHOOSE BACKDROP", L"Pick your window background: hundreds of live backdrops, or your own picture or video." },
             { L"UPLOAD PICTURE OR VIDEO", L"Use your own picture or video (mp4, mov, mkv, webm...) as the window background. You can also drop a file on the window." },
             { L"OFF", L"Plain window background." }, { L"ACRYLIC", L"Windows blurs whatever is behind the window." }, { L"BACKDROP", L"A live wallpaper behind Vitality's panels. Pick one in the Backdrop tab." },
-            { L"GRADIENTS", L"Soft, clean color blends." }, { L"SCENERY", L"Hills, mountains, skies, seas and cities." }, { L"SPACE", L"Northern lights, galaxies and stars." },
-            { L"ABSTRACT", L"Silk, orbs, bokeh, facets, lava and plasma." }, { L"NEON", L"Retro suns, grids, rays and rings." }, { L"MOTION", L"Rain, snow, fireflies and confetti." },
-            { L"PATTERNS", L"Stripes, checkers and type." },
+            { L"GRADIENTS", L"Soft, clean color blends." }, { L"SCENERY", L"Valleys, hills, mountains, skies, seas, cities, night rain and blossoms." }, { L"SPACE", L"Northern lights, lakes, planets, galaxies, stars and warp." },
+            { L"ABSTRACT", L"Silk, orbs, bokeh, facets, lava and plasma." }, { L"NEON", L"Retro suns, grids, rays and rings." }, { L"MOTION", L"Deep sea, rain, snow, fireflies and confetti." },
             { L"REMOVE", L"Stop using your own picture or video." },
             // settings
             { L"Animations", L"All the motion in Vitality's window. Off is calmer and lighter." },
             { L"Cursor lens", L"A squircle of liquid glass rides with your mouse inside Vitality: frosted in the middle, bent hard at the rim." },
-            { L"Lens size", L"How big the glass is." }, { L"Lens blur", L"How frosted the glass is. 0 is perfectly clear." },
+            { L"Lens size", L"How big the glass is." },
             { L"Lens refraction", L"How hard the rim bends what's under it." },
-            { L"Ambient motion (orbs, particles)", L"Slow floating lights in the background." }, { L"Cursor spotlight", L"Cards light up softly where your mouse is." },
+            { L"Floating orbs and particles", L"Slow floating lights and specks behind the pages. The backdrop's own motion has its own switch." },
+            { L"Animated backdrop", L"Lets the backdrop move. Off keeps it still (lighter on the GPU)." },
+            { L"Glass look", L"" }, { L"CLEAR", L"Barely frosted glass: the backdrop shows through crisp, bent at the edges." },
+            { L"REGULAR", L"Frosted glass with fine grain, like the original liquid glass." }, { L"THICK", L"Heavy, smoky glass. Easiest to read on busy backdrops." },
+            { L"TINTED", L"Frosted glass in your Tint color." }, { L"Frost (blur)", L"How blurry the glass is." },
+            { L"Glass refraction", L"How hard the glass edges bend the backdrop behind them." }, { L"Cursor spotlight", L"Cards light up softly where your mouse is." },
             { L"Parallax depth", L"Cards shift slightly with your mouse for a 3D feel." }, { L"Glow intensity", L"How strong the glows around buttons and sliders are." },
             { L"Transition speed", L"How fast screen colors fade when you switch profiles." },
             { L"Smooth screen transitions", L"Fade between profiles instead of switching instantly." },
@@ -5005,7 +5015,7 @@ static void DrawCompact() {
         FillRR(CW - 6, CTOP + 12 + f * (th - bh), 2, bh, 1, Cc(255, 255, 255, 0.55f));
     }
     C->rt->PopAxisAlignedClip();
-    FillRR(0, 0, CW, CTOP, 0, Cc(0, 0, 0, GBg()));
+    if (!GlassPanel(0, 0, CW, CTOP, 0, false)) FillRR(0, 0, CW, CTOP, 0, Cc(0, 0, 0, GBg()));
     FillRR(0, CTOP - 1, CW, 1, 0, Cc(28, 28, 28));
     HeaderSweep(CW, 55);
     DrawLogo(16, 14);
@@ -5016,7 +5026,7 @@ static void DrawCompact() {
         FillRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, Cc(255, 255, 255));
     }
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_COMPACT && IT[i].r.y < CTOP) DrawItem(IT[i], i);
-    FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4, GBg()));
+    if (!GlassPanel(0, CH - 56, CW, 56, 0, false)) FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4, GBg()));
     FillRR(0, CH - 56, CW, 1, 0, Cc(28, 28, 28));
     DrawSwatchesF(18, CH - 44, CW - 36, 32, LG, LM, gLiveMagOn, 4.f);
     DrawRippleAndCompare(CW);
@@ -5049,7 +5059,7 @@ static void RenderMain() {
         if (gCompact) DrawCompact(); else {
 
         // sidebar
-        FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6, GBg()));
+        if (!GlassPanel(0, HDR, SBW, H - HDR - PRV, 0, false)) FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6, GBg()));
         FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, Cc(28, 28, 28));
         float ny = gNavSp.x;
         FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
@@ -5085,7 +5095,7 @@ static void RenderMain() {
         rt->PopAxisAlignedClip();
 
         // header
-        FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0, GBg()));
+        if (!GlassPanel(0, 0, W, HDR, 0, false)) FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0, GBg()));
         FillRR(0, HDR - 1, W, 1, 0, Cc(28, 28, 28));
         HeaderSweep(W, HDR - 1);
         DrawLogo(24, 18);
@@ -5093,7 +5103,7 @@ static void RenderMain() {
             if (IT[i].page == PG_GLOBAL && (IT[i].t == T_ICON || IT[i].t == T_TOGGLE || IT[i].t == T_HOLD || IT[i].r.y < HDR) && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
         // preview strip (live, animates with screen transitions)
-        FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4, GBg()));
+        if (!GlassPanel(0, H - PRV, W, PRV, 0, false)) FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4, GBg()));
         FillRR(0, H - PRV, W, 1, 0, Cc(28, 28, 28));
         Tracked(L"LIVE PREVIEW", 24, H - PRV + 15, 10.5f, 1, Cc(200, 200, 200), 2.2f);
         TxtWrap(L"Top: original. Bottom: what your screen shows now.", 24, H - PRV + 33, 180, 30, 10, Cc(110, 110, 110));
@@ -5115,7 +5125,7 @@ static void RenderMain() {
             XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(SPX + SPW - 30, SPY)));
             gA = e;
             GlowRR(SPX, SPY, SPW, SPH, 16, 0.5f);
-            FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9, GlassOn() ? 0.55f + 0.4f * GBg() : 1.f));
+            if (!GlassPanel(SPX, SPY, SPW, SPH, 16, true)) FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9, GlassOn() ? 0.55f + 0.4f * GBg() : 1.f));
             StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
             Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
             Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
@@ -5285,7 +5295,7 @@ static void Update(float dt) {
     gSetT = Clamp01(gSetSp.x);
     busy |= Approach(gGear, gSettings ? 1.f : 0.f, dt, 7.f);
     busy |= Approach(gShowT, (float)gShowTarget, dt, 10.f);
-    busy |= gNavSp.Step(NAVY + gPage * NAVS, dt, 280.f, 24.f);
+    busy |= gNavSp.Step(NAVY + NAV_SLOT[gPage] * NAVS, dt, 280.f, 24.f);
     busy |= Approach(gResT, gResConfirm ? 1.f : 0.f, dt, gResConfirm ? 9.f : 12.f);
     if (BdBusy()) busy = true;                                         // the backdrop is moving
     if (LensUpdate(dt)) busy = true;                                   // the cursor lens is moving
@@ -5293,7 +5303,7 @@ static void Update(float dt) {
         float d = gBgScrT - gBgScr;
         if (fabsf(d) > 0.3f && gAnim) { gBgScr += d * (1.f - expf(-14.f * dt)); busy = true; } else gBgScr = gBgScrT;
     }
-    if (gSettings && gSetTab == 5 && gAnim) busy = true;               // live backdrop thumbnails
+    if (gSettings && gSetTab == 5 && gAnim && gBgAnim) busy = true;    // live backdrop thumbnails
     if ((gPage == 7 && !gCompact) || (gCompact && gCTab == 8) || gPartPop) {
         if (gAnim) busy = true;                                   // animated thumbnails and preview
         float mxs = XGalMax();
@@ -5336,7 +5346,7 @@ static void Update(float dt) {
         busy |= Approach(gSelPop, 0.f, dt, 5.f);
     }
     if (gResConfirm) busy = true;
-    busy |= gTabSp.Step(SPX + 30 + gSetTab * 120.f, dt, 320.f, 28.f);
+    busy |= gTabSp.Step(SPX + 30 + STAB_SLOT[gSetTab] * 120.f, dt, 320.f, 28.f);
     busy |= Approach(gCmpT, (gCompare || gCompareHold) ? 1.f : 0.f, dt, 16.f);
     busy |= gShareSp.Step(gShare ? 1.f : 0.f, dt, 230.f, 24.f);
     busy |= gWizSp.Step(gWiz ? 1.f : 0.f, dt, 230.f, 24.f);
@@ -5380,8 +5390,8 @@ static void Update(float dt) {
         busy |= Approach(gPartT, gPartPop ? 1.f : 0.f, dt, gPartPop ? 9.f : 16.f);
         busy |= Approach(gColT, gColPop ? 1.f : 0.f, dt, gColPop ? 10.f : 18.f);
         if (gCompact) {
-            busy |= gCTabSp.Step(gCTab * CW, dt, 150.f, 23.f);
-            busy |= gCPillSp.Step(14.f + gCTab * CTW, dt, 300.f, 26.f);
+            busy |= gCTabSp.Step(CSLOT[gCTab] * CW, dt, 150.f, 23.f);
+            busy |= gCPillSp.Step(14.f + CSLOT[gCTab] * CTW, dt, 300.f, 26.f);
             for (int t = 0; t < 9; t++) {
                 gCScrT[t] = std::max(0.f, std::min(gCMax[t], gCScrT[t]));
                 if (fabsf(gCScrT[t] - gCScr[t]) > 0.3f && gAnim) { gCScr[t] += (gCScrT[t] - gCScr[t]) * (1.f - expf(-14.f * dt)); busy = true; } else gCScr[t] = gCScrT[t];
@@ -6445,7 +6455,7 @@ static void ReleaseSwap() {
     if (gDC) gDC->SetTarget(nullptr);
     SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev);
     if (gSwapWait) { CloseHandle(gSwapWait); gSwapWait = nullptr; }
-    BdFree(); LensFree();
+    BdFree(); LensFree(); GlFree();
     SafeRelease(gDcVis); SafeRelease(gDcTgt); SafeRelease(gDcDev); gCompActive = false;
     SafeRelease(gSwap); SafeRelease(gD3D);
     gUseSwap = false;
@@ -6501,7 +6511,8 @@ static const BgPal PALS[] = {
     { L"SAKURA",   { 0x100A0Cu, 0xFFB7C5u, 0xFFD1DCu, 0xF8BBD0u, 0xE1BEE7u, 0xFFF0F5u } },   // 27
 };
 enum { BK_FILE, BK_MESH, BK_MINIMAL, BK_SWIRL, BK_WAVES, BK_PEAKS, BK_SKY, BK_SEA, BK_NORTH, BK_GALAXY, BK_STARS, BK_SILK, BK_ORBS, BK_BOKEH,
-       BK_RETRO, BK_GRID, BK_RAYS, BK_PRISM, BK_RINGS, BK_CANDY, BK_CHECK, BK_TYPE, BK_LAVA, BK_PLASMA, BK_FACETS, BK_RAIN, BK_SNOW, BK_FIREFLY, BK_CONFETTI, BK_CITY };
+       BK_RETRO, BK_GRID, BK_RAYS, BK_PRISM, BK_RINGS, BK_CANDY, BK_CHECK, BK_TYPE, BK_LAVA, BK_PLASMA, BK_FACETS, BK_RAIN, BK_SNOW, BK_FIREFLY, BK_CONFETTI, BK_CITY,
+       BK_LAKE, BK_PLANET, BK_BLOSSOM, BK_UNDER, BK_WARP, BK_PLEXUS, BK_LOFI, BK_VALLEY };
 struct BgDef { std::wstring n; int kind, cat, pal, var; };
 static std::vector<BgDef> BGS;
 static void BgBuildList() {
@@ -6509,6 +6520,14 @@ static void BgBuildList() {
     BGS.push_back({ L"YOUR FILE", BK_FILE, BC_ALL, 0, 0 });
     struct Fam { const wchar_t* n; int kind, cat; std::vector<int> pals; };
     std::vector<Fam> F = {
+        { L"LAKE",      BK_LAKE,     BC_SPACE,    { 4, 0, 7, 22, 9, 14, 6, 12 } },
+        { L"PLANET",    BK_PLANET,   BC_SPACE,    { 9, 0, 15, 1, 26, 14, 2, 23 } },
+        { L"NIGHT RAIN", BK_LOFI,    BC_SCENERY,  { 9, 15, 6, 18, 0, 23 } },
+        { L"VALLEY",    BK_VALLEY,   BC_SCENERY,  { 1, 23, 19, 13, 5, 2, 14, 11 } },
+        { L"BLOSSOM",   BK_BLOSSOM,  BC_SCENERY,  { 27, 11, 25, 5, 14 } },
+        { L"DEEP SEA",  BK_UNDER,    BC_MOTION,   { 2, 4, 15, 22, 12 } },
+        { L"WARP",      BK_WARP,     BC_SPACE,    { 15, 18, 0, 3, 9 } },
+        { L"NETWORK",   BK_PLEXUS,   BC_ABSTRACT, { 0, 15, 9, 2, 18, 24, 7 } },
         { L"MESH",      BK_MESH,     BC_GRADIENT, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27 } },
         { L"MINIMAL",   BK_MINIMAL,  BC_GRADIENT, { 0, 1, 2, 4, 5, 6, 7, 9, 11, 12, 14, 15, 17, 19, 20, 21, 22, 23, 25, 27 } },
         { L"SWIRL",     BK_SWIRL,    BC_GRADIENT, { 0, 1, 6, 9, 14, 16, 18, 23, 25, 26 } },
@@ -6530,14 +6549,10 @@ static void BgBuildList() {
         { L"GRID",      BK_GRID,     BC_NEON,     { 18, 0, 4, 9 } },
         { L"RAYS",      BK_RAYS,     BC_NEON,     { 0, 1, 18, 17 } },
         { L"PRISM",     BK_PRISM,    BC_NEON,     { 3, 15 } },
-        { L"RINGS",     BK_RINGS,    BC_NEON,     { 0, 18, 1, 4 } },
         { L"RAIN",      BK_RAIN,     BC_MOTION,   { 15, 2, 24, 9 } },
         { L"SNOW",      BK_SNOW,     BC_MOTION,   { 15, 12, 20, 14 } },
         { L"FIREFLIES", BK_FIREFLY,  BC_MOTION,   { 13, 22, 17, 15 } },
         { L"CONFETTI",  BK_CONFETTI, BC_MOTION,   { 16, 25, 18 } },
-        { L"CANDY",     BK_CANDY,    BC_PATTERN,  { 25, 16, 5 } },
-        { L"CHECKER",   BK_CHECK,    BC_PATTERN,  { 3, 24 } },
-        { L"TYPE",      BK_TYPE,     BC_PATTERN,  { 3, 0, 18 } },
     };
     for (auto& f : F) for (size_t i = 0; i < f.pals.size(); i++) BGS.push_back({ std::wstring(f.n) + L" " + PALS[f.pals[i]].n, f.kind, f.cat, f.pals[i], (int)i });
 }
@@ -6556,7 +6571,7 @@ static void BdFree() {
     for (auto& kv : gBgLin) SafeRelease(kv.second); gBgLin.clear();
     gBdOwner = nullptr;
 }
-static bool BdBusy() { return BdActive() && ((gAnim && gAmbient) || (gBgKind == 2 && gBgSel == 0)); }
+static bool BdBusy() { return BdActive() && ((gAnim && gBgAnim) || (gBgKind == 2 && gBgSel == 0)); }
 static D2D1_COLOR_F LqC(unsigned c, float a) { return D2D1::ColorF(((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, a); }
 static unsigned LqDark(unsigned c, float k) { return ((unsigned)std::min(255.f, ((c >> 16) & 255) * k) << 16) | ((unsigned)std::min(255.f, ((c >> 8) & 255) * k) << 8) | (unsigned)std::min(255.f, (c & 255) * k); }
 static unsigned LqMix(unsigned a, unsigned b, float t) {
@@ -6638,6 +6653,248 @@ static void BgPaint(int id, float x0, float y0, float w, float h, float t) {
     gDC->FillRectangle(D2D1::RectF(x0, y0, x0 + w, y0 + h), BgS(c[0], 1.f));
     switch (d.kind) {
     case BK_FILE: BgCover(gBgBmp, x0, y0, w, h); break;
+    case BK_LAKE: {                                                    // northern lights over mountains, mirrored in a still lake
+        float hz = y0 + h * 0.62f;
+        BgGrad(x0, y0, w, hz - y0, LqDark(c[0], 1.f), LqDark(c[3], 0.3f));
+        for (int i = 0; i < 90; i++) {
+            float sx = x0 + LqHash(i, 1) * w, sy = y0 + LqHash(i, 2) * (hz - y0) * 0.8f, tw = 0.5f + 0.5f * sinf(t * (1.f + LqHash(i, 3)) + i);
+            float rr = std::max(0.5f, (0.5f + LqHash(i, 4)) * sc * 1.3f);
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), rr, rr), BgS(0xFFFFFFu, 0.3f + 0.5f * tw));
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, 2.f * hz - sy), rr, rr), BgS(0xFFFFFFu, (0.3f + 0.5f * tw) * 0.25f));
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            for (int k = 0; k < 3; k++) {
+                const int Q = 80; float sw = w / Q;
+                for (int q = 0; q < Q; q++) {
+                    float x = x0 + q * sw, u = (x - x0) / S;
+                    float bot = y0 + h * (0.34f + 0.07f * k) + h * 0.07f * sinf(u * 4.f + t * (0.15f + 0.05f * k) + k * 2.f + v) + h * 0.03f * sinf(u * 11.f - t * 0.33f + k);
+                    float hh = h * (0.2f + 0.1f * (0.5f + 0.5f * sinf(u * 9.f + t * 0.5f + k * 3.f)) - 0.03f * k);
+                    float fl = 0.55f + 0.45f * sinf(u * 23.f + t * 1.3f + k);
+                    if (pass == 0) {
+                        unsigned cc[3] = { c[1 + k], c[1 + k], LqMix(c[1 + k], 0xFFFFFFu, 0.35f) }; float aa[3] = { 0.f, 0.2f * fl, 0.72f * fl };
+                        ID2D1LinearGradientBrush* br = BgLin(3, cc, aa, 0, bot - hh, 0, bot);
+                        if (br) gDC->FillRectangle(D2D1::RectF(x, bot - hh, x + sw + 0.6f, bot), br);
+                    } else {
+                        float rb = 2.f * hz - bot, rt = rb + hh * 0.8f;
+                        unsigned cc[3] = { LqMix(c[1 + k], 0xFFFFFFu, 0.2f), c[1 + k], c[1 + k] }; float aa[3] = { 0.17f * fl, 0.05f * fl, 0.f };
+                        ID2D1LinearGradientBrush* br = BgLin(3, cc, aa, 0, rb, 0, rt);
+                        if (br) gDC->FillRectangle(D2D1::RectF(x, rb, x + sw + 0.6f, rt), br);
+                    }
+                }
+            }
+            if (pass == 0) {
+                for (int k = 0; k < 2; k++) {                          // mountains
+                    D2D1_POINT_2F p[70]; int n = 0;
+                    for (int q = 0; q <= 64; q++) {
+                        float x = x0 + w * q / 64.f, u = (x - x0) / S * 5.f + v * 3.1f + k * 7.7f;
+                        float r = fabsf(sinf(u * 1.3f)) * 0.55f + fabsf(sinf(u * 2.9f + 1.f)) * 0.3f + fabsf(sinf(u * 6.7f + 2.f)) * 0.15f;
+                        p[n++] = D2D1::Point2F(x, hz - h * (0.24f - 0.09f * k) * r);
+                    }
+                    p[n++] = D2D1::Point2F(x0 + w, hz + 1); p[n++] = D2D1::Point2F(x0, hz + 1);
+                    BgPoly(p, n, BgS(LqMix(LqDark(c[3], 0.3f), 0x000000u, 0.55f + 0.3f * k), 1.f));
+                }
+                gDC->FillRectangle(D2D1::RectF(x0, hz, x0 + w, y0 + h), BgS(LqDark(c[0], 0.9f), 1.f));
+            }
+        }
+        for (int k = 0; k < 2; k++) {                                  // mountains mirrored
+            D2D1_POINT_2F p[70]; int n = 0;
+            for (int q = 0; q <= 64; q++) {
+                float x = x0 + w * q / 64.f, u = (x - x0) / S * 5.f + v * 3.1f + k * 7.7f;
+                float r = fabsf(sinf(u * 1.3f)) * 0.55f + fabsf(sinf(u * 2.9f + 1.f)) * 0.3f + fabsf(sinf(u * 6.7f + 2.f)) * 0.15f;
+                p[n++] = D2D1::Point2F(x, hz + h * (0.24f - 0.09f * k) * r * 0.9f);
+            }
+            p[n++] = D2D1::Point2F(x0 + w, hz - 1); p[n++] = D2D1::Point2F(x0, hz - 1);
+            BgPoly(p, n, BgS(LqMix(LqDark(c[3], 0.25f), 0x000000u, 0.5f + 0.25f * k), 0.85f));
+        }
+        for (int i = 0; i < 26; i++) {                                 // ripples on the water
+            float yy = hz + (y0 + h - hz) * (0.05f + 0.95f * LqHash(i, 8)), ww2 = w * (0.05f + 0.15f * LqHash(i, 9));
+            float xx = x0 + fmodf(LqHash(i, 10) * w + t * 8.f * sc * (LqHash(i, 11) - 0.5f) + w * 5.f, w);
+            gDC->FillRectangle(D2D1::RectF(xx - ww2 / 2, yy, xx + ww2 / 2, yy + std::max(0.6f, sc)), BgS(0xFFFFFFu, 0.05f + 0.06f * sinf(t + i)));
+        }
+        break;
+    }
+    case BK_PLANET: {
+        BgBlob(x0 + w * 0.25f, y0 + h * 0.3f, S * 0.45f, S * 0.3f, c[1], 0.45f);
+        BgBlob(x0 + w * 0.4f, y0 + h * 0.75f, S * 0.35f, S * 0.22f, c[3], 0.35f);
+        for (int i = 0; i < 140; i++) {
+            float sx = x0 + fmodf(LqHash(i, 1) * w - t * 2.f * sc * (0.3f + LqHash(i, 5)) + w * 10.f, w), sy = y0 + LqHash(i, 2) * h;
+            float rr = std::max(0.5f, (0.4f + 1.2f * LqHash(i, 4) * LqHash(i, 4)) * sc * 1.4f);
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), rr, rr), BgS(0xFFFFFFu, 0.3f + 0.6f * (0.5f + 0.5f * sinf(t * 1.5f + i))));
+        }
+        float pr = S * 0.24f, pcx = x0 + w * 0.66f, pcy = y0 + h * 0.58f;
+        BgBlob(pcx, pcy, pr * 1.55f, pr * 1.55f, c[2], 0.45f);         // atmosphere
+        unsigned pc[3] = { LqMix(c[2], 0xFFFFFFu, 0.35f), c[2], LqDark(c[0], 1.f) }; float pa[3] = { 1, 1, 1 };
+        ID2D1LinearGradientBrush* pb = BgLin(3, pc, pa, pcx - pr * 0.8f, pcy - pr * 0.8f, pcx + pr * 0.9f, pcy + pr * 0.9f);
+        if (pb) gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(pcx, pcy), pr, pr), pb);
+        for (int b = 0; b < 5; b++) {                                  // cloud bands drifting across the face
+            float by = pcy - pr * 0.6f + b * pr * 0.3f, bw = pr * (0.9f - fabsf(b - 2.f) * 0.15f);
+            float off = fmodf(t * 4.f * sc * (1.f + b * 0.3f), bw * 0.6f);
+            BgBlob(pcx - bw * 0.3f + off, by, bw * 0.7f, pr * 0.05f, 0xFFFFFFu, 0.08f);
+        }
+        D2D1::Matrix3x2F keep; gDC->GetTransform(&keep);
+        gDC->SetTransform(D2D1::Matrix3x2F::Rotation(-18.f + 2.f * sinf(t * 0.1f), D2D1::Point2F(pcx, pcy)) * keep);
+        gDC->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(pcx, pcy), pr * 1.75f, pr * 0.36f), BgS(LqMix(c[4], 0xFFFFFFu, 0.4f), 0.55f), std::max(1.f, pr * 0.05f));
+        gDC->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(pcx, pcy), pr * 1.95f, pr * 0.42f), BgS(LqMix(c[4], 0xFFFFFFu, 0.2f), 0.3f), std::max(0.7f, pr * 0.025f));
+        gDC->SetTransform(keep);
+        float ma = t * 0.15f + v, mx2 = pcx + cosf(ma) * pr * 2.3f, my2 = pcy + sinf(ma) * pr * 0.5f;
+        gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(mx2, my2), pr * 0.11f, pr * 0.11f), BgS(0xD8D8E0u, 0.95f));
+        break;
+    }
+    case BK_BLOSSOM: {
+        BgGrad3(x0, y0, w, h, LqMix(c[3], 0x8EC5FCu, 0.5f), LqMix(c[1], 0xFFFFFFu, 0.3f), LqMix(c[2], c[1], 0.5f));
+        BgBlob(x0 + w * 0.75f, y0 + h * 0.25f, S * 0.35f, S * 0.35f, 0xFFF4E0u, 0.6f);
+        for (int k = 0; k < 2; k++) {                                  // soft distant hills
+            D2D1_POINT_2F p[44]; int n = 0;
+            for (int q = 0; q <= 40; q++) { float x = x0 + w * q / 40.f; p[n++] = D2D1::Point2F(x, y0 + h * (0.72f + 0.08f * k) + h * 0.04f * sinf((x - x0) / S * (3.f + k) + k * 2.f + v)); }
+            p[n++] = D2D1::Point2F(x0 + w, y0 + h + 2); p[n++] = D2D1::Point2F(x0, y0 + h + 2);
+            BgPoly(p, n, BgS(LqMix(c[1], c[4], 0.4f + 0.3f * k), 0.75f + 0.2f * k));
+        }
+        D2D1::Matrix3x2F keep; gDC->GetTransform(&keep);
+        for (int i = 0; i < 80; i++) {
+            float sp = (25.f + 30.f * LqHash(i, 2)) * sc, sz = std::max(2.5f, (6.f + 6.f * LqHash(i, 3)) * sc);
+            float y = y0 + fmodf(LqHash(i, 1) * h + t * sp, h + 20) - 10;
+            float x = x0 + fmodf(LqHash(i, 4) * w + t * sp * 0.6f + sinf(t * 0.9f + i) * 22.f * sc + w * 5.f, w);
+            gDC->SetTransform(D2D1::Matrix3x2F::Rotation(t * (40.f + 80.f * LqHash(i, 5)) + i * 37.f, D2D1::Point2F(x, y)) * keep);
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, y), sz, sz * 0.55f), BgS(LqMix(c[1], 0xFFFFFFu, 0.3f * LqHash(i, 6)), 0.85f));
+        }
+        gDC->SetTransform(keep);
+        break;
+    }
+    case BK_UNDER: {
+        BgGrad3(x0, y0, w, h, LqMix(c[2], 0xFFFFFFu, 0.15f), LqDark(c[1], 0.7f), LqDark(c[0], 1.f));
+        for (int k = 0; k < 9; k++) {                                  // light shafts from the surface
+            float cx = x0 + w * (0.08f + 0.11f * k) + sinf(t * 0.25f + k * 1.7f) * w * 0.03f, ww2 = w * (0.025f + 0.03f * LqHash(k, v + 1));
+            D2D1_POINT_2F p[4] = { { cx - ww2, y0 }, { cx + ww2, y0 }, { cx + ww2 * 3.f + w * 0.12f, y0 + h }, { cx - ww2 + w * 0.12f, y0 + h } };
+            unsigned cc[2] = { 0xFFFFFFu, 0xFFFFFFu }; float aa[2] = { 0.16f * (0.6f + 0.4f * sinf(t * 0.7f + k)), 0.f };
+            ID2D1LinearGradientBrush* br = BgLin(2, cc, aa, 0, y0, 0, y0 + h * 0.9f);
+            if (br) BgPoly(p, 4, br);
+        }
+        for (int i = 0; i < 60; i++) {                                 // drifting specks
+            float px2 = x0 + fmodf(LqHash(i, 1) * w + sinf(t * 0.3f + i) * 15.f * sc + w * 5.f, w), py2 = y0 + fmodf(LqHash(i, 2) * h - t * 6.f * sc + h * 10.f, h);
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px2, py2), std::max(0.5f, sc), std::max(0.5f, sc)), BgS(0xFFFFFFu, 0.25f));
+        }
+        for (int i = 0; i < 26; i++) {                                 // bubbles rising
+            float r = (3.f + 10.f * LqHash(i, 3)) * sc + 0.8f, sp = (30.f + 60.f * LqHash(i, 4)) * sc;
+            float by = y0 + h + r - fmodf(LqHash(i, 5) * (h + 2 * r) + t * sp, h + 2 * r);
+            float bx = x0 + LqHash(i, 6) * w + sinf(t * 2.f + i) * 6.f * sc;
+            gDC->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(bx, by), r, r), BgS(0xFFFFFFu, 0.45f), std::max(0.6f, sc));
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(bx - r * 0.35f, by - r * 0.35f), r * 0.25f, r * 0.25f), BgS(0xFFFFFFu, 0.6f));
+        }
+        break;
+    }
+    case BK_WARP: {
+        BgBlob(x0 + w / 2, y0 + h / 2, S * 0.4f, S * 0.4f, c[1], 0.25f);
+        float cx = x0 + w / 2, cy = y0 + h / 2;
+        for (int i = 0; i < 340; i++) {
+            float a = LqHash(i, 1) * 6.2832f, z = 1.f - fmodf(LqHash(i, 2) + t * (0.12f + 0.1f * LqHash(i, 3)), 1.f);
+            float r0 = S * 0.03f / std::max(0.03f, z), r1 = r0 * (1.f + 0.5f * (1.f - z) * (1.f - z));
+            if (r0 > S) continue;
+            D2D1_POINT_2F p[2] = { { cx + cosf(a) * r0, cy + sinf(a) * r0 }, { cx + cosf(a) * r1, cy + sinf(a) * r1 } };
+            unsigned col = LqHash(i, 4) < 0.7f ? 0xFFFFFFu : c[1 + i % 5];
+            BgLine(p, 2, BgS(col, Clamp01((1.f - z) * 1.4f)), std::max(0.6f, (1.6f - z) * sc * 1.5f));
+        }
+        break;
+    }
+    case BK_PLEXUS: {
+        BgGrad(x0, y0, w, h, LqDark(c[0], 1.f), LqDark(c[3], 0.3f));
+        BgBlob(x0 + w * 0.5f, y0 + h * 0.5f, S * 0.5f, S * 0.35f, c[1], 0.2f);
+        const int N = 46; float px2[N], py2[N];
+        for (int i = 0; i < N; i++) {
+            px2[i] = x0 + w * (0.5f + 0.48f * sinf(t * (0.05f + 0.06f * LqHash(i, 1)) + LqHash(i, 2) * 6.28f));
+            py2[i] = y0 + h * (0.5f + 0.46f * sinf(t * (0.04f + 0.05f * LqHash(i, 3)) + LqHash(i, 4) * 6.28f));
+        }
+        float D = S * 0.16f, lw = std::max(0.5f, sc * 1.1f);
+        for (int i = 0; i < N; i++) for (int j = i + 1; j < N; j++) {
+            float dx = px2[i] - px2[j], dy = py2[i] - py2[j], dd = sqrtf(dx * dx + dy * dy);
+            if (dd > D) continue;
+            D2D1_POINT_2F p[2] = { { px2[i], py2[i] }, { px2[j], py2[j] } };
+            BgLine(p, 2, BgS(LqMix(c[1], c[2], LqHash(i, 5)), 0.6f * (1.f - dd / D)), lw);
+        }
+        for (int i = 0; i < N; i++) {
+            BgBlob(px2[i], py2[i], 8.f * sc + 2.f, 8.f * sc + 2.f, c[2], 0.5f);
+            gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px2[i], py2[i]), std::max(0.8f, 2.f * sc), std::max(0.8f, 2.f * sc)), BgS(0xFFFFFFu, 0.9f));
+        }
+        break;
+    }
+    case BK_LOFI: {                                                    // rainy night street
+        float hz = y0 + h * 0.66f;
+        BgGrad(x0, y0, w, hz - y0, LqDark(c[0], 1.f), LqDark(c[1], 0.55f));
+        for (int L = 0; L < 2; L++) {
+            float bw = (34.f - L * 8.f) * sc * 2.f, x = x0 - LqHash(L, 9) * bw; int b = 0;
+            unsigned col = LqMix(LqDark(c[1], 0.4f), 0x000000u, 0.45f + L * 0.25f);
+            while (x < x0 + w) {
+                float ww2 = bw * (0.7f + 0.8f * LqHash(b, L * 11 + v)), hh = h * (0.2f + 0.1f * L + 0.3f * LqHash(b, L * 13 + v + 1)), top = hz - hh;
+                gDC->FillRectangle(D2D1::RectF(x, top, x + ww2, hz), BgS(col, 1.f));
+                float wsz = std::max(1.2f, 3.f * sc * 1.6f), gap = std::max(4.f, wsz * 2.2f);
+                for (float wy = top + gap; wy < hz - gap; wy += gap) for (float wx = x + gap * 0.6f; wx < x + ww2 - gap * 0.6f; wx += gap) {
+                    int id2 = (int)(wx * 7.f + wy * 13.f) + b * 31;
+                    if (LqHash(id2, 2) < 0.55f) continue;
+                    unsigned wc = LqHash(id2, 4) < 0.3f ? c[2] : 0xFFD9A0u;
+                    gDC->FillRectangle(D2D1::RectF(wx, wy, wx + wsz, wy + wsz), BgS(wc, (0.4f + 0.5f * LqHash(id2, 3)) * (L == 1 ? 1.f : 0.6f)));
+                    if (L == 1 && LqHash(id2, 6) < 0.25f) {            // its reflection streak on the wet street
+                        float ry = 2.f * hz - wy, rl = (hz - wy) * 0.6f;
+                        unsigned cc[2] = { wc, wc }; float aa[2] = { 0.22f, 0.f };
+                        ID2D1LinearGradientBrush* br = BgLin(2, cc, aa, 0, hz, 0, ry + rl);
+                        if (br) gDC->FillRectangle(D2D1::RectF(wx, hz, wx + wsz, ry + rl * 0.3f), br);
+                    }
+                }
+                x += ww2 + bw * 0.1f; b++;
+            }
+        }
+        BgGrad(x0, hz, w, y0 + h - hz, LqDark(c[1], 0.35f), LqDark(c[0], 0.9f));
+        for (int k = 0; k < 3; k++) {                                  // neon signs and their glow on the street
+            float nx = x0 + w * (0.2f + 0.3f * k + 0.05f * LqHash(k, v)), ny = hz - h * (0.18f + 0.1f * LqHash(k, v + 3));
+            float fl = (LqHash((int)(t * 6.f) + k * 17, 3) < 0.04f) ? 0.3f : 1.f;
+            BgBlob(nx, ny, S * 0.06f, S * 0.03f, c[2 + k % 3], 0.8f * fl);
+            gDC->FillRectangle(D2D1::RectF(nx - S * 0.03f, ny - S * 0.006f, nx + S * 0.03f, ny + S * 0.006f), BgS(LqMix(c[2 + k % 3], 0xFFFFFFu, 0.5f), 0.9f * fl));
+            BgBlob(nx, 2.f * hz - ny, S * 0.05f, S * 0.09f, c[2 + k % 3], 0.35f * fl);
+        }
+        int N = std::max(40, (int)(140 * std::min(1.f, sc * 1.5f)));
+        for (int i = 0; i < N; i++) {
+            float sp = (600.f + 400.f * LqHash(i, 2)) * sc, len = (12.f + 18.f * LqHash(i, 3)) * sc;
+            float y = y0 + fmodf(LqHash(i, 1) * (h + len) + t * sp, h + len) - len, x = x0 + LqHash(i, 4) * w;
+            D2D1_POINT_2F p[2] = { { x, y }, { x - len * 0.1f, y + len } };
+            BgLine(p, 2, BgS(0xCFE3FFu, 0.3f + 0.25f * LqHash(i, 5)), std::max(0.7f, 1.2f * sc));
+        }
+        break;
+    }
+    case BK_VALLEY: {                                                  // layered landscape drifting slowly, with clouds and birds
+        BgGrad3(x0, y0, w, h * 0.8f, LqMix(c[4], 0x7FB2E5u, 0.4f), LqMix(c[1], 0xFFFFFFu, 0.35f), LqMix(c[1], c[3], 0.5f));
+        float sx = x0 + w * (0.3f + 0.4f * LqHash(v, 3)), sy = y0 + h * 0.36f;
+        BgBlob(sx, sy, S * 0.3f, S * 0.3f, c[3], 0.5f);
+        gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(sx, sy), S * 0.05f, S * 0.05f), BgS(LqMix(c[3], 0xFFFFFFu, 0.6f), 1.f));
+        for (int i = 0; i < 7; i++) {
+            float cx = x0 + fmodf(LqHash(i, v + 3) * w * 1.4f + t * (5.f + 5.f * LqHash(i, 5)) * sc, w * 1.4f) - w * 0.2f, cy = y0 + h * (0.1f + 0.25f * LqHash(i, 4));
+            BgBlob(cx, cy, S * 0.1f, S * 0.03f, 0xFFFFFFu, 0.35f);
+            BgBlob(cx + S * 0.05f, cy - S * 0.01f, S * 0.07f, S * 0.03f, 0xFFFFFFu, 0.3f);
+        }
+        for (int k = 0; k < 5; k++) {
+            D2D1_POINT_2F p[70]; int n = 0;
+            float base = y0 + h * (0.5f + 0.1f * k), A = h * (0.09f - 0.01f * k), drift = t * (1.5f + 3.f * k) * sc;
+            unsigned col = LqMix(LqMix(c[1], 0xFFFFFFu, 0.4f), LqDark(c[2], 0.35f), 0.2f + 0.2f * k);
+            for (int q = 0; q <= 64; q++) {
+                float x = x0 + w * q / 64.f, u = (x - x0 + drift) / S * (2.f + k) + k * 5.3f + v;
+                p[n++] = D2D1::Point2F(x, base - A * (0.6f * sinf(u) + 0.3f * sinf(u * 2.3f + 1.f) + 0.1f * sinf(u * 5.1f)));
+            }
+            p[n++] = D2D1::Point2F(x0 + w, y0 + h + 2); p[n++] = D2D1::Point2F(x0, y0 + h + 2);
+            BgPoly(p, n, BgS(col, 1.f));
+            if (k >= 2) for (int q = 0; q < 22; q++) {                 // trees on the nearer hills
+                float tx = x0 + fmodf(LqHash(q, k * 7 + v) * w * 1.2f - drift + w * 10.f, w * 1.2f) - w * 0.1f;
+                float u = (tx - x0 + drift) / S * (2.f + k) + k * 5.3f + v;
+                float ty = base - A * (0.6f * sinf(u) + 0.3f * sinf(u * 2.3f + 1.f) + 0.1f * sinf(u * 5.1f));
+                float th = h * (0.025f + 0.012f * k) * (0.7f + 0.6f * LqHash(q, k)), tw = th * 0.35f;
+                D2D1_POINT_2F tp[3] = { { tx, ty - th }, { tx + tw, ty + 2 }, { tx - tw, ty + 2 } };
+                BgPoly(tp, 3, BgS(LqDark(col, 0.75f), 1.f));
+            }
+        }
+        for (int i = 0; i < 6; i++) {                                  // birds
+            float bx = x0 + fmodf(LqHash(i, 30) * w + t * (20.f + 10.f * LqHash(i, 31)) * sc + w * 5.f, w * 1.2f) - w * 0.1f, by = y0 + h * (0.15f + 0.2f * LqHash(i, 32));
+            float flap = sinf(t * 6.f + i * 2.f) * 3.f * sc, bs = 6.f * sc + 1.f;
+            D2D1_POINT_2F p[3] = { { bx - bs, by - flap }, { bx, by }, { bx + bs, by - flap } };
+            BgLine(p, 3, BgS(0x202020u, 0.7f), std::max(0.7f, 1.2f * sc));
+        }
+        break;
+    }
     case BK_MESH: {
         static const float bp[5][6] = { { 0.22f, 0.30f, 0.22f, 0.18f, 0.071f, 0.52f }, { 0.78f, 0.25f, 0.20f, 0.22f, 0.053f, 0.46f }, { 0.55f, 0.80f, 0.28f, 0.16f, 0.061f, 0.55f },
                                         { 0.10f, 0.85f, 0.18f, 0.20f, 0.083f, 0.40f }, { 0.92f, 0.78f, 0.16f, 0.24f, 0.047f, 0.42f } };
@@ -7213,6 +7470,154 @@ static void BgSync() {
         gBgNew = false;
     }
 }
+// ================================================================== glass panels
+// With a backdrop, every card and bar is a slab of liquid glass over it: the backdrop behind is blurred,
+// bent hard at the rim with the same curve as OverShifted's LiquidGlass (f(x) = 1 - b(ce)^(-dx-a)),
+// with fine grain, a light top-left rim and a darker bottom-right one, a soft shadow and a rim light from the mouse.
+static ID2D1Bitmap1 *gGlBack = nullptr, *gGlMap = nullptr, *gGlNoise = nullptr;
+static ID2D1Effect *gGlBlur = nullptr, *gGlDisp = nullptr, *gGlSat = nullptr;
+static ID2D1BitmapBrush1* gGlNoiseBr = nullptr; static ID2D1ImageBrush* gGlBr = nullptr; static ID2D1RadialGradientBrush* gGlRim = nullptr;
+static void* gGlOwner = nullptr;
+struct GlPane { float x, y, w, h, r; };
+static std::vector<GlPane> gGlPanes, gGlPrev; static unsigned long long gGlKey = 1; static int gGlMW = 0, gGlMH = 0; static std::vector<UINT32> gGlMapPx;
+static const float GL_CELL = 2.f, GL_MAXOFF = 90.f;
+static void GlFree() {
+    SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat);
+    SafeRelease(gGlNoiseBr); SafeRelease(gGlBr); SafeRelease(gGlRim); gGlOwner = nullptr; gGlKey = 1; gGlMW = gGlMH = 0;
+}
+static bool GlassFx() { return BdActive(); }                            // glass panels bend the backdrop, so they need one
+static const GUID kGlBlur = { 0x1feb6d69, 0x2fe6, 0x4ac9, { 0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5 } };
+static const GUID kGlDisp = { 0xedc48364, 0x0417, 0x4111, { 0x94, 0x50, 0x43, 0x84, 0x5f, 0xa9, 0xf8, 0x90 } };
+static const GUID kGlColor = { 0x921f03d6, 0x641c, 0x47df, { 0x85, 0x2d, 0xb4, 0xbb, 0x61, 0x53, 0xae, 0x11 } };
+// Blur sigma (DIPs), tint and grain for each glass look.
+static void GlLook(float& sigma, unsigned& tint, float& tintA, float& grain) {
+    float fr = gGlassFrost / 50.f;                                       // Frost slider scales the blur (25 = the look's own)
+    switch (gGlassLook) {
+    case 0: sigma = 1.5f * fr; tint = 0xFFFFFFu; tintA = 0.02f; grain = 0.6f; break;           // clear
+    default: sigma = 7.f * fr; tint = 0xFFFFFFu; tintA = 0.07f; grain = 1.f; break;            // regular
+    case 2: sigma = 14.f * fr; tint = 0x0A0A10u; tintA = 0.42f; grain = 0.8f; break;           // thick
+    case 3: { sigma = 9.f * fr; unsigned tc = (unsigned)gGlassTint; tint = tc & 0xFFFFFFu; tintA = 0.18f + 0.3f * ((tc >> 24) / 255.f); grain = 1.f; break; }   // tinted
+    }
+}
+static bool GlMake(D2D1_SIZE_U ps, float dpx) {
+    if (gGlOwner != (void*)gDC) {
+        GlFree(); gGlOwner = gDC;
+        if (FAILED(gDC->CreateEffect(kGlBlur, &gGlBlur))) { GlFree(); gGlOwner = gDC; return false; }
+        gGlBlur->SetValue(2, (UINT32)1);                                 // hard edges: no dark halo at the window edge
+        if (SUCCEEDED(gDC->CreateEffect(kGlColor, &gGlSat))) {          // glass makes colours a touch richer and brighter
+            float s2 = 1.18f, lr = 0.2126f, lg = 0.7152f, lb = 0.0722f, b0 = 0.025f;
+            gGlSat->SetValue(0, D2D1::Matrix5x4F(lr * (1 - s2) + s2, lr * (1 - s2), lr * (1 - s2), 0, lg * (1 - s2), lg * (1 - s2) + s2, lg * (1 - s2), 0,
+                                                 lb * (1 - s2), lb * (1 - s2), lb * (1 - s2) + s2, 0, 0, 0, 0, 1, b0, b0, b0, 0));
+            gGlSat->SetInputEffect(0, gGlBlur);
+        }
+        if (SUCCEEDED(gDC->CreateEffect(kGlDisp, &gGlDisp))) {
+            gGlDisp->SetValue(1, (UINT32)0); gGlDisp->SetValue(2, (UINT32)1);   // x from red, y from green
+            if (gGlSat) gGlDisp->SetInputEffect(0, gGlSat); else gGlDisp->SetInputEffect(0, gGlBlur);
+        }
+        const int N = 128; std::vector<UINT32> np((size_t)N * N);       // grain tile
+        for (int i = 0; i < N * N; i++) {
+            float v = LqHash(i, 77) * 2.f - 1.f; UINT32 a = (UINT32)lroundf(fabsf(v) * 0.09f * 255.f);
+            np[i] = (a << 24) | (v > 0 ? (a << 16) | (a << 8) | a : 0u);
+        }
+        gDC->CreateBitmap(D2D1::SizeU(N, N), np.data(), N * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gGlNoise);
+        if (gGlNoise) gDC->CreateBitmapBrush(gGlNoise, D2D1::BitmapBrushProperties1(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR), &gGlNoiseBr);
+        ID2D1GradientStopCollection* gs = nullptr;
+        D2D1_GRADIENT_STOP st[2] = { { 0.f, D2D1::ColorF(1, 1, 1, 1) }, { 1.f, D2D1::ColorF(1, 1, 1, 0) } };
+        if (SUCCEEDED(gDC->CreateGradientStopCollection(st, 2, &gs))) { gDC->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 200.f, 200.f), gs, &gGlRim); gs->Release(); }
+    }
+    if (!gGlBlur) return false;
+    if (!gGlBack || gGlBack->GetPixelSize().width != ps.width || gGlBack->GetPixelSize().height != ps.height) {
+        SafeRelease(gGlBack); SafeRelease(gGlBr);
+        gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gGlBack);
+    }
+    return gGlBack != nullptr;
+}
+// The lens map: how far each spot of each pane bends what's behind it (rebuilt only when the panes move).
+static void GlBuildMap(float ww, float wh) {
+    int mw = std::max(8, (int)ceilf(ww / GL_CELL)), mh = std::max(8, (int)ceilf(wh / GL_CELL));
+    unsigned long long key = 1469598103934665603ULL ^ (unsigned long long)(mw * 7919 + mh) ^ (unsigned long long)gGlassRefr * 1000003ULL;
+    for (auto& p : gGlPrev) { float v[5] = { p.x, p.y, p.w, p.h, p.r }; for (float f : v) { key ^= (unsigned long long)(long long)lroundf(f * 2.f); key *= 1099511628211ULL; } }
+    if (key == gGlKey && gGlMap) return;
+    gGlKey = key;
+    if (mw != gGlMW || mh != gGlMH) { gGlMW = mw; gGlMH = mh; SafeRelease(gGlMap); }
+    gGlMapPx.assign((size_t)mw * mh, 0xFF808080u);
+    const float A = 0.7f, Bc = 2.3f, D = 6.9f, lnCE = logf(5.2f * 2.718281828459045f), fp = gGlassRefr / 100.f;
+    for (auto& p : gGlPrev) {
+        float Rn = std::max(30.f, std::min(110.f, std::min(p.w, p.h) * 0.5f)), band = Rn * 0.32f;
+        int i0 = std::max(0, (int)floorf(p.x / GL_CELL)), i1 = std::min(mw - 1, (int)ceilf((p.x + p.w) / GL_CELL));
+        int j0 = std::max(0, (int)floorf(p.y / GL_CELL)), j1 = std::min(mh - 1, (int)ceilf((p.y + p.h) / GL_CELL));
+        float cx = p.x + p.w / 2, cy = p.y + p.h / 2, r = std::min(p.r, std::min(p.w, p.h) / 2), hx = p.w / 2 - r, hy = p.h / 2 - r;
+        for (int j = j0; j <= j1; j++) for (int i = i0; i <= i1; i++) {
+            float px = (i + 0.5f) * GL_CELL - cx, py = (j + 0.5f) * GL_CELL - cy;
+            float qx = fabsf(px) - hx, qy = fabsf(py) - hy, sx = px < 0 ? -1.f : 1.f, sy = py < 0 ? -1.f : 1.f;
+            float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f), ol = sqrtf(ox * ox + oy * oy);
+            float sdf = ol + std::min(std::max(qx, qy), 0.f) - r;
+            if (sdf > 0.f) continue;
+            size_t k = (size_t)j * mw + i;
+            float dist = -sdf;
+            if (dist >= band) { gGlMapPx[k] = 0xFF808080u; continue; }        // later panes cover earlier ones
+            float nx, ny;
+            if (qx > 0 && qy > 0) { nx = ox / ol * sx; ny = oy / ol * sy; } else if (qx > qy) { nx = sx; ny = 0.f; } else { nx = 0.f; ny = sy; }
+            float f = 1.f - Bc * expf((-D * (dist / Rn) - A) * lnCE);
+            float s = powf(std::max(1e-3f, f), fp), off = std::min(GL_MAXOFF, (1.f - s) * Rn);
+            float dx = -nx * off, dy = -ny * off;                       // look further inside: the rim stretches what's behind
+            UINT32 rr = (UINT32)std::max(0L, std::min(255L, lroundf(127.5f + dx / (2.f * GL_MAXOFF) * 255.f)));
+            UINT32 gg = (UINT32)std::max(0L, std::min(255L, lroundf(127.5f + dy / (2.f * GL_MAXOFF) * 255.f)));
+            gGlMapPx[k] = 0xFF000000u | (rr << 16) | (gg << 8) | 128u;
+        }
+    }
+    if (!gGlMap) gDC->CreateBitmap(D2D1::SizeU(mw, mh), gGlMapPx.data(), (UINT32)mw * 4,
+        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f / GL_CELL, 96.f / GL_CELL), &gGlMap);
+    else gGlMap->CopyFromMemory(nullptr, gGlMapPx.data(), (UINT32)mw * 4);
+}
+// After the backdrop is in gGlBack: blur it, bend it, and make the brush panes fill with.
+static void GlPrepare(float ww, float wh) {
+    GlBuildMap(ww, wh);
+    gGlPrev.swap(gGlPanes); gGlPanes.clear();
+    float sigma; unsigned tint; float ta, gr; GlLook(sigma, tint, ta, gr);
+    gGlBlur->SetInput(0, gGlBack);
+    gGlBlur->SetValue(0, std::max(0.01f, sigma));
+    ID2D1Effect* last = gGlSat ? gGlSat : gGlBlur;
+    if (gGlDisp && gGlMap) { gGlDisp->SetInput(1, gGlMap); gGlDisp->SetValue(0, 2.f * GL_MAXOFF); last = gGlDisp; }
+    ID2D1Image* out = nullptr; last->GetOutput(&out);
+    if (!out) return;
+    if (!gGlBr) gDC->CreateImageBrush(out, D2D1::ImageBrushProperties(D2D1::RectF(0, 0, ww, wh), D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR), &gGlBr);
+    if (gGlBr) { gGlBr->SetImage(out); D2D1_RECT_F sr = D2D1::RectF(0, 0, ww, wh); gGlBr->SetSourceRectangle(&sr); }
+    out->Release();
+}
+// Fills a rounded rect with liquid glass. Returns false when glass panels are off (caller draws its normal fill).
+static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow) {
+    if (!GlassFx() || !gGlBr || w <= 2 || h <= 2) return false;
+    D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
+    gGlPanes.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11 });
+    D2D1::Matrix3x2F inv = T; if (!inv.Invert()) return false;
+    if (shadow) for (int i = 4; i >= 1; --i) FillRR(x - i * 1.5f, y - i * 1.5f + 5, w + i * 3.f, h + i * 3.f, r + i * 1.5f, D2D1::ColorF(0, 0, 0, 0.045f * gA));
+    gGlBr->SetTransform(inv); gGlBr->SetOpacity(Clamp01(gA));
+    if (r <= 0.01f) C->rt->FillRectangle(Rc(x, y, w, h), gGlBr);
+    else C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), gGlBr);
+    float sigma; unsigned tint; float ta, gr; GlLook(sigma, tint, ta, gr);
+    FillRR(x, y, w, h, r, D2D1::ColorF(((tint >> 16) & 255) / 255.f, ((tint >> 8) & 255) / 255.f, (tint & 255) / 255.f, ta * gA));
+    float wash = 0.5f * (1.f - gGlassPanel / 100.f);                      // keeps text readable over bright backdrops
+    if (wash > 0.01f) FillRR(x, y, w, h, r, D2D1::ColorF(0.03f, 0.03f, 0.04f, wash * gA));
+    if (gGlNoiseBr && gGlassGrain > 0) {
+        gGlNoiseBr->SetTransform(inv); gGlNoiseBr->SetOpacity(Clamp01(gr * gGlassGrain / 90.f * gA));
+        if (r <= 0.01f) C->rt->FillRectangle(Rc(x, y, w, h), gGlNoiseBr); else C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), gGlNoiseBr);
+    }
+    if (r > 0.01f) {                                                      // glow: light from the top left, shade bottom right
+        ID2D1LinearGradientBrush* lb = nullptr; ID2D1GradientStopCollection* gs = nullptr;
+        D2D1_GRADIENT_STOP st[3] = { { 0.f, D2D1::ColorF(1, 1, 1, 0.42f * gA) }, { 0.5f, D2D1::ColorF(1, 1, 1, 0.04f * gA) }, { 1.f, D2D1::ColorF(0, 0, 0, 0.35f * gA) } };
+        if (SUCCEEDED(C->rt->CreateGradientStopCollection(st, 3, &gs)) &&
+            SUCCEEDED(C->rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x + w, y + h)), gs, &lb)))
+            C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 1.f, y + 1.f, w - 2.f, h - 2.f), std::max(0.f, r - 1.f), std::max(0.f, r - 1.f)), lb, 2.f);
+        SafeRelease(lb); SafeRelease(gs);
+        if (gGlRim && gMX > -100) {                                       // the edge catches the light where the mouse is
+            D2D1_POINT_2F m = inv.TransformPoint(D2D1::Point2F(gMX, gMY));
+            gGlRim->SetCenter(m); gGlRim->SetRadiusX(220.f); gGlRim->SetRadiusY(220.f); gGlRim->SetOpacity(Clamp01(0.6f * gA));
+            C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1.f, h - 1.f), r, r), gGlRim, 1.3f);
+        }
+    } else FillRR(x, y, w, 1, 0, Cc(255, 255, 255, 0.10f));
+    return true;
+}
 // Paints the chosen backdrop as the window background.
 static bool BdDraw() {
     if (!BdActive() || !BdReady()) return false;
@@ -7221,13 +7626,28 @@ static bool BdDraw() {
     D2D1::Matrix3x2F keep; gDC->GetTransform(&keep);
     gDC->SetTransform(D2D1::Matrix3x2F::Identity());
     float sA = gA; gA = 1.f;
-    gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), sh), nullptr);
-    gDC->PushAxisAlignedClip(D2D1::RectF(0, 0, ww, wh), D2D1_ANTIALIAS_MODE_ALIASED);
-    BgPaint(gBgSel, 0, 0, ww, wh, (gAnim && gAmbient) ? gTime : 3.f);
-    float dim = (1.f - gGlassAmt / 100.f) * 0.75f;                     // See-through: how bright the backdrop shows
-    if (dim > 0.01f) gDC->FillRectangle(D2D1::RectF(0, 0, ww, wh), B(D2D1::ColorF(0, 0, 0, dim)));
-    gDC->PopAxisAlignedClip();
-    gDC->PopLayer();
+    float tt = (gAnim && gBgAnim) ? gTime : 3.f, dim = (1.f - gGlassAmt / 100.f) * 0.75f;   // See-through: how bright the backdrop shows
+    ID2D1Image* back = nullptr; gDC->GetTarget(&back);
+    ID2D1Bitmap1* tb = nullptr; D2D1_SIZE_U ps = { 0, 0 };
+    if (back && SUCCEEDED(back->QueryInterface(__uuidof(ID2D1Bitmap1), (void**)&tb))) { ps = tb->GetPixelSize(); tb->Release(); }
+    float dpx, dpy; gDC->GetDpi(&dpx, &dpy);
+    if (ps.width && GlMake(ps, dpx)) {                                  // glass panels: keep the backdrop to bend it
+        gDC->SetTarget(gGlBack);
+        gDC->Clear(D2D1::ColorF(0, 0, 0, 1));
+        BgPaint(gBgSel, 0, 0, ww, wh, tt);
+        if (dim > 0.01f) gDC->FillRectangle(D2D1::RectF(0, 0, ww, wh), B(D2D1::ColorF(0, 0, 0, dim)));
+        gDC->SetTarget(back);
+        gDC->DrawBitmap(gGlBack, D2D1::RectF(0, 0, ww, wh), sh, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        GlPrepare(ww, wh);
+    } else {
+        gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), sh), nullptr);
+        gDC->PushAxisAlignedClip(D2D1::RectF(0, 0, ww, wh), D2D1_ANTIALIAS_MODE_ALIASED);
+        BgPaint(gBgSel, 0, 0, ww, wh, tt);
+        if (dim > 0.01f) gDC->FillRectangle(D2D1::RectF(0, 0, ww, wh), B(D2D1::ColorF(0, 0, 0, dim)));
+        gDC->PopAxisAlignedClip();
+        gDC->PopLayer();
+    }
+    SafeRelease(back);
     gA = sA;
     gDC->SetTransform(keep);
     return true;
@@ -7272,7 +7692,7 @@ static void BgTileDraw(int id, float x, float y, float w, float h, float hv, boo
             if (id == 0 && !gBgBmp) {
                 gDC->FillRectangle(Rc(x, y, w, h), BgS(0x101014u, 1.f));
                 for (int q = 0; q < 2; q++) gDC->FillRectangle(q ? Rc(x + w / 2 - 1, y + h / 2 - 15, 2, 20) : Rc(x + w / 2 - 10, y + h / 2 - 6, 20, 2), BgS(0xFFFFFFu, 0.85f));
-            } else BgPaint(id, x, y, w, h, gAnim ? gTime : 3.f);
+            } else BgPaint(id, x, y, w, h, (gAnim && gBgAnim) ? gTime : 3.f);
             gA = sA;
             unsigned cc[2] = { 0x000000u, 0x000000u }; float aa[2] = { 0.f, 0.65f };
             ID2D1LinearGradientBrush* sb = BgLin(2, cc, aa, 0, y + h - 24, 0, y + h);
@@ -7318,8 +7738,8 @@ static ID2D1Bitmap1 *gLensScene = nullptr, *gLensRead = nullptr, *gLensOut = nul
 static float gLensA = 0.f, gLensAV = 0.f;
 static std::vector<UINT32> gLensReg, gLensPx; static std::vector<float> gLensCh[3], gLensTmp;
 static void LensFree() { SafeRelease(gLensScene); SafeRelease(gLensRead); SafeRelease(gLensOut); gLensOwner = nullptr; }
-static bool LensWanted() { return gLensOn && gUseSwap && gDC && !gTun && gMX > -100.f && IsWindowVisible(hWnd) && !IsIconic(hWnd); }
-static bool LensActive() { return gLensOn && gUseSwap && gDC && !gTun && gLensA > 0.004f; }
+static bool LensWanted() { return gLensOn && BdActive() && gUseSwap && gDC && !gTun && gMX > -100.f && IsWindowVisible(hWnd) && !IsIconic(hWnd); }
+static bool LensActive() { return gLensOn && BdActive() && gUseSwap && gDC && !gTun && gLensA > 0.004f; }
 static bool LensUpdate(float dt) {
     dt = std::min(dt, 0.05f);
     bool want = LensWanted();
@@ -7408,7 +7828,7 @@ static void LensEnd(ID2D1Image* back) {
     float dpx, dpy; gDC->GetDpi(&dpx, &dpy); float k = dpx / 96.f;
     D2D1_SIZE_U ss = gLensScene->GetPixelSize();
     float hs = gLensSize * 0.5f * k, cx = gMX * k, cy = gMY * k;
-    float sigma = 0.043f * hs * gLensBlur / 100.f;
+    float sigma = 0.f;                                                 // always clear glass
     int m = (int)ceilf(3.f * sigma) + 2;
     int lx0 = (int)floorf(cx - hs), ly0 = (int)floorf(cy - hs), ow = (int)ceilf(2.f * hs) + 2, oh = ow;
     int rx0 = std::max(0, lx0 - m), ry0 = std::max(0, ly0 - m), rx1 = std::min((int)ss.width, lx0 + ow + m), ry1 = std::min((int)ss.height, ly0 + oh + m);
@@ -7848,7 +8268,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
         if (ctrl && vk == 'Z' && !gShare && !gWiz) { DoUndoRedo(false); return 0; }
         if (ctrl && (vk == 'Y' || (vk == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000)))) { DoUndoRedo(true); return 0; }
-        if (ctrl && vk >= '1' && vk <= '8' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
+        if (ctrl && vk >= '1' && vk <= '8' && !gSettings && !gCompact && !gWiz) { GoPage(NAV_ORDER[vk - '1']); return 0; }
         break;
     }
     case WM_CHAR: case WM_SYSCHAR:
@@ -8113,7 +8533,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     RememberModes();
     if (gGuardOn) GuardArm();
     gStartup = GetStartup();
-    gNavSp.x = NAVY + gPage * NAVS; gTabSp.x = SPX + 30; gCTabSp.x = gCTab * CW; gCPillSp.x = 14.f + gCTab * CTW;
+    gNavSp.x = NAVY + NAV_SLOT[gPage] * NAVS; gTabSp.x = SPX + 30 + STAB_SLOT[gSetTab] * 120.f; gCTabSp.x = CSLOT[gCTab] * CW; gCPillSp.x = 14.f + CSLOT[gCTab] * CTW;
 
     {
         POINT o0 = { 0, 0 }; float ps = MonScale(MonitorFromPoint(o0, MONITOR_DEFAULTTOPRIMARY));
@@ -8157,7 +8577,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         for (int p = 0; p < NPAGES; p++) { gPage = p; gPageT = 1.f; gPageClock = 10.f; RenderMain(); }
         gSettings = true; gSetSp.x = 1.f;
         for (int t = 0; t < 6; t++) { gSetTab = t; gTabClock = 10.f; RenderMain(); }
-        gSettings = false; gSetSp.x = 0.f; gSetTab = 0; gPage = 0; gPageT = 0.f;
+        gSettings = false; gSetSp.x = 0.f; gSetTab = 1; gPage = 0; gPageT = 0.f;
         gCompact = true; RenderMain();
         gCompact = c0; gPageClock = 0.f; gIntroT = 0.f;
     }
