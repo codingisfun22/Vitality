@@ -24,6 +24,7 @@
 #include <d2d1_1helper.h>
 #include <commdlg.h>
 #include <winhttp.h>
+#include <dcomp.h>
 #include <dwrite.h>
 #include <dwrite_1.h>
 #include <algorithm>
@@ -357,6 +358,7 @@ static bool gXOn = false, gXAds = false, gXRec = false, gXHideFocus = false, gXG
 static int  gXCat = 0, gXTab = 0, gXColEl = 0, gXBg = 0, gXZoom = 2, gXSelMine = -1, gXSelPre = 0;
 static float gXGPos = 0.f, gXGTgt = 0.f, gXGVel = 0.f, gXGy0 = 0.f, gXGp0 = 0.f, gXGMoved = 0.f, gXPop = 0.f;
 static bool gXGDrag = false; static int gXGItem = -1; static LARGE_INTEGER gXGT; static std::vector<unsigned> gCPRecent;
+static bool gXCursor = false, gXCurApplied = false; static unsigned long long gXCurHash = 0;
 static bool gXTest = false; static float gXTestT = 0.f, gXFireT = 0.f; static int gXCDrag = -1, gXCZone = 0;
 
 static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
@@ -637,6 +639,7 @@ static int GuardMain(DWORD pid) {
     if (!pr || !g) return 0;
     WaitForSingleObject(pr, INFINITE);
     if (g->clean) return 0;
+    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);         // normal mouse cursor back
     for (int i = 0; i < g->nMon && i < MAXMON; i++) {
         WORD r[3][256];
         if (g->rampOk[i]) memcpy(r, g->ramp[i], sizeof r);
@@ -699,10 +702,11 @@ static std::wstring BindText(const Bind& b) {
 }
 
 // ================================================================== INI + startup
-static const wchar_t* APP_VER = L"1.1.0";
+static const wchar_t* APP_VER = L"1.2.0";
 static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2 update available, 3 failed, 4 checking
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
 static bool gResStretch = false, gResRaw = false;
+static bool gComp = false, gCompActive = false, gGlass = false, gGlassBlur = true; static int gGlassAmt = 60;
 struct DMode { int w, h, hz; };
 static std::vector<DMode> gCustom;                  // your own resolutions (hz 0 = best available)
 static std::wstring gCustW, gCustH, gCustHz;
@@ -735,7 +739,8 @@ static void WriteIniNow() {
     WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY); WI(L"App", L"ZoomFollow", gZoomFollow);
     WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
-    WI(L"Crosshair", L"On", gXOn); WI(L"Crosshair", L"Ads", gXAds); WI(L"Crosshair", L"Rec", gXRec); WI(L"Crosshair", L"Focus", gXHideFocus);
+    WI(L"App", L"Glass", gGlass); WI(L"App", L"GlassAmt", gGlassAmt); WI(L"App", L"GlassBlur", gGlassBlur);
+    WI(L"Crosshair", L"On", gXOn); WI(L"Crosshair", L"Cursor", gXCursor); WI(L"Crosshair", L"Ads", gXAds); WI(L"Crosshair", L"Rec", gXRec); WI(L"Crosshair", L"Focus", gXHideFocus);
     WI(L"Crosshair", L"GameWin", gXGameWin); WI(L"Crosshair", L"Crisp", gXCrisp); WI(L"Crosshair", L"Cat", gXCat); WI(L"Crosshair", L"Tab", gXTab);
     WI(L"Crosshair", L"Bg", gXBg); WI(L"Crosshair", L"Zoom", gXZoom); WI(L"Crosshair", L"SelMine", gXSelMine); WI(L"Crosshair", L"SelPre", gXSelPre);
     WS(L"Crosshair", L"Cur", XhCode(gX)); WI(L"Crosshair", L"Mine", (int)gXMine.size());
@@ -804,7 +809,8 @@ static void LoadIni() {
     gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0; gResRaw = RI(L"App", L"ResRaw", 0) != 0;
     {
         XhInitPresets();
-        gXOn = RI(L"Crosshair", L"On", 0) != 0; gXAds = RI(L"Crosshair", L"Ads", 0) != 0; gXRec = RI(L"Crosshair", L"Rec", 0) != 0;
+        gGlass = RI(L"App", L"Glass", 0) != 0; gGlassAmt = std::max(0, std::min(100, RI(L"App", L"GlassAmt", 60))); gGlassBlur = RI(L"App", L"GlassBlur", 1) != 0;
+        gXOn = RI(L"Crosshair", L"On", 0) != 0; gXCursor = RI(L"Crosshair", L"Cursor", 0) != 0; gXAds = RI(L"Crosshair", L"Ads", 0) != 0; gXRec = RI(L"Crosshair", L"Rec", 0) != 0;
         gXHideFocus = RI(L"Crosshair", L"Focus", 0) != 0; gXGameWin = RI(L"Crosshair", L"GameWin", 0) != 0; gXCrisp = RI(L"Crosshair", L"Crisp", 1) != 0;
         gXCat = std::max(0, std::min(8, RI(L"Crosshair", L"Cat", 0))); gXTab = std::max(0, std::min(10, RI(L"Crosshair", L"Tab", 0)));
         gXBg = std::max(0, std::min(5, RI(L"Crosshair", L"Bg", 0))); gXZoom = RI(L"Crosshair", L"Zoom", 2); if (gXZoom != 1 && gXZoom != 2 && gXZoom != 4) gXZoom = 2;
@@ -919,6 +925,11 @@ static ID2D1Factory* gD2D = nullptr; static IDWriteFactory* gDW = nullptr; stati
 struct Ctx { ID2D1RenderTarget* rt = nullptr; ID2D1SolidColorBrush* br = nullptr; ID2D1RadialGradientBrush* rad = nullptr; ID2D1LinearGradientBrush* lin = nullptr; };
 static Ctx* C = nullptr; static Ctx gMainCtx; static ID2D1HwndRenderTarget* gHwndRT = nullptr;
 static ID2D1Factory1* gD2D1 = nullptr; static ID3D11Device* gD3D = nullptr; static IDXGISwapChain1* gSwap = nullptr; static HANDLE gSwapWait = nullptr;
+// glass mode: the window is drawn through DirectComposition with real per-pixel transparency
+static IDCompositionDevice* gDcDev = nullptr; static IDCompositionTarget* gDcTgt = nullptr; static IDCompositionVisual* gDcVis = nullptr;
+static bool GlassOn() { return gGlass && gCompActive; }
+static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; }       // background opacity
+static float GCard() { return GlassOn() ? std::min(0.86f, 0.16f + 0.72f * GBg()) : 0.86f; }
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
 static float gA = 1.f;
 static std::wstring gFam = L"Segoe UI";
@@ -1107,6 +1118,9 @@ static void SetTimerZoom();
 static void ShowToast(const std::wstring& t, const std::wstring& v, float frac);
 static void Identify();
 static void ToggleCompact();
+static void ApplyBackdrop();
+static void XCursorUpdate();
+static void XCursorRestore();
 static int FirstActiveGpu();
 static int WVibGet();
 static void WVibSet(int b);
@@ -2528,6 +2542,8 @@ static void BuildPartPopups(int page, float ox, float pw, int m) {
             TGR(L"Hide while aiming", L"While you hold right mouse", []() { return gXAds ? 1 : 0; }, [](int v) { gXAds = v != 0; SetTimerZoom(); SaveIni(); });
             TGR(L"Hide from capture", L"Screenshots, recordings and streams", []() { return gXRec ? 1 : 0; }, [](int v) { gXRec = v != 0; SaveIni(); });
             TGR(L"Hide over Vitality", L"While this window is in front", []() { return gXHideFocus ? 1 : 0; }, [](int v) { gXHideFocus = v != 0; SaveIni(); });
+            TGR(L"Replace mouse cursor", L"Use this crosshair as your Windows arrow", []() { return gXCursor ? 1 : 0; },
+                [](int v) { gXCursor = v != 0; XCursorUpdate(); SaveIni(); ShowToast(L"CURSOR", gXCursor ? L"Crosshair" : L"Normal", -1.f); });
             NOTE(L"Ctrl+Alt+X turns it on or off anywhere. Shows over borderless and windowed games.");
             break;
         }
@@ -2965,6 +2981,15 @@ static void BuildUI() {
         TG(PG_S3, rx, SPY + 146, cw, L"Restore screens if Vitality crashes", false, []() { return gGuardOn ? 1 : 0; },
            [](int v) { gGuardOn = v != 0; if (gGuardOn) GuardArm(); else GuardDisarm(); SaveIni(); });
         LB(PG_S3, rx, SPY + 188, cw, 120, L"Closing Vitality always puts gamma, GPU vibrance and the color layer back to normal, and so does signing out or shutting down. With this on, a tiny watchdog also restores them if Vitality crashes or is ended from Task Manager.", 2);
+        TG(PG_S2, rx, SPY + 222, cw, L"Glass mode\nSee-through window, solid controls", false, []() { return gGlass ? 1 : 0; },
+           [](int v) { gGlass = v != 0; ApplyBackdrop(); SaveIni(); Kick();
+                       if (gGlass && !gCompActive) ShowToast(L"GLASS", L"Needs Windows 8 or newer", -1.f); });
+        IT.back().r.h = 40;
+        SL(PG_S2, rx, SPY + 270, cw, L"See-through", 0, 100, 60, false, []() { return gGlassAmt; }, [](int v) { gGlassAmt = v; SaveIni(); Kick(); },
+           [](int v) { return F(L"%d%%", v); }, []() { return gGlass; });
+        TG(PG_S2, rx, SPY + 322, cw, L"Frosted blur\nBlurs whatever is behind the window", false, []() { return gGlassBlur ? 1 : 0; },
+           [](int v) { gGlassBlur = v != 0; ApplyBackdrop(); SaveIni(); Kick(); });
+        IT.back().r.h = 40;
         SL(PG_S2, rx, SPY + 166, cw, L"Transition speed", 1, 100, 55, false, []() { return gTransSpeed; }, [](int v) { gTransSpeed = v; }, [](int v) { return F(L"%d", v); });
     }
     // ---------- compact mode: header, tab bar, home tab
@@ -3092,6 +3117,7 @@ static void Spotlight(float x, float y, float w, float h, float r) {
     C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1, h - 1), r, r), C->rad, 1.f);
 }
 
+static void Plate(float x, float y, float w, float h, float r) { if (GlassOn()) FillRR(x, y, w, h, r, Cc(14, 14, 16, 0.93f)); }
 static void DrawItem(Item& it, int idx) {
     const RF& r = it.r;
     float hv = it.hov;
@@ -3131,6 +3157,7 @@ static void DrawItem(Item& it, int idx) {
           if (nl == std::wstring::npos) Txt(it.text, r.x, r.y, r.w - 56, r.h, 13, 0, Mix(185, 255, hv));
           else { Txt(it.text.substr(0, nl), r.x, r.y + 1, r.w - 56, 20, 13, 0, Mix(205, 255, hv)); Txt(it.text.substr(nl + 1), r.x, r.y + 20, r.w - 56, 17, 10.5f, 0, Cc(118, 118, 118)); } }
         float sw = 40, sh = 20, sx = r.x + r.w - sw, sy = r.y + (r.h - sh) / 2, on = Clamp01(it.sp.x);
+        Plate(sx, sy, sw, sh, sh / 2);
         if (on > 0.02f) GlowRR(sx, sy, sw, sh, sh / 2, on * 0.9f);
         StrokeRR(sx, sy, sw, sh, sh / 2, Mix(95, 255, std::max(on, hv * 0.6f)));
         if (on > 0.01f) FillRR(sx, sy, sw, sh, sh / 2, Cc(255, 255, 255, on));
@@ -3153,6 +3180,7 @@ static void DrawItem(Item& it, int idx) {
             else if (l2.empty()) TrackedC(bt, r.x, r.y + lift, r.w, r.h, 11, 1, c1, 1.6f);
             else { TrackedC(bt, r.x, r.y + lift - 7, r.w, r.h, 11.5f, 1, c1, 1.0f); TrackedC(l2, r.x, r.y + lift + 9, r.w, r.h, 8.5f, 1, c2, 1.4f); }
         };
+        if (!prim) Plate(r.x, r.y + lift, r.w, r.h, 7);
         if (prim) {
             GlowRR(r.x, r.y, r.w, r.h, 7, 0.25f + 0.75f * hv);
             FillRR(r.x, r.y + lift, r.w, r.h, 7, Mix(228, 255, hv));
@@ -3180,6 +3208,7 @@ static void DrawItem(Item& it, int idx) {
     case T_ZKEY: {
         Txt(L"Zoom key", r.x, r.y, r.w - 190, r.h, 13, 0, Mix(185, 255, hv));
         float bx = r.x + r.w - 184, bw = 184, by = r.y + 3, bh = r.h - 6;
+        Plate(bx, by, bw, bh, 6);
         float pulse = gZoomCap ? 0.5f + 0.5f * sinf(gTime * 7.f) : 0.f;
         if (gZoomCap || hv > 0.02f) GlowRR(bx, by, bw, bh, 6, gZoomCap ? 0.4f + 0.6f * pulse : hv * 0.5f);
         if (gZoomCap) FillRR(bx, by, bw, bh, 6, Cc(255, 255, 255, 0.07f));
@@ -3190,10 +3219,12 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_KEY: {
+        Plate(r.x, r.y, r.w, r.h, 8);
         const Bind& b = BINDS[it.arg];
         bool cap = gCap == it.arg;
         Txt(b.label, r.x, r.y, r.w - 190, r.h, 13, 0, Mix(185, 255, hv));
         float bx = r.x + r.w - 184, bw = 184, by = r.y + 3, bh = r.h - 6;
+        Plate(bx, by, bw, bh, 6);
         float pulse = cap ? 0.5f + 0.5f * sinf(gTime * 7.f) : 0.f;
         if (cap || hv > 0.02f) GlowRR(bx, by, bw, bh, 6, cap ? 0.4f + 0.6f * pulse : hv * 0.5f);
         if (cap) FillRR(bx, by, bw, bh, 6, Cc(255, 255, 255, 0.07f));
@@ -3204,6 +3235,7 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_LOOK: {
+        Plate(r.x, r.y, r.w, r.h, 12);
         bool neutral = it.arg >= NLOOKS, live = gPreviewLook == it.arg;
         float lift = -3.f * hv;
         float x = r.x, y = r.y + lift, w = r.w, h = r.h;
@@ -3227,6 +3259,7 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_PROF: {
+        Plate(r.x, r.y, r.w, r.h, 12);
         bool act = it.arg == cur;
         if (act || hv > 0.02f) FillRR(r.x, r.y, r.w, r.h, 7, Cc(255, 255, 255, act ? 0.08f : 0.05f * hv));
         if (act) { GlowRR(r.x, r.y + 8, 3, r.h - 16, 1.5f, 0.8f); FillRR(r.x, r.y + 8, 3, r.h - 16, 1.5f, Cc(255, 255, 255)); }
@@ -3259,6 +3292,7 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_HOLD: {
+        Plate(r.x, r.y, r.w, r.h, 14);
         float on = gCmpT;
         GlowRR(r.x, r.y, r.w, r.h, 14, hv * 0.4f + on);
         if (on > 0.01f) FillRR(r.x, r.y, r.w, r.h, 14, Cc(255, 255, 255, on));
@@ -3293,6 +3327,7 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_MONCHIP: {
+        Plate(r.x, r.y, r.w, r.h, 8);
         float s = it.vis;
         GlowRR(r.x, r.y, r.w, r.h, 8, s * 0.6f + hv * 0.3f);
         FillRR(r.x, r.y, r.w, r.h, 8, Cc(255, 255, 255, s * 0.95f + 0.04f * hv));
@@ -3303,6 +3338,7 @@ static void DrawItem(Item& it, int idx) {
     case T_LOOKCHIP: {
         bool neutral = it.arg >= NLOOKS, live = gPreviewLook == it.arg;
         float y = r.y - 2.f * hv;
+        Plate(r.x, y, r.w, r.h, 9);
         GlowRR(r.x, y, r.w, r.h, 9, hv * 0.5f + it.flash + (live ? 0.35f : 0.f));
         FillRR(r.x, y, r.w, r.h, 9, Cc(14 + (int)(10 * hv), 14 + (int)(10 * hv), 14 + (int)(10 * hv), 0.92f));
         StrokeRR(r.x, y, r.w, r.h, 9, Mix(38, 235, std::max(std::max(hv, it.flash), live ? 1.f : 0.f)));
@@ -3328,6 +3364,7 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_FIELD: {
+        Plate(r.x, r.y, r.w, r.h, 8);
         float f = it.vis; bool foc = gFocus == it.arg;
         std::wstring& sref = *FieldStr(it.arg);
         GlowRR(r.x, r.y, r.w, r.h, 8, 0.45f * f + 0.15f * hv);
@@ -3359,6 +3396,7 @@ static void DrawItem(Item& it, int idx) {
             const Xh& xh = L[i].first ? gXMine[L[i].second] : gXPre[L[i].second];
             bool sel = L[i].first ? gXSelMine == L[i].second : (gXSelMine < 0 && gXSelPre == L[i].second);
             bool hov = !gXGDrag && mx >= x && mx < x + w && my >= y && my < y + h && my >= r.y && my < r.y + r.h;
+            Plate(x, y, w, h, 10);
             if (sel) GlowRR(x, y, w, h, 10, 0.55f + 0.3f * gXPop);
             FillRR(x, y, w, h, 10, Cc(255, 255, 255, sel ? 0.10f : (hov ? 0.07f : 0.03f)));
             StrokeRR(x, y, w, h, 10, sel ? Cc(255, 255, 255, 0.9f) : Mix(36, 110, hov ? 1.f : 0.f));
@@ -3384,6 +3422,7 @@ static void DrawItem(Item& it, int idx) {
         bool open = gPartPop && gXPopPart == p;
         float lift = -2.5f * hv - (open ? 1.f : 0.f);
         XF lf(D2D1::Matrix3x2F::Translation(0, lift));
+        Plate(r.x, r.y, r.w, r.h, 11);
         GlowRR(r.x, r.y, r.w, r.h, 11, 0.16f * hv + (open ? 0.55f : 0.f));
         FillRR(r.x, r.y, r.w, r.h, 11, Cc(255, 255, 255, open ? 0.11f : 0.035f + 0.04f * hv));
         StrokeRR(r.x, r.y, r.w, r.h, 11, open ? Cc(255, 255, 255, 0.85f) : Mix(42, 110, hv));
@@ -3525,6 +3564,7 @@ static void DrawItem(Item& it, int idx) {
         int n = WheelCount(it.arg);
         float cy = r.y + r.h / 2, R = WROW / WTH;
         bool act = wh.drag || hv > 0.02f;
+        Plate(r.x, r.y, r.w, r.h, 12);
         GlowRR(r.x, r.y, r.w, r.h, 12, 0.08f + 0.22f * hv + (wh.drag ? 0.3f : 0.f));
         FillRR(r.x, r.y, r.w, r.h, 12, Cc(255, 255, 255, 0.022f + 0.015f * hv));
         StrokeRR(r.x, r.y, r.w, r.h, 12, Mix(38, 120, act ? std::max(hv, wh.drag ? 1.f : 0.f) : 0.f));
@@ -3677,7 +3717,8 @@ static void DrawPageContents(int page) {
         XF xf(D2D1::Matrix3x2F::Translation(0, (1.f - e) * 20.f - 2.5f * hv));
         gA = baseA * e;
         GlowRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, 0.2f * hv);
-        FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), 0.86f));
+        FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), GCard()));
+        if (GlassOn()) FillRR(cd.r.x + 14, cd.r.y + 1, cd.r.w - 28, 1, 0, Cc(255, 255, 255, 0.10f + 0.08f * hv));   // glass edge highlight
         StrokeRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Mix(34, 70, hv));
         Spotlight(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14);
         Tracked(cd.title, cd.r.x + 18, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
@@ -3935,7 +3976,7 @@ static void DrawResConfirm() {
 static void FloatCard(RF r, float e, float rad) {
     GlowRR(r.x, r.y + 8, r.w, r.h, rad, 0.5f * e);
     FillRR(r.x - 6, r.y + 10, r.w + 12, r.h + 8, rad + 6, Cc(0, 0, 0, 0.45f));
-    FillRR(r.x, r.y, r.w, r.h, rad, Cc(13, 13, 14, 0.985f));
+    FillRR(r.x, r.y, r.w, r.h, rad, Cc(13, 13, 14, GlassOn() ? 0.62f + 0.34f * GBg() : 0.985f));
     FillRR(r.x + 1, r.y + 1, r.w - 2, 44, rad, Cc(255, 255, 255, 0.025f));
     StrokeRR(r.x, r.y, r.w, r.h, rad, Cc(255, 255, 255, 0.13f));
 }
@@ -4016,8 +4057,8 @@ static void DrawCompact() {
         DrawPageContents(PG_COMPACT);
     }
     for (int i = 0; i < 6; i++) {                                    // soft fade under the tab bar and above the footer
-        FillRR(0, CTOP + i * 3.f, CW, 3, 0, Cc(0, 0, 0, 0.5f - i * 0.08f));
-        FillRR(0, CH - 59 - i * 3.f, CW, 3, 0, Cc(0, 0, 0, 0.5f - i * 0.08f));
+        FillRR(0, CTOP + i * 3.f, CW, 3, 0, Cc(0, 0, 0, (0.5f - i * 0.08f) * GBg()));
+        FillRR(0, CH - 59 - i * 3.f, CW, 3, 0, Cc(0, 0, 0, (0.5f - i * 0.08f) * GBg()));
     }
     float mx = gCMax[gCTab];
     if (mx > 1.f) {                                                  // scroll rail
@@ -4026,7 +4067,7 @@ static void DrawCompact() {
         FillRR(CW - 6, CTOP + 12 + f * (th - bh), 2, bh, 1, Cc(255, 255, 255, 0.55f));
     }
     C->rt->PopAxisAlignedClip();
-    FillRR(0, 0, CW, CTOP, 0, Cc(0, 0, 0));
+    FillRR(0, 0, CW, CTOP, 0, Cc(0, 0, 0, GBg()));
     FillRR(0, CTOP - 1, CW, 1, 0, Cc(28, 28, 28));
     HeaderSweep(CW, 55);
     DrawLogo(16, 14);
@@ -4037,7 +4078,7 @@ static void DrawCompact() {
         FillRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, Cc(255, 255, 255));
     }
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_COMPACT && IT[i].r.y < CTOP) DrawItem(IT[i], i);
-    FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4));
+    FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4, GBg()));
     FillRR(0, CH - 56, CW, 1, 0, Cc(28, 28, 28));
     DrawSwatchesF(18, CH - 44, CW - 36, 32, LG, LM, gLiveMagOn, 4.f);
     DrawRippleAndCompare(CW);
@@ -4051,15 +4092,17 @@ static void RenderMain() {
     C = &gMainCtx;
     rt->BeginDraw();
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
-    rt->Clear(D2D1::ColorF(0, 0, 0, 1));
+    rt->Clear(D2D1::ColorF(0, 0, 0, GlassOn() ? GBg() * 0.82f : 1.f));
     gA = 1.f;
     float sh = Ease(gShowT) * Ease(gModeT);
+    bool fadeLayer = GlassOn() && gUseSwap && gDC && sh < 0.999f;      // fade with real transparency instead of black
+    if (fadeLayer) gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), sh), nullptr);
     {
         XF win(D2D1::Matrix3x2F::Scale(D2D1::SizeF(0.975f + 0.025f * sh, 0.975f + 0.025f * sh), D2D1::Point2F(LWd() / 2, LHt() / 2)));
         if (gCompact) DrawCompact(); else {
 
         // sidebar
-        FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6));
+        FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6, GBg()));
         FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, Cc(28, 28, 28));
         float ny = gNavSp.x;
         FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
@@ -4095,7 +4138,7 @@ static void RenderMain() {
         rt->PopAxisAlignedClip();
 
         // header
-        FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0));
+        FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0, GBg()));
         FillRR(0, HDR - 1, W, 1, 0, Cc(28, 28, 28));
         HeaderSweep(W, HDR - 1);
         DrawLogo(24, 18);
@@ -4103,7 +4146,7 @@ static void RenderMain() {
             if (IT[i].page == PG_GLOBAL && (IT[i].t == T_ICON || IT[i].t == T_TOGGLE || IT[i].t == T_HOLD || IT[i].r.y < HDR) && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
         // preview strip (live, animates with screen transitions)
-        FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4));
+        FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4, GBg()));
         FillRR(0, H - PRV, W, 1, 0, Cc(28, 28, 28));
         Tracked(L"LIVE PREVIEW", 24, H - PRV + 15, 10.5f, 1, Cc(200, 200, 200), 2.2f);
         TxtWrap(L"Top: original. Bottom: what your screen shows now.", 24, H - PRV + 33, 180, 30, 10, Cc(110, 110, 110));
@@ -4124,7 +4167,7 @@ static void RenderMain() {
             XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(s, s), D2D1::Point2F(SPX + SPW - 30, SPY)));
             gA = e;
             GlowRR(SPX, SPY, SPW, SPH, 16, 0.5f);
-            FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9));
+            FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9, GlassOn() ? 0.55f + 0.4f * GBg() : 1.f));
             StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
             Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
             Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
@@ -4147,7 +4190,19 @@ static void RenderMain() {
         }
     }
     StrokeRR(0, 0, LWd(), LHt(), 0, Cc(46, 46, 46));
-    if (sh < 0.999f) FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 1.f - sh));
+    if (GlassOn()) {                                                   // glass rim with a light that travels around the edge
+        float wd = LWd(), ht = LHt();
+        StrokeRR(0.5f, 0.5f, wd - 1, ht - 1, 8, Cc(255, 255, 255, 0.16f));
+        FillRR(1, 1, wd - 2, 1, 0, Cc(255, 255, 255, 0.22f));
+        if (gAnim && gAmbient) {
+            float per = 2 * (wd + ht), d = fmodf(gTime * 160.f, per), px, py;
+            if (d < wd) { px = d; py = 0; } else if (d < wd + ht) { px = wd; py = d - wd; } else if (d < 2 * wd + ht) { px = wd - (d - wd - ht); py = ht; } else { px = 0; py = ht - (d - 2 * wd - ht); }
+            GlowCircle(px, py, 22.f, 0.35f);
+            GlowCircle(px, py, 6.f, 0.6f);
+        }
+    }
+    if (fadeLayer) gDC->PopLayer();
+    else if (sh < 0.999f) FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 1.f - sh));
     HRESULT hr = rt->EndDraw();
     if (gUseSwap) {
         HRESULT pr = hr == D2DERR_RECREATE_TARGET ? hr : gSwap->Present(1, 0);
@@ -5070,8 +5125,52 @@ static bool ZoomUpdate(float dt) {
 static Layer LXH; static bool gXShown = false; static POINT gXPos = { -99999, -99999 }; static DWORD gXTop = 0;
 static HMONITOR gXMon = nullptr;
 static void XhHide() { if (LXH.h && IsWindowVisible(LXH.h)) ShowWindow(LXH.h, SW_HIDE); gXShown = false; }
+// ---- crosshair as the Windows mouse cursor (the normal arrow is swapped; Windows puts it back on restore)
+static void XCursorRestore() {
+    if (!gXCurApplied) return;
+    SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
+    gXCurApplied = false; gXCurHash = 0;
+}
+static void XCursorUpdate() {
+    if (!gXCursor) { XCursorRestore(); return; }
+    unsigned long long h = 1469598103934665603ull;
+    for (int i = 0; i < NXK; i++) { h ^= (unsigned)gX.v[i]; h *= 1099511628211ull; }
+    h ^= gXCrisp ? 7u : 3u; h *= 1099511628211ull;
+    if (gXCurApplied && h == gXCurHash) return;
+    static DWORD last = 0; DWORD now = GetTickCount();
+    if (gXCurApplied && now - last < 120) return;                // while dragging a slider, update a few times a second
+    last = now;
+    float k = gX.v[XK_SCALE] / 100.f;
+    int n = XhRender(gX, k, gXCrisp, 0.f, 0.f, false, 0.f);
+    if (n > 255) { k *= 250.f / n; n = XhRender(gX, k, false, 0.f, 0.f, false, 0.f); }
+    if (n <= 0 || n > 255) return;
+    BITMAPINFO bi; memset(&bi, 0, sizeof bi);
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER); bi.bmiHeader.biWidth = n; bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC sdc = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, sdc);
+    if (!color) return;
+    UINT32* px = (UINT32*)bits;
+    for (size_t i = 0; i < (size_t)n * n; i++) {                   // cursors want straight (not premultiplied) alpha
+        UINT32 c = gXBuf[i], a = c >> 24;
+        if (!a) { px[i] = 0; continue; }
+        UINT32 r = std::min(255u, ((c >> 16) & 255) * 255 / a), g = std::min(255u, ((c >> 8) & 255) * 255 / a), b = std::min(255u, (c & 255) * 255 / a);
+        px[i] = (a << 24) | (r << 16) | (g << 8) | b;
+    }
+    std::vector<BYTE> zeros((size_t)((n + 15) / 16) * 2 * n, 0);
+    HBITMAP mask = CreateBitmap(n, n, 1, 1, zeros.data());
+    ICONINFO ii; ii.fIcon = FALSE; ii.xHotspot = (DWORD)(n / 2); ii.yHotspot = (DWORD)(n / 2); ii.hbmMask = mask; ii.hbmColor = color;
+    HCURSOR hc = (HCURSOR)CreateIconIndirect(&ii);
+    DeleteObject(mask); DeleteObject(color);
+    if (!hc) return;
+    if (SetSystemCursor(hc, 32512 /* OCR_NORMAL */)) { gXCurApplied = true; gXCurHash = h; }   // Windows now owns hc
+    else DestroyCursor(hc);
+}
 static int gXN = 0; static DWORD gXLastTick = 0;
 static bool XhairUpdate() {
+    XCursorUpdate();
     HWND fg = GetForegroundWindow();
     DWORD now = GetTickCount(); float dt = gXLastTick ? std::min(0.1f, (now - gXLastTick) / 1000.f) : 0.016f; gXLastTick = now;
     bool needPoll = gXOn && (gXAds || gX.v[XK_SPREAD] > 0 || gX.v[XK_FIRE]);
@@ -5278,6 +5377,7 @@ static void ReleaseSwap() {
     if (gDC) gDC->SetTarget(nullptr);
     SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev);
     if (gSwapWait) { CloseHandle(gSwapWait); gSwapWait = nullptr; }
+    SafeRelease(gDcVis); SafeRelease(gDcTgt); SafeRelease(gDcDev); gCompActive = false;
     SafeRelease(gSwap); SafeRelease(gD3D);
     gUseSwap = false;
 }
@@ -5285,12 +5385,31 @@ static bool CreateSwapTarget() {
     IDXGISurface* surf = nullptr;
     if (FAILED(gSwap->GetBuffer(0, __uuidof(IDXGISurface), (void**)&surf))) return false;
     D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f * gS, 96.f * gS);
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, gCompActive ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE), 96.f * gS, 96.f * gS);
     HRESULT hr = gDC->CreateBitmapFromDxgiSurface(surf, &bp, &gTarget);
     surf->Release();
     if (FAILED(hr)) return false;
     gDC->SetTarget(gTarget); gDC->SetDpi(96.f * gS, 96.f * gS);
     return true;
+}
+static void ApplyBackdrop() {
+    if (!hWnd) return;
+    bool on = GlassOn() && gGlassBlur;
+    struct XMargins { int l, r, t, b; };
+    typedef HRESULT (WINAPI *PFN_Ext)(HWND, const XMargins*);
+    HMODULE dw = LoadLibraryW(L"dwmapi.dll");
+    PFN_Ext ext = dw ? (PFN_Ext)GetProcAddress(dw, "DwmExtendFrameIntoClientArea") : nullptr;
+    XMargins m = { 0, 0, 0, 0 }; if (on) m = { -1, -1, -1, -1 };
+    if (ext) ext(hWnd, &m);
+    struct ACCENT { int state, flags; unsigned color; int anim; };
+    struct WCAD { int attr; void* data; SIZE_T size; };
+    typedef BOOL (WINAPI *PFN_SWCA)(HWND, WCAD*);
+    PFN_SWCA swca = (PFN_SWCA)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
+    if (swca) {
+        ACCENT a = { on ? 4 : 0, 2, 0x01101010u, 0 };          // 4 = acrylic blur behind
+        WCAD d = { 19, &a, sizeof a };
+        if (!swca(hWnd, &d) && on) { a.state = 3; swca(hWnd, &d); }   // older Windows 10: plain blur
+    }
 }
 static bool CreateSwapChainRT() {
     if (!gD2D1) return false;
@@ -5309,11 +5428,27 @@ static bool CreateSwapChainRT() {
     d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2;
     d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL; d.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
     d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-    if (SUCCEEDED(hr)) {
+    if (SUCCEEDED(hr) && gComp) {                                  // composition swap chain: real transparency
+        typedef HRESULT (WINAPI *PFN_DCCD)(IDXGIDevice*, REFIID, void**);
+        HMODULE dcm = LoadLibraryW(L"dcomp.dll");
+        PFN_DCCD dccd = dcm ? (PFN_DCCD)GetProcAddress(dcm, "DCompositionCreateDevice") : nullptr;
+        DXGI_SWAP_CHAIN_DESC1 cd = d; cd.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED; cd.Scaling = DXGI_SCALING_STRETCH;
+        HRESULT ch = dccd ? fac->CreateSwapChainForComposition(gD3D, &cd, nullptr, &gSwap) : E_FAIL;
+        if (FAILED(ch) && dccd) { cd.Flags = 0; ch = fac->CreateSwapChainForComposition(gD3D, &cd, nullptr, &gSwap); }
+        if (SUCCEEDED(ch)) ch = dccd(dx, __uuidof(IDCompositionDevice), (void**)&gDcDev);
+        if (SUCCEEDED(ch)) ch = gDcDev->CreateTargetForHwnd(hWnd, TRUE, &gDcTgt);
+        if (SUCCEEDED(ch)) ch = gDcDev->CreateVisual(&gDcVis);
+        if (SUCCEEDED(ch)) ch = gDcVis->SetContent(gSwap);
+        if (SUCCEEDED(ch)) ch = gDcTgt->SetRoot(gDcVis);
+        if (SUCCEEDED(ch)) ch = gDcDev->Commit();
+        if (SUCCEEDED(ch)) { gCompActive = true; d.Flags = cd.Flags; }
+        else { SafeRelease(gDcVis); SafeRelease(gDcTgt); SafeRelease(gDcDev); SafeRelease(gSwap); }
+    }
+    if (SUCCEEDED(hr) && !gCompActive) {
         hr = fac->CreateSwapChainForHwnd(gD3D, hWnd, &d, nullptr, nullptr, &gSwap);
         if (FAILED(hr)) { d.Flags = 0; hr = fac->CreateSwapChainForHwnd(gD3D, hWnd, &d, nullptr, nullptr, &gSwap); }
-        if (SUCCEEDED(hr)) fac->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
     }
+    if (SUCCEEDED(hr)) fac->MakeWindowAssociation(hWnd, DXGI_MWA_NO_ALT_ENTER);
     if (SUCCEEDED(hr) && d.Flags) {
         IDXGISwapChain2* s2 = nullptr;
         if (SUCCEEDED(gSwap->QueryInterface(__uuidof(IDXGISwapChain2), (void**)&s2))) { s2->SetMaximumFrameLatency(1); gSwapWait = s2->GetFrameLatencyWaitableObject(); s2->Release(); }
@@ -5792,6 +5927,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_QUERYENDSESSION: return TRUE;
     case WM_ENDSESSION:
         if (w) {                                                   // signing out or shutting down: put the screens back first
+            XCursorRestore();
             if (gResConfirm) ResRevert();
             PullTexts(); WriteIniNow();
             EnterCriticalSection(&gCS); gQuit = true; LeaveCriticalSection(&gCS);
@@ -5827,6 +5963,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CLOSE: if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); return 0;
     case WM_DESTROY:
+        XCursorRestore();
         if (gResConfirm) ResRevert();
         PullTexts(); WriteIniNow();
         EnterCriticalSection(&gCS); gQuit = true; LeaveCriticalSection(&gCS);
@@ -5935,9 +6072,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     RECT wa = pmi.rcWork;
     gPW = (int)(LWd() * gS + 0.5f); gPH = (int)(LHt() * gS + 0.5f);
     int x = wa.left + ((wa.right - wa.left) - gPW) / 2, y = wa.top + ((wa.bottom - wa.top) - gPH) / 2;
-    HWND win = CreateWindowExW(0, L"VitalityWnd", L"Vitality", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
+    {
+        HMODULE dcm = LoadLibraryW(L"dcomp.dll");
+        gComp = dcm && GetProcAddress(dcm, "DCompositionCreateDevice");
+    }
+    HWND win = CreateWindowExW(gComp ? 0x00200000L /* WS_EX_NOREDIRECTIONBITMAP */ : 0, L"VitalityWnd", L"Vitality", WS_POPUP | WS_MINIMIZEBOX | WS_SYSMENU | WS_CLIPCHILDREN,
         x, y, gPW, gPH, nullptr, nullptr, hi, nullptr);
     CreateMainRT();
+    ApplyBackdrop();
     for (int st = 0; st < 4; st++) { IDWriteTextLayout* l = Lay(L"Vitality 0123456789% Aa", 13, st, 400, 20, 0, 0, 0); if (l) { DWRITE_TEXT_METRICS mt; l->GetMetrics(&mt); } }
     {   // render every page once off-screen so first visits are instant
         bool c0 = gCompact;

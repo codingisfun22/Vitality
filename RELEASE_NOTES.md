@@ -1,41 +1,34 @@
-# Vitality 1.1.0
+# Vitality 1.2.0
 
 By **slep** · built with **Claude** by Anthropic
 
-## New in 1.1.0
+## New in 1.2.0
 
-### Resolution page
-- Two 3D scroll wheels with **every resolution and refresh rate** your screen supports. Drag, flick, scroll or click.
-- **Custom resolutions:** type width x height (and Hz), they're saved and show up in the wheel.
-- **All driver modes** option to list every mode your graphics driver has.
-- Live preview: screen shape, stretched vs black bars, pixel savings and frame time.
-- **Max refresh rate** and **Native resolution** buttons, plus **Stretch to fill** for 4:3.
-- Every change asks "Keep this display mode?" and **changes back by itself after 15 seconds** if you don't answer.
-- One-time tip when a screen is running below its best refresh rate.
+### Crosshair (new page)
+- **97 hand-designed crosshairs** in Classic, Dots, Circles, T-Shape, Pro, Shapes and Neon, shown as live thumbnails in a scrolling library.
+- **Floating editor for every part:** Lines, Outer lines, Dot, Ring, Shape, Outline, Glow, Effects, Firing, Position and Options. Each part has its own on/off switch and color.
+- **Color picker:** saturation/brightness square, hue bar, opacity bar, hex code, quick colors and your recent colors.
+- **Effects:** soft glow, fading tips, RGB cycle, pulse, spin and breathe.
+- **Firing:** the lines spread when you shoot and can flash a color. Hold left mouse on the preview to try it.
+- **Your library:** save up to 60 of your own, share them as `VXH-` codes, paste a friend's code, or use Surprise me for a random design.
+- **Options:** hide while aiming, hide from screenshots and streams, center on a windowed game, crisp pixel snapping, scale and move.
+- **Replace mouse cursor:** use your crosshair as the Windows cursor. The normal arrow comes back when you turn it off or close Vitality.
+- **Ctrl+Alt+X** turns the crosshair on or off anywhere, also from the tray menu.
 
-### HDR
-- Detects HDR on each screen and shows an HDR badge.
-- Gamma (Display page, screen matching) pauses on HDR screens automatically; GPU vibrance and the color layer keep working.
-- Turn HDR on or off per screen.
+### Look and feel
+- **Glass mode** (Settings > Visuals): a see-through window with a frosted blur behind it, while the controls stay solid. Set how see-through it is.
+- **New compact mode:** every page in a small window with an icon tab bar, tabs that slide, and scrolling.
+- **Icons** throughout: sidebar, crosshair tiles, editors and compact tabs.
+- **Floating panels** with spring animations, and the live preview stays lit while you edit.
 
-### Zoom lens (new Zoom page)
-- Click-through magnifier on a hotkey (default: mouse side button), hold or toggle.
-- Captures with Desktop Duplication, upscales on the GPU with **Lanczos-3** (anti-halo) and gentle **contrast-adaptive sharpening**. Quality is automatic.
-- **Follow mouse** or fixed in the middle; round or rectangular; **40 px to 1200 px**; zoom 1.2x to 8x; glow and offset.
+### Resolution
+- Two 3D scroll wheels with every resolution and refresh rate your screen supports, plus custom resolutions.
 
-### Precision
-- **Right-click any slider to type an exact value.**
-- **Max ranges** setting unlocks every slider far past the normal limits.
-- Gets the strongest gamma Windows allows and shows how much was applied; optional full-gamma unlock.
-
-### Safe exit, updates, tray
-- Closing, signing out or shutting down restores your screens; a watchdog also restores them after a crash or Task Manager kill.
-- **Update checker** (automatic every 12 hours, or Settings > About > Check now).
-- Tray menu: switch profiles, Start with Windows, check for updates. Tooltip shows the active profile.
-- Animations stop completely while the window is hidden or minimized.
+### Zoom
+- The lens can follow your mouse, and goes down to 40 px.
 
 ### Fixes
-- Builds cleanly with Visual Studio's SDL checks on.
+- Builds cleanly in Visual Studio with SDL checks on.
 
 ## Download
 - **Vitality.exe** - run it, no installer. If SmartScreen appears: More info > Run anyway.
@@ -45,4 +38,4 @@ By **slep** · built with **Claude** by Anthropic
 Windows 10/11 64-bit. NVIDIA or AMD drivers for GPU vibrance; everything else works on any GPU.
 
 ## Note
-Vitality never injects into, hooks or opens a game process. No third-party tool can guarantee a game's anti-cheat won't flag it, so check your game's rules. The zoom lens is a gameplay advantage in many competitive games; use it only where it's allowed.
+Vitality never injects into, hooks or opens a game process. No third-party tool can guarantee a game's anti-cheat won't flag it, so check your game's rules. The zoom lens is a gameplay advantage in many competitive games, and a few games ban crosshair overlays; use them only where they're allowed.

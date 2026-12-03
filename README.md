@@ -19,13 +19,15 @@ Vitality is a small, single-file Windows app (C++, Direct2D) that controls the s
 - **Profiles.** Per-game profiles with automatic switching by window title, undo/redo, and an intensity slider that scales every effect.
 - **Share presets.** Export a `VITALITY-...` code or a `.vitality` file. Import by pasting, opening the file, or dropping it on the window.
 - **A/B compare.** Hold to see your screen without effects.
-- **Compact mode.** A small panel with the essentials.
 - **Resolution and refresh rate.** Two 3D scroll wheels with every resolution and refresh rate your screen supports (drag, flick or scroll), with a live preview of stretch vs black bars, pixel savings and frame time. Add your own custom resolutions, stretch 4:3 to fill, jump to native or max refresh in one click. Every change asks "Keep this?" and reverts by itself after 15 seconds.
 - **HDR aware.** Detects HDR per screen, shows an HDR badge, pauses gamma on HDR screens (Windows ignores it there) while vibrance and the color layer keep working, and can turn HDR on or off.
+- **Crosshair overlay.** 97 hand-designed crosshairs (Classic, Dots, Circles, T-shape, Pro, Shapes, Neon) and a floating editor for every part: lines, outer lines, dot, ring, shapes, outline, soft glow, fading tips, RGB/pulse/spin/breathe effects, spread and color flash when you shoot, scale and position. A full color picker (saturation square, hue, opacity, hex, recent colors), your own library of up to 60, `VXH-` share codes, hide while aiming, hide from capture, and an option to use the crosshair as your mouse cursor. Ctrl+Alt+X toggles it anywhere.
+- **Glass mode.** Makes the window see-through with a frosted blur behind it, while buttons, sliders and text stay solid.
 - **Zoom lens.** A click-through magnifier on a hotkey: GPU Lanczos upscaling with contrast-adaptive sharpening, round or rectangular, from 40 px up to 1200 px, fixed in the middle or following your mouse. Borderless and windowed games.
 - **Exact values and max ranges.** Right-click any slider to type a number. Turn on Max ranges to unlock every slider past the safe limits.
 - **Safe exit.** Closing, signing out or shutting down restores your screens. A tiny watchdog also restores gamma and vibrance if Vitality crashes or is ended from Task Manager.
 - **Update checker.** Tells you when a new release is out (header button, tray notification, Settings > About).
+- **Compact mode.** Every page in a small window: an icon tab bar, tabs that slide, and each tab scrolls on its own.
 - **Rebindable global hotkeys,** tray icon with a profile menu, start with Windows, smooth screen transitions, animations pause while the window is hidden.
 
 ## Download
@@ -43,12 +45,13 @@ Windows SmartScreen may warn about an unsigned app: click **More info**, then **
 | Show / hide window | Ctrl+Alt+H |
 | Effects on / off | Ctrl+Alt+V |
 | Compare A/B | Ctrl+Alt+C |
+| Crosshair on / off | Ctrl+Alt+X |
 | Compact mode | Ctrl+Alt+M |
 | GPU vibrance up / down | Ctrl+Alt+Up / Down |
 | Saturation up / down | Ctrl+Alt+PgUp / PgDn |
 | Next / previous profile | Ctrl+Alt+Right / Left |
 
-All hotkeys can be changed in **Settings > Keybinds**. In the window: Ctrl+Z / Ctrl+Y undo and redo, Ctrl+1 to Ctrl+7 switch pages.
+All hotkeys can be changed in **Settings > Keybinds**. In the window: Ctrl+Z / Ctrl+Y undo and redo, Ctrl+1 to Ctrl+8 switch pages.
 
 ## Building from source
 
@@ -59,7 +62,7 @@ No CMake, no dependencies beyond the Windows SDK.
 3. Select **Release** and **x64**, then build (Ctrl+Shift+B).
 4. The app is written to `x64/Release/Vitality.exe`.
 
-Everything lives in `Vitality/main.cpp`; `Vitality.rc` adds the icon and version info (publisher: slep). It links against `d2d1`, `dwrite`, `d3d11`, `dxgi`, `user32`, `gdi32`, `shell32`, `advapi32`, `comdlg32` and `winhttp`. NVAPI and ADL are loaded at runtime from the installed drivers, so no vendor SDKs are needed.
+Everything lives in `Vitality/main.cpp`; `Vitality.rc` adds the icon and version info (publisher: slep). It links against `d2d1`, `dwrite`, `d3d11`, `dxgi`, `user32`, `gdi32`, `shell32`, `advapi32`, `comdlg32` and `winhttp` (DirectComposition is loaded at runtime for glass mode). NVAPI and ADL are loaded at runtime from the installed drivers, so no vendor SDKs are needed.
 
 ## How it works
 
@@ -70,6 +73,7 @@ Everything lives in `Vitality/main.cpp`; `Vitality.rc` adds the icon and version
 | Color layer | `MagSetFullscreenColorEffect` | All monitors | No (borderless / windowed) |
 | Resolution / HDR | `ChangeDisplaySettingsEx` / `DisplayConfig` | Per monitor | Yes |
 | Zoom lens | DXGI Desktop Duplication + Direct3D 11 | Monitor under the lens | No (borderless / windowed) |
+| Crosshair | Click-through layered window | Game's screen or window | No (borderless / windowed) |
 
 Hardware changes are applied on a background thread, and the interface renders with Direct2D on a DXGI flip-model swap chain paced to your monitor's refresh rate.
 
@@ -77,7 +81,7 @@ The update checker only asks `api.github.com` for the latest release tag; nothin
 
 ## Anti-cheat note
 
-Vitality does not inject into, hook, read or open any game process. It only changes display-driver and Windows color settings, the same kind of settings NVIDIA Control Panel and AMD Software change. The zoom lens is a separate on-top window that magnifies the screen; magnifying is a gameplay advantage that many competitive games don't allow, so use it only where it's permitted. Even so, **no third-party tool can guarantee that a game's anti-cheat will never flag it.** Check your game's rules, and use at your own risk.
+Vitality does not inject into, hook, read or open any game process. It only changes display-driver and Windows color settings, the same kind of settings NVIDIA Control Panel and AMD Software change. The zoom lens and crosshair are separate on-top windows drawn over the game. Magnifying the screen is a gameplay advantage that many competitive games don't allow, and a few games ban crosshair overlays, so use them only where they're permitted. Even so, **no third-party tool can guarantee that a game's anti-cheat will never flag it.** Check your game's rules, and use at your own risk.
 
 ## Credits
 
