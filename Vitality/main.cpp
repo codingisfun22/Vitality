@@ -2729,7 +2729,6 @@ static void BuildUI() {
     { Item it = MK(T_ICON, PG_GLOBAL, W - 66, 14, 36, 36);  it.arg = 2; it.click = []() { if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); }; IT.push_back(it); }
     { Item it = MK(T_ICON, PG_GLOBAL, W - 462, 14, 36, 36); it.arg = 3; it.click = []() { DoUndoRedo(false); }; IT.push_back(it); }
     { Item it = MK(T_ICON, PG_GLOBAL, W - 424, 14, 36, 36); it.arg = 4; it.click = []() { DoUndoRedo(true); }; IT.push_back(it); }
-    { Item it = MK(T_HOLD, PG_GLOBAL, W - 378, 18, 62, 28); IT.push_back(it); }
     { Item it = MK(T_ICON, PG_GLOBAL, W - 504, 14, 36, 36); it.arg = 6; it.click = []() { ToggleCompact(); }; IT.push_back(it); }
     TG(PG_GLOBAL, W - 300, 15, 134, L"EFFECTS", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
     BT(PG_GLOBAL, W - 660, 18, 140, 28, L"", OpenUpdatePage, 1);
@@ -3110,7 +3109,6 @@ static void BuildUI() {
         BT(PC, CW - 48, y, 30, 30, L">", []() { SelectProfile(cur + 1); }); IT.back().shown = sh;
         y += 44;
         TG(PC, 18, y, 200, L"Effects", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; }); IT.back().shown = sh;
-        { Item it = MK(T_HOLD, PC, CW - 18 - 70, y + 3, 70, 28); it.shown = sh; IT.push_back(it); }
         y += 48;
         CD(PC, 12, y, CW - 24, 186, L"ADJUST");
         SLA(PC, 30, y + 36, iw, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); }); IT.back().shown = sh;
