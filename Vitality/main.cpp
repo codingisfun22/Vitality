@@ -331,6 +331,31 @@ static const int MXMIN[NM] = {    0, -180, -300, -300,   0,   0, -100,   0,   0,
 static const int MXMAX[NM] = { 1000,  180,  300,  300, 400, 400,  100, 400, 400, 400,  100,  100,  100 };
 static bool gExt = false, gRebuild = false;
 static bool gZoomOn = false, gZoomHold = true, gZoomSmooth = false, gZoomCircle = true, gZoomFollow = false;
+// crosshair overlay
+enum { XK_LN, XK_LNLEN, XK_LNTHK, XK_LNGAP, XK_LNARMS, XK_LNROT, XK_LNCAP, XK_LNCOL,
+       XK_OL, XK_OLLEN, XK_OLTHK, XK_OLGAP, XK_OLCOL,
+       XK_DT, XK_DTSZ, XK_DTSH, XK_DTCOL,
+       XK_RG, XK_RGRAD, XK_RGTHK, XK_RGSEG, XK_RGGAP, XK_RGCOL,
+       XK_SH, XK_SHSZ, XK_SHTHK, XK_SHCOL,
+       XK_OT, XK_OTTHK, XK_OTCOL,
+       XK_ALPHA, XK_GLOW, XK_GLOWCOL, XK_SCALE, XK_ANIM, XK_ASPD, XK_OFFX, XK_OFFY, NXK };
+struct XFld { int mn, mx, def; bool color; };
+static const XFld XFL[NXK] = {
+    { 0, 1, 1, false }, { 0, 80, 6, false }, { 1, 24, 2, false }, { -20, 80, 3, false }, { 0, 15, 15, false }, { 0, 90, 0, false }, { 0, 1, 0, false }, { 0, 0, (int)0xFF00FF00u, true },
+    { 0, 1, 0, false }, { 0, 80, 4, false }, { 1, 24, 2, false }, { 0, 120, 12, false }, { 0, 0, (int)0xFF00FF00u, true },
+    { 0, 1, 0, false }, { 1, 30, 2, false }, { 0, 2, 0, false }, { 0, 0, (int)0xFF00FF00u, true },
+    { 0, 1, 0, false }, { 2, 120, 10, false }, { 1, 16, 2, false }, { 0, 12, 0, false }, { 2, 90, 20, false }, { 0, 0, (int)0xFF00FF00u, true },
+    { 0, 7, 0, false }, { 2, 80, 10, false }, { 1, 16, 2, false }, { 0, 0, (int)0xFF00FF00u, true },
+    { 0, 1, 1, false }, { 1, 6, 1, false }, { 0, 0, (int)0xFF000000u, true },
+    { 10, 100, 100, false }, { 0, 100, 0, false }, { 0, 0, (int)0xFF00FF00u, true }, { 25, 500, 100, false }, { 0, 4, 0, false }, { 1, 100, 40, false },
+    { -600, 600, 0, false }, { -600, 600, 0, false } };
+struct Xh { std::wstring name; int cat = 0; int v[NXK] = {}; };
+static Xh gX; static std::vector<Xh> gXPre, gXMine;
+static bool gXOn = false, gXAds = false, gXRec = false, gXHideFocus = false, gXGameWin = false, gXCrisp = true, gXDirty = true;
+static int  gXCat = 0, gXTab = 0, gXColEl = 0, gXBg = 0, gXZoom = 2, gXSelMine = -1, gXSelPre = 0;
+static float gXGPos = 0.f, gXGTgt = 0.f, gXGVel = 0.f, gXGy0 = 0.f, gXGp0 = 0.f, gXGMoved = 0.f, gXPop = 0.f;
+static bool gXGDrag = false; static int gXGItem = -1; static LARGE_INTEGER gXGT;
+static float gXHueMem[7] = { 120, 120, 120, 120, 120, 0, 120 };
 
 static int  gZoomKey = VK_XBUTTON2, gZoomLvl = 25, gZoomW = 420, gZoomH = 300, gZoomBorder = 60, gZoomOffY = 0;
 struct Profile { std::wstring name, title; int g[NG]; int m[NM]; int nv[4]; int magOn; };
@@ -631,7 +656,7 @@ static int GuardMain(DWORD pid) {
 
 // ================================================================== key binds
 struct Bind { UINT mod, vk; const wchar_t* label; bool failed; };
-static const int NB = 10;
+static const int NB = 11;
 static Bind BINDS[NB] = {
     { MOD_CONTROL | MOD_ALT, 'H',      L"Show / hide window",  false },
     { MOD_CONTROL | MOD_ALT, 'V',      L"Toggle effects",      false },
@@ -643,6 +668,7 @@ static Bind BINDS[NB] = {
     { MOD_CONTROL | MOD_ALT, VK_LEFT,  L"Previous profile",    false },
     { MOD_CONTROL | MOD_ALT, 'M',      L"Compact mode",        false },
     { MOD_CONTROL | MOD_ALT, 'C',      L"Compare A/B",         false },
+    { MOD_CONTROL | MOD_ALT, 'X',      L"Crosshair on / off",  false },
 };
 static UINT DEF_MOD[NB], DEF_VK[NB];
 static HWND hWnd;
@@ -684,12 +710,13 @@ static void WS(const wchar_t* sec, const wchar_t* key, const std::wstring& v) {
     gIniBuf += key; gIniBuf += L"="; gIniBuf += v; gIniBuf += L"\r\n";
 }
 static void WI(const wchar_t* sec, const wchar_t* key, int v) { WS(sec, key, std::to_wstring(v)); }
+static void XhInitPresets(); static std::wstring XhCode(const Xh& x); static bool XhDecode(const std::wstring& text, Xh& x);
 static int  RI(const wchar_t* sec, const wchar_t* key, int def) {
     wchar_t b[64] = {}; GetPrivateProfileStringW(sec, key, L"", b, 64, gIni.c_str());
     if (!b[0]) return def;
     return (int)wcstol(b, nullptr, 10);
 }
-static std::wstring RS(const wchar_t* sec, const wchar_t* key) { wchar_t b[260] = {}; GetPrivateProfileStringW(sec, key, L"", b, 260, gIni.c_str()); return b; }
+static std::wstring RS(const wchar_t* sec, const wchar_t* key) { wchar_t b[1024] = {}; GetPrivateProfileStringW(sec, key, L"", b, 1024, gIni.c_str()); return b; }
 static std::wstring K(const wchar_t* p, int i) { return std::wstring(p) + std::to_wstring(i); }
 
 static void WriteIniNow() {
@@ -706,6 +733,11 @@ static void WriteIniNow() {
     WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY); WI(L"App", L"ZoomFollow", gZoomFollow);
     WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
+    WI(L"Crosshair", L"On", gXOn); WI(L"Crosshair", L"Ads", gXAds); WI(L"Crosshair", L"Rec", gXRec); WI(L"Crosshair", L"Focus", gXHideFocus);
+    WI(L"Crosshair", L"GameWin", gXGameWin); WI(L"Crosshair", L"Crisp", gXCrisp); WI(L"Crosshair", L"Cat", gXCat); WI(L"Crosshair", L"Tab", gXTab);
+    WI(L"Crosshair", L"Bg", gXBg); WI(L"Crosshair", L"Zoom", gXZoom); WI(L"Crosshair", L"SelMine", gXSelMine); WI(L"Crosshair", L"SelPre", gXSelPre);
+    WS(L"Crosshair", L"Cur", XhCode(gX)); WI(L"Crosshair", L"Mine", (int)gXMine.size());
+    for (int i = 0; i < (int)gXMine.size(); i++) WS(L"Crosshair", K(L"M", i).c_str(), XhCode(gXMine[i]));
     { std::wstring cs; for (auto& c : gCustom) cs += std::to_wstring(c.w) + L"x" + std::to_wstring(c.h) + L"@" + std::to_wstring(c.hz) + L";"; WS(L"App", L"Custom", cs); }
     for (int i = 0; i < NB; i++) { WI(L"Keys", K(L"M", i).c_str(), (int)BINDS[i].mod); WI(L"Keys", K(L"V", i).c_str(), (int)BINDS[i].vk); }
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
@@ -767,6 +799,20 @@ static void LoadIni() {
     gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
     gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gHzSeen = RS(L"App", L"HzSeen");
     gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0; gResRaw = RI(L"App", L"ResRaw", 0) != 0;
+    {
+        XhInitPresets();
+        gXOn = RI(L"Crosshair", L"On", 0) != 0; gXAds = RI(L"Crosshair", L"Ads", 0) != 0; gXRec = RI(L"Crosshair", L"Rec", 0) != 0;
+        gXHideFocus = RI(L"Crosshair", L"Focus", 0) != 0; gXGameWin = RI(L"Crosshair", L"GameWin", 0) != 0; gXCrisp = RI(L"Crosshair", L"Crisp", 1) != 0;
+        gXCat = std::max(0, std::min(8, RI(L"Crosshair", L"Cat", 0))); gXTab = std::max(0, std::min(7, RI(L"Crosshair", L"Tab", 0)));
+        gXBg = std::max(0, std::min(5, RI(L"Crosshair", L"Bg", 0))); gXZoom = RI(L"Crosshair", L"Zoom", 2); if (gXZoom != 1 && gXZoom != 2 && gXZoom != 4) gXZoom = 2;
+        Xh x; if (XhDecode(RS(L"Crosshair", L"Cur"), x)) gX = x;
+        gXMine.clear();
+        int n = std::max(0, std::min(60, RI(L"Crosshair", L"Mine", 0)));
+        for (int i = 0; i < n; i++) { Xh m; if (XhDecode(RS(L"Crosshair", K(L"M", i).c_str()), m)) { m.cat = 8; gXMine.push_back(m); } }
+        gXSelMine = RI(L"Crosshair", L"SelMine", -1); if (gXSelMine >= (int)gXMine.size()) gXSelMine = -1;
+        gXSelPre = RI(L"Crosshair", L"SelPre", 0); if (gXSelPre >= (int)gXPre.size() || gXSelMine >= 0) gXSelPre = -1;
+        gXDirty = true;
+    }
     {
         std::wstring cs = RS(L"App", L"Custom"); gCustom.clear();
         size_t p = 0;
@@ -1009,7 +1055,7 @@ static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
 static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
 
 // ================================================================== UI model
-enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL };
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL, T_XGAL, T_XSW };
 struct RF { float x, y, w, h; };
 struct Item {
     IType t; int page; RF r; std::wstring text;
@@ -1025,9 +1071,9 @@ struct CardDef { int page; RF r; std::wstring title; };
 static std::vector<Item> IT;
 static std::vector<CardDef> CARDS;
 static RF gEditName, gEditTitle;
-static const int NPAGES = 7;
-static const int PG_S0 = 7, PG_S1 = 8, PG_S2 = 9, PG_S3 = 10, PG_SC = 11, PG_GLOBAL = 12, PG_COMPACT = 13, PG_SHARE = 14, PG_WIZ = 15, PG_RESC = 16;
-static const float NAVY = 100.f, NAVS = 42.f;
+static const int NPAGES = 8;
+static const int PG_S0 = 8, PG_S1 = 9, PG_S2 = 10, PG_S3 = 11, PG_SC = 12, PG_GLOBAL = 13, PG_COMPACT = 14, PG_SHARE = 15, PG_WIZ = 16, PG_RESC = 17;
+static const float NAVY = 100.f, NAVS = 38.f;
 static const float RCX = 340, RCY = 220, RCW = 440, RCH = 240;     // display-mode confirm panel
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
 
@@ -1062,7 +1108,7 @@ static void PushUndo(bool coalesce) {
 
 static void LoadEdits() { gSelAll = false; }
 static void PullTexts() { if (P[cur].name.empty()) P[cur].name = L"Profile " + std::to_wstring(cur + 1); }
-static std::wstring* FieldStr(int f) { return f == 0 ? &P[cur].name : f == 1 ? &P[cur].title : f == 2 ? &gCustW : f == 3 ? &gCustH : &gCustHz; }
+static std::wstring* FieldStr(int f) { return f == 0 ? &P[cur].name : f == 1 ? &P[cur].title : f == 2 ? &gCustW : f == 3 ? &gCustH : f == 4 ? &gCustHz : &gX.name; }
 static void Unfocus() { if (gFocus >= 0) { gFocus = -1; PullTexts(); SaveIni(); Kick(); } }
 static void SelectProfile(int i) {
     int n = (int)P.size(); PullTexts();
@@ -1235,6 +1281,7 @@ static void PasteCode() {
     if (!ImportCode(GetClip(), p)) { ShowToast(L"NO PRESET CODE", L"Copy a VITALITY- code first", -1.f); return; }
     AddImported(p);
 }
+static bool XImportText(const std::wstring& t);
 static bool ImportFile(const std::wstring& path) {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
@@ -1242,6 +1289,7 @@ static bool ImportFile(const std::wstring& path) {
     std::wstring w;
     if (rd >= 2 && (unsigned char)buf[0] == 0xFF && (unsigned char)buf[1] == 0xFE) w.assign((const wchar_t*)(buf + 2), (rd - 2) / 2);
     else { std::vector<wchar_t> t(rd + 1); int n = MultiByteToWideChar(CP_UTF8, 0, buf, (int)rd, t.data(), (int)rd + 1); if (n > 0) w.assign(t.data(), (size_t)n); }
+    if (w.find(L"VXH-") != std::wstring::npos && XImportText(w)) return true;     // a shared crosshair
     Profile p;
     if (!ImportCode(w, p)) { ShowToast(L"NOT A PRESET", L"That file has no Vitality code", -1.f); return false; }
     return AddImported(p);
@@ -1291,6 +1339,364 @@ static void CloseWizard(bool keep) {
     if (keep) ShowToast(L"SCREENS MATCHED", gCalOn ? L"Matching on" : L"Matching off", -1.f);
 }
 static void WizGo(int d) { gWizStep = std::max(0, std::min(4, gWizStep + d)); gWizStepT = 0.f; gPatchDirty = true; Kick(); }
+
+// ---- crosshair: presets, codes, drawing
+static constexpr int XC(unsigned c) { return (int)c; }
+static const int X_GRN = XC(0xFF00FF00), X_CYN = XC(0xFF00FFFF), X_WHT = XC(0xFFFFFFFF), X_RED = XC(0xFFFF2B2B), X_YEL = XC(0xFFFFE600),
+                 X_MAG = XC(0xFFFF2BD6), X_ORG = XC(0xFFFF8C1A), X_PNK = XC(0xFFFF6EC7), X_BLU = XC(0xFF3B8CFF), X_PUR = XC(0xFFA35CFF),
+                 X_LIM = XC(0xFFB8FF1F), X_ICE = XC(0xFF9FE8FF), X_BLK = XC(0xFF000000);
+static const int XPAL[12] = { X_WHT, X_BLK, X_RED, X_ORG, X_YEL, X_LIM, X_GRN, X_CYN, X_BLU, X_PUR, X_MAG, X_PNK };
+static const int XCE[7] = { XK_LNCOL, XK_OLCOL, XK_DTCOL, XK_RGCOL, XK_SHCOL, XK_OTCOL, XK_GLOWCOL };
+static const wchar_t* XCAT[9] = { L"ALL", L"CLASSIC", L"DOTS", L"CIRCLES", L"T-SHAPE", L"PRO", L"SHAPES", L"NEON", L"MINE" };
+static const wchar_t* XSHAPE[8] = { L"NONE", L"CHEVRON", L"TRIANGLE", L"SQUARE", L"DIAMOND", L"BRACKETS", L"CORNERS", L"CIRCLE" };
+static const wchar_t* XANIM[5] = { L"NONE", L"RGB CYCLE", L"PULSE", L"SPIN", L"BREATHE" };
+static const wchar_t* XDOT[3] = { L"CIRCLE", L"SQUARE", L"DIAMOND" };
+static Xh XhDefault() { Xh x; for (int k = 0; k < NXK; k++) x.v[k] = XFL[k].def; x.name = L"Custom"; return x; }
+static void XP(const wchar_t* name, int cat, int col, std::initializer_list<int> kv) {
+    Xh x = XhDefault(); x.name = name; x.cat = cat;
+    for (int k : { XK_LNCOL, XK_OLCOL, XK_DTCOL, XK_RGCOL, XK_SHCOL, XK_GLOWCOL }) x.v[k] = col;
+    for (auto it = kv.begin(); it != kv.end();) { int k = *it++; if (it == kv.end()) break; int v = *it++; if (k >= 0 && k < NXK) x.v[k] = v; }
+    gXPre.push_back(x);
+}
+static void XhInitPresets() {
+    if (!gXPre.empty()) return;
+    // classic
+    XP(L"Classic", 1, X_GRN, {});
+    XP(L"Classic Cyan", 1, X_CYN, {});
+    XP(L"Tiny", 1, X_WHT, { XK_LNLEN, 3, XK_LNTHK, 1, XK_LNGAP, 2 });
+    XP(L"Big Cross", 1, X_YEL, { XK_LNLEN, 12, XK_LNTHK, 3, XK_LNGAP, 6 });
+    XP(L"No Gap", 1, X_GRN, { XK_LNLEN, 8, XK_LNGAP, 0 });
+    XP(L"Long Thin", 1, X_CYN, { XK_LNLEN, 16, XK_LNTHK, 1, XK_LNGAP, 4 });
+    XP(L"Chunky", 1, X_WHT, { XK_LNLEN, 4, XK_LNTHK, 4, XK_LNGAP, 2, XK_OTTHK, 2 });
+    XP(L"Cross Dot", 1, X_GRN, { XK_DT, 1, XK_DTSZ, 2 });
+    XP(L"Overlap", 1, X_MAG, { XK_LNGAP, -3, XK_LNLEN, 9 });
+    XP(L"Saltire", 1, X_RED, { XK_LNROT, 45, XK_LNLEN, 7 });
+    XP(L"Saltire Dot", 1, X_WHT, { XK_LNROT, 45, XK_LNLEN, 6, XK_DT, 1 });
+    XP(L"Rounded", 1, X_LIM, { XK_LNCAP, 1, XK_LNTHK, 3, XK_LNGAP, 4 });
+    XP(L"Hairline", 1, X_WHT, { XK_LNLEN, 10, XK_LNTHK, 1, XK_OT, 0 });
+    XP(L"Open Cross", 1, X_ORG, { XK_LNLEN, 5, XK_LNGAP, 8 });
+    XP(L"Two Tone", 1, X_WHT, { XK_DT, 1, XK_DTCOL, X_RED, XK_LNGAP, 4 });
+    // dots
+    XP(L"Dot", 2, X_GRN, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 2 });
+    XP(L"Dot Medium", 2, X_CYN, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 4 });
+    XP(L"Dot Large", 2, X_RED, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 7 });
+    XP(L"Micro Dot", 2, X_WHT, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 1 });
+    XP(L"Pixel", 2, X_YEL, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 3, XK_DTSH, 1 });
+    XP(L"Diamond Dot", 2, X_MAG, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 5, XK_DTSH, 2 });
+    XP(L"Halo Dot", 2, X_WHT, { XK_LN, 0, XK_DT, 1, XK_RG, 1, XK_RGRAD, 6, XK_RGTHK, 1 });
+    XP(L"Bold Dot", 2, X_LIM, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 4, XK_OTTHK, 2 });
+    XP(L"Glow Dot", 2, X_CYN, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 3, XK_GLOW, 60, XK_OT, 0 });
+    XP(L"Red Dot", 2, X_RED, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 3, XK_GLOW, 35, XK_OT, 0 });
+    // circles
+    XP(L"Ring", 3, X_GRN, { XK_LN, 0, XK_RG, 1 });
+    XP(L"Ring Dot", 3, X_CYN, { XK_LN, 0, XK_RG, 1, XK_DT, 1 });
+    XP(L"Ring Cross", 3, X_WHT, { XK_LNGAP, 0, XK_LNLEN, 5, XK_LNTHK, 1, XK_RG, 1, XK_RGRAD, 12, XK_RGTHK, 1 });
+    XP(L"Quarters", 3, X_YEL, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 4, XK_RGGAP, 30, XK_DT, 1 });
+    XP(L"Tri Ring", 3, X_RED, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 3, XK_RGGAP, 40, XK_DT, 1 });
+    XP(L"Wide Ring", 3, X_WHT, { XK_LN, 0, XK_RG, 1, XK_RGRAD, 26, XK_RGTHK, 1, XK_DT, 1 });
+    XP(L"Double Ring", 3, X_CYN, { XK_LN, 0, XK_RG, 1, XK_RGRAD, 8, XK_SH, 7, XK_SHSZ, 16, XK_SHTHK, 1 });
+    XP(L"Gear", 3, X_ORG, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 8, XK_RGGAP, 18, XK_RGRAD, 11, XK_DT, 1 });
+    XP(L"Scope", 3, X_WHT, { XK_LNGAP, 4, XK_LNLEN, 40, XK_LNTHK, 1, XK_RG, 1, XK_RGRAD, 44, XK_RGTHK, 1, XK_DT, 1, XK_DTSZ, 1 });
+    XP(L"Thin Ring", 3, X_PNK, { XK_LN, 0, XK_RG, 1, XK_RGRAD, 14, XK_RGTHK, 1 });
+    XP(L"Target", 3, X_RED, { XK_LN, 0, XK_RG, 1, XK_RGRAD, 12, XK_SH, 7, XK_SHSZ, 6, XK_DT, 1, XK_DTSZ, 1, XK_DTCOL, X_WHT });
+    XP(L"Split Ring", 3, X_LIM, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 2, XK_RGGAP, 50, XK_RGRAD, 10, XK_DT, 1 });
+    // T-shape
+    XP(L"T", 4, X_GRN, { XK_LNARMS, 14 });
+    XP(L"T Dot", 4, X_CYN, { XK_LNARMS, 14, XK_DT, 1 });
+    XP(L"Wide T", 4, X_WHT, { XK_LNARMS, 14, XK_LNLEN, 10, XK_LNGAP, 4 });
+    XP(L"Pillar", 4, X_YEL, { XK_LNARMS, 4, XK_LNLEN, 10, XK_DT, 1 });
+    XP(L"Horizon", 4, X_CYN, { XK_LNARMS, 10, XK_LNLEN, 12, XK_LNGAP, 5, XK_DT, 1 });
+    XP(L"Upside T", 4, X_RED, { XK_LNARMS, 11 });
+    XP(L"Rails", 4, X_LIM, { XK_LNARMS, 5, XK_LNLEN, 8, XK_LNGAP, 5 });
+    XP(L"Corner", 4, X_ORG, { XK_LNARMS, 6, XK_LNGAP, 0, XK_LNLEN, 8 });
+    XP(L"T Stack", 4, X_PNK, { XK_LNARMS, 14, XK_OL, 1, XK_OLLEN, 4, XK_OLGAP, 11, XK_DT, 1 });
+    // pro
+    XP(L"Tactical", 5, X_CYN, { XK_LNLEN, 4, XK_LNGAP, 2, XK_OL, 1, XK_OLLEN, 2, XK_OLGAP, 9, XK_OLCOL, X_WHT });
+    XP(L"Precision", 5, X_GRN, { XK_LNLEN, 3, XK_LNTHK, 1, XK_LNGAP, 2, XK_DT, 1, XK_DTSZ, 1 });
+    XP(L"Entry", 5, X_WHT, { XK_LNLEN, 5, XK_LNGAP, 4 });
+    XP(L"Sniper Lines", 5, X_RED, { XK_LNLEN, 22, XK_LNTHK, 1, XK_LNGAP, 9 });
+    XP(L"Duo", 5, X_YEL, { XK_LNLEN, 4, XK_LNGAP, 3, XK_OL, 1, XK_OLLEN, 3, XK_OLGAP, 11, XK_OLTHK, 1 });
+    XP(L"Pro Small", 5, X_CYN, { XK_LNLEN, 2, XK_LNGAP, 2 });
+    XP(L"Bloom", 5, X_GRN, { XK_LNLEN, 4, XK_LNGAP, 6, XK_OL, 1, XK_OLLEN, 4, XK_OLGAP, 14 });
+    XP(L"Minimal", 5, X_WHT, { XK_LNLEN, 2, XK_LNTHK, 1, XK_LNGAP, 3, XK_OT, 0 });
+    XP(L"Heavy", 5, X_RED, { XK_LNTHK, 3, XK_OTTHK, 2 });
+    XP(L"Spray", 5, X_MAG, { XK_LNLEN, 3, XK_LNGAP, 7, XK_DT, 1 });
+    XP(L"Stack", 5, X_LIM, { XK_LNARMS, 14, XK_LNLEN, 4, XK_OL, 1, XK_OLLEN, 4, XK_OLGAP, 10, XK_DT, 1 });
+    XP(L"Clean", 5, X_ICE, { XK_LNLEN, 4, XK_LNTHK, 2, XK_LNGAP, 3, XK_OT, 0, XK_GLOW, 15 });
+    // shapes
+    XP(L"Chevron", 6, X_GRN, { XK_LN, 0, XK_SH, 1, XK_SHSZ, 8 });
+    XP(L"Chevron Dot", 6, X_CYN, { XK_LN, 0, XK_SH, 1, XK_SHSZ, 9, XK_DT, 1 });
+    XP(L"Triangle", 6, X_YEL, { XK_LN, 0, XK_SH, 2, XK_SHSZ, 9 });
+    XP(L"Triangle Dot", 6, X_RED, { XK_LN, 0, XK_SH, 2, XK_SHSZ, 10, XK_DT, 1 });
+    XP(L"Box", 6, X_WHT, { XK_LN, 0, XK_SH, 3, XK_SHSZ, 7 });
+    XP(L"Box Dot", 6, X_LIM, { XK_LN, 0, XK_SH, 3, XK_SHSZ, 8, XK_DT, 1 });
+    XP(L"Diamond", 6, X_MAG, { XK_LN, 0, XK_SH, 4, XK_SHSZ, 9 });
+    XP(L"Gem", 6, X_CYN, { XK_LN, 0, XK_SH, 4, XK_SHSZ, 10, XK_DT, 1 });
+    XP(L"Brackets", 6, X_WHT, { XK_LN, 0, XK_SH, 5, XK_SHSZ, 10 });
+    XP(L"Brackets Dot", 6, X_ORG, { XK_LN, 0, XK_SH, 5, XK_SHSZ, 11, XK_DT, 1 });
+    XP(L"Corners", 6, X_GRN, { XK_LN, 0, XK_SH, 6, XK_SHSZ, 12, XK_DT, 1 });
+    XP(L"Framed Cross", 6, X_CYN, { XK_SH, 6, XK_SHSZ, 14, XK_SHTHK, 1, XK_LNLEN, 5, XK_LNGAP, 2 });
+    XP(L"Circle Cross", 6, X_PNK, { XK_SH, 7, XK_SHSZ, 12, XK_LNLEN, 4, XK_LNGAP, 0, XK_LNTHK, 1 });
+    XP(L"Boxed Dot", 6, X_YEL, { XK_LN, 0, XK_SH, 3, XK_SHSZ, 5, XK_SHTHK, 1, XK_DT, 1, XK_DTSZ, 2 });
+    // neon
+    XP(L"Neon Pink", 7, X_PNK, { XK_GLOW, 70, XK_OT, 0 });
+    XP(L"Neon Ring", 7, X_CYN, { XK_LN, 0, XK_RG, 1, XK_GLOW, 70, XK_OT, 0, XK_DT, 1 });
+    XP(L"RGB Cross", 7, X_RED, { XK_ANIM, 1, XK_GLOW, 40 });
+    XP(L"RGB Ring", 7, X_RED, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 4, XK_RGGAP, 25, XK_DT, 1, XK_ANIM, 1, XK_GLOW, 40 });
+    XP(L"Pulse Dot", 7, X_RED, { XK_LN, 0, XK_DT, 1, XK_DTSZ, 3, XK_ANIM, 2, XK_GLOW, 60, XK_OT, 0 });
+    XP(L"Spinner", 7, X_WHT, { XK_LNROT, 45, XK_LNLEN, 5, XK_RG, 1, XK_RGSEG, 3, XK_RGGAP, 50, XK_RGRAD, 13, XK_ANIM, 3, XK_GLOW, 30 });
+    XP(L"Plasma", 7, X_MAG, { XK_LN, 0, XK_RG, 1, XK_RGRAD, 9, XK_DT, 1, XK_GLOW, 90, XK_ANIM, 4 });
+    XP(L"Laser", 7, X_RED, { XK_LNLEN, 20, XK_LNTHK, 1, XK_LNGAP, 5, XK_GLOW, 80, XK_OT, 0 });
+    XP(L"Toxic", 7, X_LIM, { XK_LN, 0, XK_SH, 1, XK_SHSZ, 9, XK_DT, 1, XK_GLOW, 70, XK_OT, 0 });
+    XP(L"Galaxy", 7, X_PUR, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 6, XK_RGGAP, 25, XK_RGRAD, 12, XK_DT, 1, XK_ANIM, 3, XK_GLOW, 60 });
+    XP(L"Ember", 7, X_ORG, { XK_LN, 0, XK_SH, 2, XK_SHSZ, 9, XK_ANIM, 2, XK_GLOW, 60, XK_OT, 0 });
+    XP(L"Ice", 7, X_ICE, { XK_LN, 0, XK_SH, 4, XK_SHSZ, 9, XK_DT, 1, XK_GLOW, 70, XK_OT, 0 });
+    XP(L"Rainbow T", 7, X_RED, { XK_LNARMS, 14, XK_DT, 1, XK_ANIM, 1 });
+    XP(L"Heartbeat", 7, X_RED, { XK_ANIM, 4, XK_DT, 1, XK_GLOW, 50, XK_LNGAP, 4 });
+    XP(L"Vortex", 7, X_CYN, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 2, XK_RGGAP, 60, XK_RGRAD, 10, XK_SH, 7, XK_SHSZ, 16, XK_SHTHK, 1, XK_ANIM, 3, XK_GLOW, 50 });
+    XP(L"Synthwave", 7, X_MAG, { XK_LNARMS, 14, XK_OL, 1, XK_OLGAP, 10, XK_OLCOL, X_CYN, XK_DT, 1, XK_DTCOL, X_YEL, XK_GLOW, 55, XK_OT, 0 });
+    XP(L"Radar", 7, X_GRN, { XK_LN, 0, XK_RG, 1, XK_RGSEG, 1, XK_RGRAD, 14, XK_RGTHK, 1, XK_SH, 7, XK_SHSZ, 7, XK_SHTHK, 1, XK_DT, 1, XK_ANIM, 2, XK_GLOW, 45 });
+    if (gX.name.empty()) gX = gXPre[0];
+}
+// share codes: VXH-<base64 of name + every setting>
+static void XPutV(std::vector<unsigned char>& b, long long v) {
+    unsigned long long z = ((unsigned long long)v << 1) ^ (unsigned long long)(v >> 63);
+    while (z >= 0x80) { b.push_back((unsigned char)((z & 0x7F) | 0x80)); z >>= 7; }
+    b.push_back((unsigned char)z);
+}
+static bool XGetV(const std::vector<unsigned char>& b, size_t& i, long long& v) {
+    unsigned long long z = 0; int sh = 0;
+    while (i < b.size() && sh < 64) { unsigned char c = b[i++]; z |= (unsigned long long)(c & 0x7F) << sh; sh += 7; if (!(c & 0x80)) { v = (long long)(z >> 1) ^ -(long long)(z & 1); return true; } }
+    return false;
+}
+static std::wstring XhCode(const Xh& x) {
+    std::vector<unsigned char> b = { 'X', 1, (unsigned char)NXK };
+    char nm[96] = {}; int n = WideCharToMultiByte(CP_UTF8, 0, x.name.c_str(), (int)std::min<size_t>(x.name.size(), 40), nm, 95, nullptr, nullptr);
+    n = std::max(0, std::min(n, 95)); b.push_back((unsigned char)n); for (int i = 0; i < n; i++) b.push_back((unsigned char)nm[i]);
+    for (int k = 0; k < NXK; k++) XPutV(b, XFL[k].color ? (long long)(unsigned)x.v[k] : (long long)x.v[k]);
+    return L"VXH-" + B64Enc(b);
+}
+static bool XhDecode(const std::wstring& text, Xh& x) {
+    size_t k = text.find(L"VXH-");
+    if (k == std::wstring::npos) return false;
+    std::vector<unsigned char> b;
+    if (!B64Dec(text, k + 4, b) || b.size() < 4 || b[0] != 'X' || b[1] < 1) return false;
+    int cnt = b[2]; size_t i = 3; int n = b[i++];
+    if (i + n > b.size()) return false;
+    x = XhDefault();
+    if (n > 0) { wchar_t w[96] = {}; int m = MultiByteToWideChar(CP_UTF8, 0, (const char*)&b[i], n, w, 95); if (m > 0) x.name.assign(w, (size_t)m); }
+    i += n;
+    for (int f = 0; f < cnt; f++) {
+        long long v = 0; if (!XGetV(b, i, v)) return f > 0;
+        if (f >= NXK) continue;
+        x.v[f] = XFL[f].color ? (int)(unsigned)v : std::max(XFL[f].mn, std::min(XFL[f].mx, (int)v));
+    }
+    if (x.name.empty()) x.name = L"Shared crosshair";
+    return true;
+}
+static D2D1_COLOR_F XCol(int c, float a) {
+    unsigned u = (unsigned)c;
+    return D2D1::ColorF(((u >> 16) & 255) / 255.f, ((u >> 8) & 255) / 255.f, (u & 255) / 255.f, ((u >> 24) & 255) / 255.f * a);
+}
+static unsigned HsvToRgb(float h, float s, float v) {
+    h = fmodf(h, 360.f); if (h < 0) h += 360.f;
+    float c = v * s, x = c * (1.f - fabsf(fmodf(h / 60.f, 2.f) - 1.f)), m = v - c, r = 0, g = 0, b = 0;
+    int i = (int)(h / 60.f) % 6;
+    if (i == 0) { r = c; g = x; } else if (i == 1) { r = x; g = c; } else if (i == 2) { g = c; b = x; }
+    else if (i == 3) { g = x; b = c; } else if (i == 4) { r = x; b = c; } else { r = c; b = x; }
+    auto q = [](float f) { return (unsigned)std::max(0, std::min(255, (int)lroundf(f * 255.f))); };
+    return (q(r + m) << 16) | (q(g + m) << 8) | q(b + m);
+}
+static void RgbToHsv(unsigned c, float& h, float& s, float& v) {
+    float r = ((c >> 16) & 255) / 255.f, g = ((c >> 8) & 255) / 255.f, b = (c & 255) / 255.f;
+    float mx = std::max(r, std::max(g, b)), mn = std::min(r, std::min(g, b)), d = mx - mn;
+    v = mx; s = mx > 0 ? d / mx : 0.f; h = 0.f;
+    if (d > 1e-5f) { if (mx == r) h = 60.f * fmodf((g - b) / d, 6.f); else if (mx == g) h = 60.f * ((b - r) / d + 2.f); else h = 60.f * ((r - g) / d + 4.f); }
+    if (h < 0) h += 360.f;
+}
+static float XhExtent(const Xh& x) {
+    const int* v = x.v; float e = 2.f;
+    if (v[XK_LN]) e = std::max(e, (float)abs(v[XK_LNGAP]) + v[XK_LNLEN] + v[XK_LNTHK]);
+    if (v[XK_OL]) e = std::max(e, (float)v[XK_OLGAP] + v[XK_OLLEN] + v[XK_OLTHK]);
+    if (v[XK_DT]) e = std::max(e, (float)v[XK_DTSZ]);
+    if (v[XK_RG]) e = std::max(e, (float)v[XK_RGRAD] + v[XK_RGTHK]);
+    if (v[XK_SH]) e = std::max(e, v[XK_SHSZ] * 1.42f + v[XK_SHTHK]);
+    return e + (v[XK_OT] ? v[XK_OTTHK] : 0) + v[XK_GLOW] * 0.12f + 2.f;
+}
+static ID2D1StrokeStyle* gXSS[3] = { nullptr, nullptr, nullptr };
+static ID2D1StrokeStyle* XStroke(int kind) {          // 0 flat, 1 round, 2 square caps
+    if (!gXSS[kind] && gD2D) {
+        D2D1_CAP_STYLE cap = kind == 1 ? D2D1_CAP_STYLE_ROUND : (kind == 2 ? D2D1_CAP_STYLE_SQUARE : D2D1_CAP_STYLE_FLAT);
+        gD2D->CreateStrokeStyle(D2D1::StrokeStyleProperties(cap, cap, cap, kind == 1 ? D2D1_LINE_JOIN_ROUND : D2D1_LINE_JOIN_MITER, 10.f), nullptr, 0, &gXSS[kind]);
+    }
+    return gXSS[kind];
+}
+// Draws a crosshair centred on (cx, cy). k = pixels per unit. crisp = snap to whole pixels.
+static void XhDraw(float cx, float cy, const Xh& x, float k, bool crisp, float t) {
+    const int* v = x.v;
+    ID2D1RenderTarget* rt = C->rt;
+    float alpha = v[XK_ALPHA] / 100.f * gA, spd = v[XK_ASPD] / 40.f;
+    int anim = gAnim ? v[XK_ANIM] : 0;
+    float spin = 0.f, hue = -1.f, pulse = 1.f, breath = 1.f;
+    if (anim == 1) hue = fmodf(t * 70.f * spd, 360.f);
+    if (anim == 2) pulse = 0.55f + 0.45f * sinf(t * 4.f * spd);
+    if (anim == 3) spin = fmodf(t * 90.f * spd, 360.f);
+    if (anim == 4) breath = 1.f + 0.12f * sinf(t * 3.f * spd);
+    k *= breath;
+    float lrot = (float)v[XK_LNROT] + spin;
+    bool cr = crisp && breath == 1.f;
+    auto col = [&](int key, float a) {
+        int c = v[key];
+        if (hue >= 0.f && key != XK_OTCOL) { unsigned u = HsvToRgb(hue + (key == XK_OLCOL ? 40.f : key == XK_DTCOL ? 80.f : key == XK_RGCOL ? 120.f : key == XK_SHCOL ? 160.f : 0.f), 1.f, 1.f); c = (int)((u & 0xFFFFFFu) | ((unsigned)c & 0xFF000000u)); }
+        return XCol(c, a);
+    };
+    auto S = [&](int val) { float f = val * k; return cr ? std::max(1.f, roundf(f)) : std::max(0.6f, f); };
+    auto Ln = [&](int val) { float f = val * k; return cr ? roundf(f) : f; };
+    float ot = v[XK_OT] ? S(v[XK_OTTHK]) : 0.f, glow = v[XK_GLOW] / 100.f;
+    auto point = [&](float a, float r) { float rad = a * 3.14159265f / 180.f; return D2D1::Point2F(cx + cosf(rad) * r, cy + sinf(rad) * r); };
+    for (int pass = 0; pass < 3; pass++) {                    // 0 glow, 1 outline, 2 fill
+        if (pass == 0 && glow <= 0.f) continue;
+        if (pass == 1 && ot <= 0.f) continue;
+        int layers = pass == 0 ? 4 : 1;
+        for (int g = 0; g < layers; g++) {
+            float inf = pass == 0 ? (g + 1) * (0.8f + glow * 2.4f) * std::max(1.f, k) : (pass == 1 ? ot : 0.f);
+            auto pc = [&](int key) {
+                if (pass == 0) { D2D1_COLOR_F c = col(XK_GLOWCOL, alpha * pulse); c.a *= glow * 0.17f; return c; }
+                if (pass == 1) return XCol(v[XK_OTCOL], alpha * pulse);
+                return col(key, alpha * pulse);
+            };
+            bool sharp = cr && fmodf(lrot, 90.f) == 0.f;
+            rt->SetAntialiasMode(sharp ? D2D1_ANTIALIAS_MODE_ALIASED : D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            auto arms = [&](int on, int len, int thk, int gap, int ckey) {
+                if (!on || len <= 0) return;
+                float T = S(thk), L = Ln(len), G = Ln(gap);
+                float off = sharp && ((int)T % 2 == 0) ? 0.5f : 0.f;
+                XF r1(D2D1::Matrix3x2F::Rotation(lrot, D2D1::Point2F(0, 0)) * D2D1::Matrix3x2F::Translation(cx + off, cy + off));
+                D2D1_COLOR_F c = pc(ckey);
+                for (int a = 0; a < 4; a++) if (v[XK_LNARMS] & (1 << a)) {
+                    D2D1_RECT_F rc = a == 0 ? D2D1::RectF(-T / 2, -(G + L), T / 2, -G) : a == 1 ? D2D1::RectF(G, -T / 2, G + L, T / 2)
+                                   : a == 2 ? D2D1::RectF(-T / 2, G, T / 2, G + L) : D2D1::RectF(-(G + L), -T / 2, -G, T / 2);
+                    rc.left -= inf; rc.top -= inf; rc.right += inf; rc.bottom += inf;
+                    if (v[XK_LNCAP] || pass == 0) { float rr = std::min(rc.right - rc.left, rc.bottom - rc.top) / 2; rt->FillRoundedRectangle(D2D1::RoundedRect(rc, rr, rr), B(c)); }
+                    else rt->FillRectangle(rc, B(c));
+                }
+            };
+            arms(v[XK_OL], v[XK_OLLEN], v[XK_OLTHK], v[XK_OLGAP], XK_OLCOL);
+            arms(v[XK_LN], v[XK_LNLEN], v[XK_LNTHK], v[XK_LNGAP], XK_LNCOL);
+            rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if (v[XK_RG]) {                                   // ring, full or in segments
+                float R = Ln(v[XK_RGRAD]), T = S(v[XK_RGTHK]) + 2 * inf; int seg = v[XK_RGSEG];
+                D2D1_COLOR_F c = pc(XK_RGCOL);
+                if (seg < 2) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R, R), B(c), T);
+                else {
+                    ID2D1PathGeometry* pg = nullptr; ID2D1GeometrySink* sk = nullptr;
+                    if (SUCCEEDED(gD2D->CreatePathGeometry(&pg)) && SUCCEEDED(pg->Open(&sk))) {
+                        float span = std::max(3.f, 360.f / seg - v[XK_RGGAP]), ext = pass ? inf / std::max(1.f, R) * 57.3f : 0.f;
+                        for (int q = 0; q < seg; q++) {
+                            float a0 = spin - 90.f + q * 360.f / seg + v[XK_RGGAP] / 2.f - ext, a1 = a0 + span + 2 * ext;
+                            sk->BeginFigure(point(a0, R), D2D1_FIGURE_BEGIN_HOLLOW);
+                            sk->AddArc(D2D1::ArcSegment(point(a1, R), D2D1::SizeF(R, R), 0.f, D2D1_SWEEP_DIRECTION_CLOCKWISE, (a1 - a0) > 180.f ? D2D1_ARC_SIZE_LARGE : D2D1_ARC_SIZE_SMALL));
+                            sk->EndFigure(D2D1_FIGURE_END_OPEN);
+                        }
+                        sk->Close(); rt->DrawGeometry(pg, B(c), T, XStroke(v[XK_LNCAP] ? 1 : 0));
+                    }
+                    SafeRelease(sk); SafeRelease(pg);
+                }
+            }
+            if (v[XK_SH]) {                                   // shape outline
+                float sz = Ln(v[XK_SHSZ]), T = S(v[XK_SHTHK]) + 2 * inf; int type = v[XK_SH];
+                D2D1_COLOR_F c = pc(XK_SHCOL);
+                XF r2(D2D1::Matrix3x2F::Rotation(spin, D2D1::Point2F(cx, cy)));
+                if (type == 7) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), sz, sz), B(c), T);
+                else {
+                    ID2D1PathGeometry* pg = nullptr; ID2D1GeometrySink* sk = nullptr;
+                    if (SUCCEEDED(gD2D->CreatePathGeometry(&pg)) && SUCCEEDED(pg->Open(&sk))) {
+                        auto fig = [&](std::initializer_list<D2D1_POINT_2F> pts, bool closed) {
+                            auto it = pts.begin(); sk->BeginFigure(D2D1::Point2F(cx + it->x, cy + it->y), D2D1_FIGURE_BEGIN_HOLLOW);
+                            for (++it; it != pts.end(); ++it) sk->AddLine(D2D1::Point2F(cx + it->x, cy + it->y));
+                            sk->EndFigure(closed ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
+                        };
+                        float b2 = sz * 0.45f;
+                        if (type == 1) fig({ { -sz, sz * 0.8f }, { 0, 0 }, { sz, sz * 0.8f } }, false);
+                        if (type == 2) fig({ { 0, -sz }, { sz * 0.866f, sz * 0.5f }, { -sz * 0.866f, sz * 0.5f } }, true);
+                        if (type == 3) fig({ { -sz, -sz }, { sz, -sz }, { sz, sz }, { -sz, sz } }, true);
+                        if (type == 4) fig({ { 0, -sz }, { sz, 0 }, { 0, sz }, { -sz, 0 } }, true);
+                        if (type == 5) { fig({ { -b2, -sz }, { -sz, -sz }, { -sz, sz }, { -b2, sz } }, false); fig({ { b2, -sz }, { sz, -sz }, { sz, sz }, { b2, sz } }, false); }
+                        if (type == 6) {
+                            fig({ { -sz, -b2 }, { -sz, -sz }, { -b2, -sz } }, false); fig({ { b2, -sz }, { sz, -sz }, { sz, -b2 } }, false);
+                            fig({ { sz, b2 }, { sz, sz }, { b2, sz } }, false); fig({ { -b2, sz }, { -sz, sz }, { -sz, b2 } }, false);
+                        }
+                        sk->Close();
+                        rt->DrawGeometry(pg, B(c), T, XStroke(v[XK_LNCAP] ? 1 : (pass ? 2 : 0)));
+                    }
+                    SafeRelease(sk); SafeRelease(pg);
+                }
+            }
+            if (v[XK_DT]) {                                   // centre dot
+                float D = S(v[XK_DTSZ]), r = D / 2 + inf; D2D1_COLOR_F c = pc(XK_DTCOL);
+                int sh = v[XK_DTSH];
+                if (sh == 0 && !(cr && D <= 2.f)) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r, r), B(c));
+                else if (sh == 2) { XF r3(D2D1::Matrix3x2F::Rotation(45.f, D2D1::Point2F(cx, cy))); rt->FillRectangle(D2D1::RectF(cx - r * 0.8f, cy - r * 0.8f, cx + r * 0.8f, cy + r * 0.8f), B(c)); }
+                else {
+                    float off = cr && ((int)D % 2 == 0) ? 0.5f : 0.f;
+                    if (cr) rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                    rt->FillRectangle(D2D1::RectF(cx + off - r, cy + off - r, cx + off + r, cy + off + r), B(c));
+                    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                }
+            }
+        }
+    }
+    rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+}
+static void XList(std::vector<std::pair<bool, int>>& out) {
+    out.clear();
+    if (gXCat == 8) { for (int i = 0; i < (int)gXMine.size(); i++) out.push_back({ true, i }); return; }
+    for (int i = 0; i < (int)gXPre.size(); i++) if (gXCat == 0 || gXPre[i].cat == gXCat) out.push_back({ false, i });
+}
+static const float XGW = 392.f, XGH = 356.f, XCELL = 112.f;
+static float XGalMax() {
+    std::vector<std::pair<bool, int>> l; XList(l);
+    int rows = ((int)l.size() + 3) / 4;
+    return std::max(0.f, rows * XCELL - XGH + 8.f);
+}
+static void XLoad(bool mine, int idx) {
+    if (mine) { if (idx < 0 || idx >= (int)gXMine.size()) return; gX = gXMine[idx]; gXSelMine = idx; gXSelPre = -1; }
+    else { if (idx < 0 || idx >= (int)gXPre.size()) return; gX = gXPre[idx]; gXSelPre = idx; gXSelMine = -1; }
+    gXDirty = true; gXPop = 1.f; SaveIni(); Kick();
+}
+static void XSaveMine() {
+    Xh x = gX; x.cat = 8;
+    if (x.name.empty()) x.name = L"My crosshair " + std::to_wstring(gXMine.size() + 1);
+    int at = -1;
+    for (int i = 0; i < (int)gXMine.size(); i++) if (gXMine[i].name == x.name) at = i;
+    if (at >= 0) gXMine[at] = x;
+    else { if (gXMine.size() >= 60) { ShowToast(L"CROSSHAIR", L"Library full (60)", -1.f); return; } gXMine.push_back(x); at = (int)gXMine.size() - 1; }
+    gX.name = x.name; gXSelMine = at; gXSelPre = -1; gXCat = 8;
+    gXGTgt = std::min(XGalMax(), std::max(0.f, (at / 4) * XCELL - XGH / 2 + XCELL / 2));
+    SaveIni(); ShowToast(L"SAVED", x.name, -1.f); Kick();
+}
+static void XDelMine() {
+    if (gXSelMine < 0 || gXSelMine >= (int)gXMine.size()) { ShowToast(L"CROSSHAIR", L"Pick one of yours", -1.f); return; }
+    std::wstring n = gXMine[gXSelMine].name;
+    gXMine.erase(gXMine.begin() + gXSelMine); gXSelMine = -1;
+    SaveIni(); ShowToast(L"DELETED", n, -1.f); Kick();
+}
+static bool XImportText(const std::wstring& t) {
+    Xh x;
+    if (!XhDecode(t, x)) return false;
+    gX = x; gXDirty = true; gXPop = 1.f;
+    XSaveMine();
+    ShowToast(L"IMPORTED", x.name, -1.f);
+    return true;
+}
+static void XCopyCode() { SetClip(XhCode(gX)); ShowToast(L"CROSSHAIR", L"Code copied", -1.f); }
+static void XPasteCode() { if (!XImportText(GetClip())) ShowToast(L"NO CODE", L"Copy a VXH- code first", -1.f); }
+static unsigned XElCol() { return (unsigned)gX.v[XCE[std::max(0, std::min(6, gXColEl))]]; }
+static void XSetElCol(unsigned rgb) {
+    int key = XCE[std::max(0, std::min(6, gXColEl))];
+    gX.v[key] = (int)((rgb & 0xFFFFFFu) | ((unsigned)gX.v[key] & 0xFF000000u));
+    gXDirty = true; SaveIni(); Kick();
+}
 
 // ---- update checker (asks GitHub for the latest release tag only)
 struct UpdRes { int state; bool manual; std::wstring tag; };
@@ -1644,11 +2050,11 @@ static void BuildUI() {
     TG(PG_GLOBAL, W - 300, 15, 134, L"EFFECTS", false, []() { return gEnabled ? 1 : 0; }, [](int v) { gEnabled = v != 0; });
     BT(PG_GLOBAL, W - 660, 18, 140, 28, L"", OpenUpdatePage, 1);
     IT.back().dyn = []() { return L"UPDATE  " + gUpdTag; }; IT.back().shown = []() { return gUpdState == 2; };
-    const wchar_t* nav[NPAGES] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES", L"ZOOM", L"RESOLUTION" };
+    const wchar_t* nav[NPAGES] = { L"SCREENS", L"DISPLAY", L"COLOR", L"LOOKS", L"PROFILES", L"ZOOM", L"RESOLUTION", L"CROSSHAIR" };
     for (int i = 0; i < NPAGES; i++) {
         Item it = MK(T_NAV, PG_GLOBAL, 0, NAVY + i * NAVS, SBW, NAVS - 2); it.text = nav[i]; it.arg = i; it.click = [i]() { GoPage(i); }; IT.push_back(it);
     }
-    SLA(PG_GLOBAL, 22, 414, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
+    SLA(PG_GLOBAL, 22, 420, SBW - 44, L"Intensity", 0, 100, 0, 200, 100, false, []() { return gIntensity; }, [](int v) { gIntensity = v; }, [](int v) { return F(L"%d%%", v); });
     LB(PG_GLOBAL, 22, H - PRV - 122, 160, 16, L"ACTIVE PROFILE", 2);
     BT(PG_GLOBAL, 22, H - PRV - 98, 30, 28, L"<", []() { SelectProfile(cur - 1); });
     LB(PG_GLOBAL, 56, H - PRV - 98, SBW - 112, 28, L"", 1, []() { return P[cur].name; });
@@ -1815,6 +2221,142 @@ static void BuildUI() {
         TG(6, x0, 562, 156, L"Stretch to fill", false, []() { return gResStretch ? 1 : 0; }, [](int v) { gResStretch = v != 0; SaveIni(); });
         TG(6, x0 + 176, 562, 162, L"All driver modes", false, []() { return gResRaw ? 1 : 0; }, [](int v) { gResRaw = v != 0; SaveIni(); gRebuild = true; });
     }
+    // ---------- page 7: crosshair
+    {
+        const float lx = cx, rx2 = cx + 434;
+        CD(7, lx, 150, 420, 462, L"LIBRARY");
+        for (int k = 0; k < 9; k++) {
+            int row = k < 5 ? 0 : 1, col = k < 5 ? k : k - 5;
+            float bw = (420 - 36 - 16) / 5.f;
+            BT(7, lx + 18 + col * (bw + 4), 184 + row * 28, bw, 24, XCAT[k], [k]() { gXCat = k; gXGPos = gXGTgt = 0.f; Kick(); }, 2);
+            IT.back().get = [k]() { return gXCat == k ? 1 : 0; };
+            if (k == 8) IT.back().dyn = []() { return L"MINE \u00B7 " + std::to_wstring(gXMine.size()); };
+        }
+        { Item it = MK(T_XGAL, 7, lx + 14, 244, XGW, XGH); IT.push_back(it); }
+
+        CD(7, rx2, 150, 420, 210, L"LIVE PREVIEW");
+        TG(7, rx2 + 18, 288, 140, L"On screen", false, []() { return gXOn ? 1 : 0; },
+           [](int v) { gXOn = v != 0; gXDirty = true; SetTimerZoom(); SaveIni(); ShowToast(L"CROSSHAIR", gXOn ? L"ON" : L"OFF", -1.f); });
+        BT(7, rx2 + 162, 288, 66, 30, L"", []() { gXBg = (gXBg + 1) % 6; SaveIni(); Kick(); }, 2);
+        IT.back().dyn = []() { static const wchar_t* n[6] = { L"DARK", L"LIGHT", L"SKY", L"FOREST", L"DESERT", L"GRID" }; return std::wstring(n[gXBg % 6]); };
+        BT(7, rx2 + 232, 288, 52, 30, L"", []() { gXZoom = gXZoom == 1 ? 2 : (gXZoom == 2 ? 4 : 1); SaveIni(); Kick(); }, 2);
+        IT.back().dyn = []() { return std::to_wstring(gXZoom) + L"X"; };
+        BT(7, rx2 + 288, 288, 114, 30, L"COPY CODE", XCopyCode, 1);
+        { Item it = MK(T_FIELD, 7, rx2 + 18, 324, 150, 28); it.arg = 5; IT.push_back(it); }
+        BT(7, rx2 + 172, 324, 74, 28, L"SAVE", XSaveMine);
+        BT(7, rx2 + 250, 324, 74, 28, L"DELETE", XDelMine);
+        IT.back().active = []() { return gXSelMine >= 0 && gXSelMine < (int)gXMine.size(); };
+        BT(7, rx2 + 328, 324, 74, 28, L"PASTE", XPasteCode);
+
+        CD(7, rx2, 374, 420, 238, L"EDIT");
+        static const wchar_t* tabs[8] = { L"LINES", L"OUTER", L"DOT", L"RING", L"SHAPE", L"COLOR", L"STYLE", L"PLACE" };
+        float tw = (384 - 28) / 8.f;
+        for (int k = 0; k < 8; k++) {
+            BT(7, rx2 + 18 + k * (tw + 4), 404, tw, 24, tabs[k], [k]() { gXTab = k; SaveIni(); Kick(); }, 2);
+            IT.back().get = [k]() { return gXTab == k ? 1 : 0; };
+        }
+        const float c1 = rx2 + 18, c2 = rx2 + 216;
+        auto onTab = [&](int tab) { IT.back().shown = [tab]() { return gXTab == tab; }; };
+        auto XS = [&](int tab, float x, float y, const wchar_t* lab, int key, const wchar_t* unit) {
+            std::wstring u = unit;
+            SL(7, x, y, 186, lab, XFL[key].mn, XFL[key].mx, XFL[key].def, false, [key]() { return gX.v[key]; },
+               [key](int v) { gX.v[key] = v; gXDirty = true; SaveIni(); }, [u](int v) { return std::to_wstring(v) + u; });
+            onTab(tab);
+        };
+        auto XT = [&](int tab, float x, float y, const wchar_t* lab, int key) {
+            TG(7, x, y, 186, lab, false, [key]() { return gX.v[key] ? 1 : 0; }, [key](int v) { gX.v[key] = v ? 1 : 0; gXDirty = true; SaveIni(); });
+            onTab(tab);
+        };
+        auto XB = [&](int tab, float x, float y, float w, std::function<void()> click, std::function<std::wstring()> dyn) {
+            BT(7, x, y, w, 30, L"", click); IT.back().dyn = dyn; onTab(tab);
+        };
+        // lines
+        XT(0, c1, 436, L"Lines", XK_LN); XT(0, c2, 436, L"Round ends", XK_LNCAP);
+        XS(0, c1, 474, L"Length", XK_LNLEN, L" px"); XS(0, c2, 474, L"Thickness", XK_LNTHK, L" px");
+        XS(0, c1, 522, L"Gap", XK_LNGAP, L" px"); XS(0, c2, 522, L"Rotation", XK_LNROT, L"\u00B0");
+        {
+            static const wchar_t* arm[4] = { L"TOP", L"RIGHT", L"BOTTOM", L"LEFT" };
+            float aw = (384 - 12) / 4.f;
+            for (int a = 0; a < 4; a++) {
+                BT(7, c1 + a * (aw + 4), 574, aw, 26, arm[a], [a]() { gX.v[XK_LNARMS] ^= (1 << a); gXDirty = true; SaveIni(); Kick(); }, 2);
+                IT.back().get = [a]() { return (gX.v[XK_LNARMS] >> a) & 1; }; onTab(0);
+            }
+        }
+        // outer lines
+        XT(1, c1, 436, L"Outer lines", XK_OL);
+        LB(7, c2, 436, 186, 30, L"A second set further out", 2); onTab(1);
+        XS(1, c1, 474, L"Length", XK_OLLEN, L" px"); XS(1, c2, 474, L"Thickness", XK_OLTHK, L" px");
+        XS(1, c1, 522, L"Gap", XK_OLGAP, L" px");
+        LB(7, c2, 526, 186, 40, L"Follows the arms and rotation set on Lines.", 2); onTab(1);
+        // dot
+        XT(2, c1, 436, L"Center dot", XK_DT);
+        XB(2, c2, 436, 186, []() { gX.v[XK_DTSH] = (gX.v[XK_DTSH] + 1) % 3; gXDirty = true; SaveIni(); Kick(); },
+           []() { return std::wstring(L"SHAPE: ") + XDOT[gX.v[XK_DTSH] % 3]; });
+        XS(2, c1, 474, L"Size", XK_DTSZ, L" px");
+        // ring
+        XT(3, c1, 436, L"Ring", XK_RG);
+        XS(3, c1, 474, L"Radius", XK_RGRAD, L" px"); XS(3, c2, 474, L"Thickness", XK_RGTHK, L" px");
+        SL(7, c1, 522, 186, L"Segments", 0, 12, 0, false, []() { return gX.v[XK_RGSEG]; }, [](int v) { gX.v[XK_RGSEG] = v; gXDirty = true; SaveIni(); },
+           [](int v) { return v < 2 ? std::wstring(L"Full") : std::to_wstring(v); }); onTab(3);
+        XS(3, c2, 522, L"Segment gap", XK_RGGAP, L"\u00B0");
+        // shape
+        XB(4, c1, 436, 384, []() { gX.v[XK_SH] = (gX.v[XK_SH] + 1) % 8; gXDirty = true; SaveIni(); Kick(); },
+           []() { return std::wstring(L"SHAPE:  ") + XSHAPE[gX.v[XK_SH] % 8] + L"   \u203A"; });
+        XS(4, c1, 474, L"Size", XK_SHSZ, L" px"); XS(4, c2, 474, L"Thickness", XK_SHTHK, L" px");
+        LB(7, c1, 526, 384, 40, L"Click the shape button to cycle chevron, triangle, square, diamond, brackets, corners and circle.", 2); onTab(4);
+        // color
+        {
+            static const wchar_t* el[7] = { L"LINES", L"OUTER", L"DOT", L"RING", L"SHAPE", L"EDGE", L"GLOW" };
+            float ew = (384 - 24) / 7.f;
+            for (int k = 0; k < 7; k++) {
+                BT(7, c1 + k * (ew + 4), 436, ew, 24, el[k], [k]() { gXColEl = k; Kick(); }, 2);
+                IT.back().get = [k]() { return gXColEl == k ? 1 : 0; }; onTab(5);
+            }
+            for (int k = 0; k < 12; k++) {
+                Item it = MK(T_XSW, 7, c1 + k * 28.f, 468, 26, 26); it.arg = k;
+                it.click = [k]() { XSetElCol((unsigned)XPAL[k]); };
+                IT.push_back(it); onTab(5);
+            }
+            BT(7, c1 + 340, 469, 44, 24, L"ALL", []() {
+                unsigned c = XElCol();
+                for (int key : { XK_LNCOL, XK_OLCOL, XK_DTCOL, XK_RGCOL, XK_SHCOL, XK_GLOWCOL }) gX.v[key] = (int)c;
+                gXDirty = true; SaveIni(); ShowToast(L"COLOR", L"Applied to all parts", -1.f); Kick(); }, 2);
+            onTab(5);
+            SL(7, c1, 502, 186, L"Hue", 0, 359, 120, false, []() {
+                float h, sat, val; RgbToHsv(XElCol(), h, sat, val);
+                return (int)lroundf(sat < 0.02f || val < 0.02f ? gXHueMem[gXColEl] : h); },
+               [](int v) {
+                float h, sat, val; RgbToHsv(XElCol(), h, sat, val);
+                gXHueMem[gXColEl] = (float)v;
+                if (sat < 0.02f) sat = 1.f;
+                if (val < 0.05f) val = 1.f;
+                XSetElCol(HsvToRgb((float)v, sat, val)); },
+               [](int v) { return std::to_wstring(v) + L"\u00B0"; }); onTab(5);
+            SL(7, c2, 502, 186, L"Saturation", 0, 100, 100, false, []() { float h, sat, val; RgbToHsv(XElCol(), h, sat, val); return (int)lroundf(sat * 100); },
+               [](int v) { float h, sat, val; RgbToHsv(XElCol(), h, sat, val); if (sat < 0.02f || val < 0.02f) h = gXHueMem[gXColEl]; XSetElCol(HsvToRgb(h, v / 100.f, val < 0.02f ? 1.f : val)); },
+               [](int v) { return std::to_wstring(v) + L"%"; }); onTab(5);
+            SL(7, c1, 550, 186, L"Brightness", 0, 100, 100, false, []() { float h, sat, val; RgbToHsv(XElCol(), h, sat, val); return (int)lroundf(val * 100); },
+               [](int v) { float h, sat, val; RgbToHsv(XElCol(), h, sat, val); if (sat < 0.02f || val < 0.02f) h = gXHueMem[gXColEl]; XSetElCol(HsvToRgb(h, sat, v / 100.f)); },
+               [](int v) { return std::to_wstring(v) + L"%"; }); onTab(5);
+            SL(7, c2, 550, 186, L"Opacity", 0, 100, 100, false, []() { return (int)lroundf(((XElCol() >> 24) & 255) / 2.55f); },
+               [](int v) { int key = XCE[gXColEl]; gX.v[key] = (int)(((unsigned)gX.v[key] & 0xFFFFFFu) | ((unsigned)lroundf(v * 2.55f) << 24)); gXDirty = true; SaveIni(); },
+               [](int v) { return std::to_wstring(v) + L"%"; }); onTab(5);
+        }
+        // style
+        XT(6, c1, 436, L"Outline", XK_OT);
+        XB(6, c2, 436, 186, []() { gX.v[XK_ANIM] = (gX.v[XK_ANIM] + 1) % 5; gXDirty = true; SaveIni(); Kick(); },
+           []() { return std::wstring(L"FX: ") + XANIM[gX.v[XK_ANIM] % 5]; });
+        XS(6, c1, 474, L"Outline", XK_OTTHK, L" px"); XS(6, c2, 474, L"Opacity", XK_ALPHA, L"%");
+        XS(6, c1, 522, L"Glow", XK_GLOW, L"%"); XS(6, c2, 522, L"Effect speed", XK_ASPD, L"%");
+        // placement + behaviour
+        TG(7, c1, 436, 186, L"Hide while aiming", false, []() { return gXAds ? 1 : 0; }, [](int v) { gXAds = v != 0; SetTimerZoom(); SaveIni(); }); onTab(7);
+        TG(7, c2, 436, 186, L"Hide from capture", false, []() { return gXRec ? 1 : 0; }, [](int v) { gXRec = v != 0; SaveIni(); }); onTab(7);
+        XS(7, c1, 474, L"Offset X", XK_OFFX, L" px"); XS(7, c2, 474, L"Offset Y", XK_OFFY, L" px");
+        XS(7, c1, 522, L"Scale", XK_SCALE, L"%");
+        TG(7, c2, 530, 186, L"Crisp pixels", false, []() { return gXCrisp ? 1 : 0; }, [](int v) { gXCrisp = v != 0; gXDirty = true; SaveIni(); }); onTab(7);
+        TG(7, c1, 574, 186, L"Center on game", false, []() { return gXGameWin ? 1 : 0; }, [](int v) { gXGameWin = v != 0; SaveIni(); }); onTab(7);
+        TG(7, c2, 574, 186, L"Hide over Vitality", false, []() { return gXHideFocus ? 1 : 0; }, [](int v) { gXHideFocus = v != 0; SaveIni(); }); onTab(7);
+    }
     // ---------- display-mode confirm panel
     BT(PG_RESC, RCX + 30, RCY + RCH - 60, 170, 34, L"CHANGE BACK", ResRevert);
     BT(PG_RESC, RCX + RCW - 30 - 170, RCY + RCH - 60, 170, 34, L"KEEP", ResKeep, 1);
@@ -1851,11 +2393,11 @@ static void BuildUI() {
         BT(PG_SC, SPX + SPW - 30 - 130, SPY + SPH - 52, 130, 30, L"DONE", CloseSettings, 1);
         // keybinds
         for (int i = 0; i < NB; i++) {
-            Item it = MK(T_KEY, PG_S0, SPX + 30 + (i / 5) * 420.f, SPY + 116 + (i % 5) * 42.f, 380, 34); it.arg = i;
+            Item it = MK(T_KEY, PG_S0, SPX + 30 + (i / 6) * 420.f, SPY + 112 + (i % 6) * 38.f, 380, 34); it.arg = i;
             it.click = [i]() { gCap = i; UnregAll(); SetFocus(hWnd); Kick(); };
             IT.push_back(it);
         }
-        LB(PG_S0, SPX + 30, SPY + 336, 780, 20, L"Click a key box, then press the new combo (Ctrl, Alt, Shift or Win plus a key, or an F-key alone). Esc cancels.", 2);
+        LB(PG_S0, SPX + 30, SPY + 348, 780, 20, L"Click a key box, then press the new combo (Ctrl, Alt, Shift or Win plus a key, or an F-key alone). Esc cancels.", 2);
         BT(PG_S0, SPX + 30, SPY + SPH - 52, 160, 30, L"RESET KEYBINDS", []() {
             for (int i = 0; i < NB; i++) { BINDS[i].mod = DEF_MOD[i]; BINDS[i].vk = DEF_VK[i]; }
             gCap = -1; RegAll(); SaveIni(); Kick(); });
@@ -2065,7 +2607,8 @@ static void DrawItem(Item& it, int idx) {
         float mgy = hv > 0.01f && gMY > -100 ? std::max(-0.5f, std::min(0.5f, (gMY - gParOY - (r.y + r.h / 2)) / r.h)) * 3.f * hv : 0.f;
         XF mag(D2D1::Matrix3x2F::Translation(mgx, mgy));
         auto label = [&](const D2D1_COLOR_F& c1, const D2D1_COLOR_F& c2) {
-            if (l2.empty()) TrackedC(bt, r.x, r.y + lift, r.w, r.h, 11, 1, c1, 1.6f);
+            if (it.arg == 2 && l2.empty()) TrackedC(bt, r.x, r.y + lift, r.w, r.h, 9.f, 1, c1, 1.0f);
+            else if (l2.empty()) TrackedC(bt, r.x, r.y + lift, r.w, r.h, 11, 1, c1, 1.6f);
             else { TrackedC(bt, r.x, r.y + lift - 7, r.w, r.h, 11.5f, 1, c1, 1.0f); TrackedC(l2, r.x, r.y + lift + 9, r.w, r.h, 8.5f, 1, c2, 1.4f); }
         };
         if (prim) {
@@ -2247,7 +2790,7 @@ static void DrawItem(Item& it, int idx) {
         StrokeRR(r.x, r.y, r.w, r.h, 8, Mix(60, 235, std::max(f, hv * 0.5f)));
         float tx = r.x + 11;
         if (sref.empty() && !foc) {
-            const wchar_t* ph = it.arg == 0 ? L"Profile name" : it.arg == 1 ? L"Part of the game's window title, e.g. valorant" : it.arg == 2 ? L"Width" : it.arg == 3 ? L"Height" : L"Hz";
+            const wchar_t* ph = it.arg == 0 ? L"Profile name" : it.arg == 1 ? L"Part of the game's window title, e.g. valorant" : it.arg == 2 ? L"Width" : it.arg == 3 ? L"Height" : it.arg == 4 ? L"Hz" : L"Crosshair name";
             Txt(ph, tx, r.y, r.w - 22, r.h, 13, 0, Cc(85, 85, 85));
         }
         IDWriteTextLayout* l = sref.empty() ? nullptr : Lay(sref, 13, 0, 2000, r.h, 0, 2, 0);
@@ -2259,6 +2802,44 @@ static void DrawItem(Item& it, int idx) {
             float a = 0.55f + 0.45f * cosf(gCaretT * 5.5f);
             FillRR(tx + cxp - 0.5f, r.y + 7, 1.6f, r.h - 14, 0.8f, Cc(255, 255, 255, a));
         }
+        break;
+    }
+    case T_XGAL: {
+        std::vector<std::pair<bool, int>> L; XList(L);
+        float cw = r.w / 4.f, mx = gMX - gParOX, my = gMY - gParOY;
+        C->rt->PushAxisAlignedClip(Rc(r.x, r.y, r.w, r.h), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        for (int i = 0; i < (int)L.size(); i++) {
+            float x = r.x + (i % 4) * cw + 4, y = r.y + (i / 4) * XCELL - gXGPos + 4, w = cw - 8, h = XCELL - 8;
+            if (y + h < r.y || y > r.y + r.h) continue;
+            const Xh& xh = L[i].first ? gXMine[L[i].second] : gXPre[L[i].second];
+            bool sel = L[i].first ? gXSelMine == L[i].second : (gXSelMine < 0 && gXSelPre == L[i].second);
+            bool hov = !gXGDrag && mx >= x && mx < x + w && my >= y && my < y + h && my >= r.y && my < r.y + r.h;
+            if (sel) GlowRR(x, y, w, h, 10, 0.55f + 0.3f * gXPop);
+            FillRR(x, y, w, h, 10, Cc(255, 255, 255, sel ? 0.10f : (hov ? 0.07f : 0.03f)));
+            StrokeRR(x, y, w, h, 10, sel ? Cc(255, 255, 255, 0.9f) : Mix(36, 110, hov ? 1.f : 0.f));
+            float kk = std::min(2.4f, 30.f / std::max(4.f, XhExtent(xh)));
+            XhDraw(x + w / 2, y + 40, xh, kk * (hov ? 1.1f : 1.f), false, gTime);
+            Txt(xh.name, x + 4, y + h - 26, w - 8, 18, 10, sel ? 1 : 0, sel ? Cc(255, 255, 255) : Cc(160, 160, 160), 1);
+            if (xh.v[XK_ANIM]) FillRR(x + w - 14, y + 8, 6, 6, 3, Cc(255, 255, 255, 0.5f));
+        }
+        C->rt->PopAxisAlignedClip();
+        float mxs = XGalMax();
+        if (mxs > 1.f) {
+            float th = r.h - 16, f = Clamp01(gXGPos / mxs), bh = std::max(26.f, th * r.h / (r.h + mxs));
+            FillRR(r.x + r.w + 4, r.y + 8, 2, th, 1, Cc(36, 36, 36));
+            FillRR(r.x + r.w + 4, r.y + 8 + f * (th - bh), 2, bh, 1, Cc(255, 255, 255, 0.6f));
+        }
+        if (L.empty()) TxtWrap(gXCat == 8 ? L"Nothing saved yet. Edit a crosshair, give it a name and press Save, or paste a friend's code." : L"No crosshairs here.",
+                               r.x + 30, r.y + r.h / 2 - 24, r.w - 60, 60, 11.5f, Cc(120, 120, 120));
+        break;
+    }
+    case T_XSW: {
+        unsigned pc = (unsigned)XPAL[it.arg % 12], cc = XElCol();
+        bool sel = (pc & 0xFFFFFFu) == (cc & 0xFFFFFFu);
+        float cx2 = r.x + r.w / 2, cy2 = r.y + r.h / 2, rad = 9.f + 1.5f * hv;
+        if (sel) { GlowCircle(cx2, cy2, rad, 0.7f); C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx2, cy2), rad + 3, rad + 3), B(Cc(255, 255, 255, 0.95f)), 1.5f); }
+        C->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx2, cy2), rad, rad), B(XCol((int)(pc | 0xFF000000u), gA)));
+        C->rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx2, cy2), rad, rad), B(Cc(255, 255, 255, 0.25f)), 1.f);
         break;
     }
     case T_WHEEL: {
@@ -2328,7 +2909,7 @@ static void DrawItem(Item& it, int idx) {
     }
 }
 
-static const wchar_t* PG_TITLE[NPAGES] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles", L"Zoom", L"Resolution" };
+static const wchar_t* PG_TITLE[NPAGES] = { L"Screens", L"Display", L"Color", L"Looks", L"Profiles", L"Zoom", L"Resolution", L"Crosshair" };
 static const wchar_t* PG_SUB[NPAGES] = {
     L"Pick which screens change, and set driver-level GPU vibrance for each one.",
     L"Gamma-table tone and channel control per screen. Right-click any slider to type an exact value.",
@@ -2336,7 +2917,8 @@ static const wchar_t* PG_SUB[NPAGES] = {
     L"Hover a look to preview it live on your screen. Click to keep it.",
     L"Per-game setups, share codes, and automatic switching by window title.",
     L"A click-through magnifier lens for distant detail. Off until you turn it on.",
-    L"Scroll the wheels through every resolution and refresh rate your screen has, or add your own. Every change asks first." };
+    L"Scroll the wheels through every resolution and refresh rate your screen has, or add your own. Every change asks first.",
+    L"A crosshair drawn on top of your game. Pick one from the library, change every detail and color, save your own and share codes." };
 
 static void DrawCurveGraph(float x, float y, float w, float h) {
     for (int i = 1; i < 4; i++) FillRR(x + w * i / 4.f, y, 1, h, 0, Cc(255, 255, 255, 0.05f));
@@ -2449,6 +3031,35 @@ static void DrawPageContents(int page) {
                     cd.r.x + 232, cd.r.y + 80, 420, 40, 10.5f, Cc(125, 125, 125));
         }
         if (cd.title == L"HUE MAP") DrawHueMap(cd.r.x + 52, cd.r.y + 42, cd.r.w - 70);
+        if (cd.title == L"LIVE PREVIEW" && cd.page == 7) {
+            float bx = cd.r.x + 18, by = cd.r.y + 34, bw = cd.r.w - 36, bh = 96;
+            C->rt->PushAxisAlignedClip(Rc(bx, by, bw, bh), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            auto bands = [&](std::initializer_list<int> rgb) {        // simple scene: horizontal bands
+                int n = (int)rgb.size() / 3, i = 0; auto it2 = rgb.begin();
+                for (; i < n; i++) { int r0 = *it2++, g0 = *it2++, b0 = *it2++; FillRR(bx, by + bh * i / n, bw, bh / n + 1, 0, Cc(r0, g0, b0)); }
+            };
+            switch (gXBg % 6) {
+            case 0: bands({ 14, 14, 16, 18, 18, 20, 22, 22, 24, 16, 16, 18 }); break;
+            case 1: bands({ 232, 232, 232, 214, 214, 214, 198, 198, 198, 222, 222, 222 }); break;
+            case 2: bands({ 96, 150, 220, 128, 176, 232, 170, 205, 240, 70, 90, 70 }); break;
+            case 3: bands({ 40, 70, 40, 34, 90, 46, 52, 110, 52, 30, 60, 30 }); break;
+            case 4: bands({ 236, 196, 140, 218, 172, 118, 196, 150, 98, 170, 126, 84 }); break;
+            default:
+                FillRR(bx, by, bw, bh, 0, Cc(10, 10, 12));
+                for (float gx = bx; gx < bx + bw; gx += 16) Line(gx, by, gx, by + bh, Cc(255, 255, 255, 0.06f), 1.f);
+                for (float gy = by; gy < by + bh; gy += 16) Line(bx, gy, bx + bw, gy, Cc(255, 255, 255, 0.06f), 1.f);
+            }
+            XhDraw(bx + bw / 2, by + bh / 2, gX, gXZoom * (1.f + 0.08f * gXPop), false, gTime);
+            C->rt->PopAxisAlignedClip();
+            StrokeRR(bx, by, bw, bh, 8, Cc(70, 70, 70));
+            if (gXOn) {
+                float pulse = gAnim ? 0.5f + 0.5f * sinf(gTime * 3.f) : 1.f;
+                FillRR(bx + bw - 92, by + 8, 84, 18, 9, Cc(0, 0, 0, 0.55f));
+                GlowCircle(bx + bw - 80, by + 17, 3.f, 0.5f + 0.5f * pulse); Circle(bx + bw - 80, by + 17, 3.f, Cc(255, 255, 255));
+                Txt(L"ON SCREEN", bx + bw - 72, by + 8, 64, 18, 9, 1, Cc(255, 255, 255));
+            }
+            Txt(gX.name, bx + 10, by + bh - 22, bw - 20, 16, 10, 1, (gXBg == 1 || gXBg == 4) ? Cc(30, 30, 30) : Cc(220, 220, 220));
+        }
         if (cd.title == L"RESOLUTION" && cd.page == 6) {
             Txt(std::to_wstring(gWRes.size()) + L" SIZES", cd.r.x + 18 + TextW(L"RESOLUTION", 10.5f, 1, 2.2f) + 10, cd.r.y + 11, 120, 16, 10, 0, Cc(85, 85, 85));
             Tracked(L"REFRESH", cd.r.x + 330, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
@@ -2708,9 +3319,9 @@ static void RenderMain() {
         float ny = gNavSp.x;
         FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
         float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
-        GlowRR(0, ny + 7 - stretch / 2, 3, 26 + stretch, 1.5f, 0.9f);
-        FillRR(0, ny + 7 - stretch / 2, 3, 26 + stretch, 1.5f, Cc(255, 255, 255));
-        FillRR(22, 402, SBW - 44, 1, 0, Cc(30, 30, 30));
+        GlowRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, 0.9f);
+        FillRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, Cc(255, 255, 255));
+        FillRR(22, 410, SBW - 44, 1, 0, Cc(30, 30, 30));
         for (int i = 0; i < (int)IT.size(); i++)
             if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD && IT[i].r.y >= HDR && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
@@ -2906,6 +3517,16 @@ static void Update(float dt) {
     busy |= Approach(gShowT, (float)gShowTarget, dt, 10.f);
     busy |= gNavSp.Step(NAVY + gPage * NAVS, dt, 280.f, 24.f);
     busy |= Approach(gResT, gResConfirm ? 1.f : 0.f, dt, gResConfirm ? 9.f : 12.f);
+    if (gPage == 7 && !gCompact) {
+        if (gAnim) busy = true;                                   // animated thumbnails and preview
+        float mxs = XGalMax();
+        if (!gXGDrag) {
+            gXGTgt = std::max(0.f, std::min(mxs, gXGTgt));
+            float d = gXGTgt - gXGPos;
+            if (fabsf(d) > 0.3f && gAnim) { gXGPos += d * (1.f - expf(-13.f * dt)); busy = true; } else gXGPos = gXGTgt;
+        }
+        busy |= Approach(gXPop, 0.f, dt, 5.f);
+    }
     if (gPage == 6 && !gCompact) {
         for (int k = 0; k < 2; k++) {
             Wheel& wh = gWh[k];
@@ -3327,7 +3948,7 @@ static const GUID kClsidSharpen = { 0xc9b887cb, 0xc5ff, 0x4dc5, { 0x97, 0x79, 0x
 static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
 static Layer LZ; static bool gZShown = false;
 static ID2D1Bitmap* gZBmp = nullptr; static ID2D1BitmapBrush* gZBrush = nullptr; static void* gZBmpRT = nullptr; static int gZBmpW = 0, gZBmpH = 0;
-static void SetTimerZoom() { if (gZoomOn) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
+static void SetTimerZoom() { if (gZoomOn || (gXOn && gXAds)) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
 static void ZCapFree() {
     ZFxFree();
     ReleaseCtx(gZCtx);
@@ -3676,6 +4297,53 @@ static bool ZoomUpdate(float dt) {
     if (!gZShown) { SetWindowPos(LZ.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW); gZShown = true; }
     return true;                                               // update every frame while the lens is up
 }
+// ---- crosshair overlay: a tiny click-through window centred on the game's screen
+static Layer LXH; static bool gXShown = false; static POINT gXPos = { -99999, -99999 }; static int gXHalf = 0; static DWORD gXTop = 0;
+static HMONITOR gXMon = nullptr;
+static void XhHide() { if (LXH.h && IsWindowVisible(LXH.h)) ShowWindow(LXH.h, SW_HIDE); gXShown = false; }
+static bool XhairUpdate() {
+    HWND fg = GetForegroundWindow();
+    bool want = gXOn && !(gXAds && (GetAsyncKeyState(VK_RBUTTON) & 0x8000)) && !(gXHideFocus && fg == hWnd);
+    if (!want) { XhHide(); return false; }
+    if (!LXH.h) {
+        LXH.h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            L"VitalityLayer", L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, gInst, nullptr);
+        if (!LXH.h) return false;
+        gXDirty = true; gXHalf = 0;
+    }
+    static int aff = -1;
+    int wantAff = gXRec ? 0x11 : 0;
+    if (aff != wantAff) { SetWindowDisplayAffinity(LXH.h, (DWORD)wantAff); aff = wantAff; }
+    float k = gX.v[XK_SCALE] / 100.f;
+    int half = (int)ceilf(XhExtent(gX) * k * (gX.v[XK_ANIM] == 4 ? 1.15f : 1.f)) + 3;
+    if (half != gXHalf || !LXH.dcrt) { gXHalf = half; LXH.lw = LXH.lh = (float)(2 * half + 1); LXH.Ensure(1.f); gXDirty = true; }
+    bool ours = fg == hWnd || fg == LXH.h || fg == LZ.h || !fg;
+    if (!ours) gXMon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+    if (!gXMon) { POINT o = { 0, 0 }; gXMon = MonitorFromPoint(o, MONITOR_DEFAULTTOPRIMARY); }
+    MONITORINFO mi; mi.cbSize = sizeof mi; GetMonitorInfoW(gXMon, &mi);
+    POINT c = { (mi.rcMonitor.left + mi.rcMonitor.right) / 2, (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2 };
+    if (gXGameWin && !ours) {
+        RECT cr2; POINT tl = { 0, 0 };
+        if (GetClientRect(fg, &cr2) && cr2.right > 100 && cr2.bottom > 100 && ClientToScreen(fg, &tl)) c = { tl.x + cr2.right / 2, tl.y + cr2.bottom / 2 };
+    }
+    c.x += gX.v[XK_OFFX]; c.y += gX.v[XK_OFFY];
+    POINT pos = { c.x - half, c.y - half };
+    bool anim = gX.v[XK_ANIM] != 0 && gAnim;
+    if (gXDirty || anim) {
+        if (!LXH.Begin()) return false;
+        XhDraw(half + 0.5f, half + 0.5f, gX, k, gXCrisp, gTime);
+        if (LXH.dcrt->EndDraw() == D2DERR_RECREATE_TARGET) { LXH.Free(); LXH.s = 0; gXHalf = 0; return true; }
+        LXH.Present(&pos, 1.f); gXPos = pos; gXDirty = false;
+    } else if (pos.x != gXPos.x || pos.y != gXPos.y) { LXH.Present(&pos, 1.f); gXPos = pos; }
+    if (!gXShown) {
+        SetWindowPos(LXH.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        gXShown = true; gXTop = GetTickCount();
+    } else if (GetTickCount() - gXTop > 1000) {                  // stay above borderless games that grab topmost
+        SetWindowPos(LXH.h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        gXTop = GetTickCount();
+    }
+    return anim;
+}
 static void Identify() {
     if (LI.size() != MON.size()) {
         for (auto& l : LI) { l.Free(); if (l.h) DestroyWindow(l.h); }
@@ -3988,6 +4656,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int i = HitTest(x, y);
         if (i < 0) return 0;
         Item& it = IT[i]; gDown = i;
+        if (it.t == T_XGAL) {
+            gXGDrag = true; gXGy0 = y; gXGp0 = gXGPos; gXGMoved = 0.f; gXGVel = 0.f; QueryPerformanceCounter(&gXGT);
+            gXGItem = i; SetCapture(h); Kick(); return 0;
+        }
         if (it.t == T_WHEEL) {
             Wheel& wh = gWh[it.arg];
             wh.drag = true; wh.y0 = y; wh.p0 = wh.pos; wh.moved = 0.f; wh.vel = 0.f; QueryPerformanceCounter(&wh.lastT);
@@ -4024,6 +4696,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gNumIdx >= 0) NumApply(true);
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
         int i = HitTest(pt.x / gS, pt.y / gS);
+        if (i >= 0 && IT[i].t == T_XGAL) {
+            gXGTgt = std::max(0.f, std::min(XGalMax(), gXGTgt - GET_WHEEL_DELTA_WPARAM(w) / 120.f * 84.f));
+            Kick(); return 0;
+        }
         if (i >= 0 && IT[i].t == T_WHEEL) {
             static int acc = 0;
             acc += GET_WHEEL_DELTA_WPARAM(w);
@@ -4043,6 +4719,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
         gMX = x; gMY = y;
         if (gDrag >= 0) { SliderFromX(IT[gDrag], x); return 0; }
+        if (gXGDrag) {
+            LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
+            float dts = std::max(0.001f, (float)((double)(now.QuadPart - gXGT.QuadPart) / (double)fq.QuadPart));
+            float np = gXGp0 - (y - gXGy0), mxs = XGalMax();
+            if (np < 0.f) np *= 0.35f; else if (np > mxs) np = mxs + (np - mxs) * 0.35f;
+            gXGVel = gXGVel * 0.55f + ((np - gXGPos) / dts) * 0.45f;
+            gXGPos = gXGTgt = np; gXGMoved = std::max(gXGMoved, fabsf(y - gXGy0)); gXGT = now;
+            Kick(); return 0;
+        }
         if (gWDrag >= 0 && gWDrag < (int)IT.size()) {
             int k = IT[gWDrag].arg; Wheel& wh = gWh[k]; int n = WheelCount(k);
             LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
@@ -4060,6 +4745,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_MOUSELEAVE: gHot = -1; gMX = gMY = -999.f; Kick(); return 0;
     case WM_LBUTTONUP:
+        if (gXGDrag) {
+            gXGDrag = false; ReleaseCapture(); gDown = -1;
+            float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
+            if (gXGMoved < 5.f && gXGItem >= 0 && gXGItem < (int)IT.size()) {         // a tap picks the crosshair under the cursor
+                const Item& g = IT[gXGItem];
+                float lx2 = x - gParOX - g.r.x, ly2 = y - gParOY - g.r.y;
+                if (lx2 >= 0 && ly2 >= 0 && lx2 < g.r.w && ly2 < g.r.h) {
+                    int col = (int)(lx2 / (g.r.w / 4.f)), row = (int)((ly2 + gXGPos) / XCELL), idx = row * 4 + col;
+                    std::vector<std::pair<bool, int>> L; XList(L);
+                    if (idx >= 0 && idx < (int)L.size()) XLoad(L[idx].first, L[idx].second);
+                }
+            } else gXGTgt = std::max(0.f, std::min(XGalMax(), gXGPos + gXGVel * 0.3f));
+            Kick(); return 0;
+        }
         if (gWDrag >= 0) { WheelRelease((short)HIWORD(l) / gS); ReleaseCapture(); gDown = -1; return 0; }
         if (gDrag >= 0 || gCompareHold) ReleaseCapture();
         gDrag = -1; gCompareHold = false; gDown = -1; Kick(); return 0;
@@ -4068,6 +4767,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             gDrag = -1; gCompareHold = false;
             if (gWDrag >= 0 && gWDrag < (int)IT.size()) { Wheel& wh = gWh[IT[gWDrag].arg]; wh.drag = false; wh.tgt = WClamp(IT[gWDrag].arg, roundf(wh.pos)); }
             gWDrag = -1;
+            gXGDrag = false;
         }
         return 0;
     case WM_SETCURSOR:
@@ -4115,7 +4815,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             gCaret = std::max(0, std::min(gCaret, (int)fs.size())); gCaretT = 0.f;
             if (vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_TAB) {
                 if (vk == VK_TAB && (gFocus == 0 || gFocus == 2 || gFocus == 3)) { gFocus++; gCaret = (int)FieldStr(gFocus)->size(); gSelAll = false; }
-                else if (vk == VK_RETURN && gFocus >= 2) { gFocus = -1; CustomAdd(); }
+                else if (vk == VK_RETURN && gFocus >= 2 && gFocus <= 4) { gFocus = -1; CustomAdd(); }
                 else Unfocus();
                 Kick(); return 0;
             }
@@ -4128,9 +4828,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (ctrl && vk == 'C') { SetClip(fs); return 0; }
             if (ctrl && vk == 'V') {
                 std::wstring c = GetClip(); std::wstring t;
-                for (wchar_t ch : c) if (ch >= 32 && ch != 127 && (gFocus < 2 || iswdigit(ch))) t += ch;
+                bool digits = gFocus >= 2 && gFocus <= 4;
+                for (wchar_t ch : c) if (ch >= 32 && ch != 127 && (!digits || iswdigit(ch))) t += ch;
                 if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; }
-                size_t cap = gFocus >= 2 ? 5 : 48;
+                size_t cap = digits ? 5 : (gFocus == 5 ? 32 : 48);
                 t = t.substr(0, cap - std::min(cap, fs.size()));
                 fs.insert((size_t)gCaret, t); gCaret += (int)t.size(); SaveIni(); Kick(); return 0;
             }
@@ -4143,7 +4844,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (vk == VK_ESCAPE && gSettings) { CloseSettings(); return 0; }
         if (ctrl && vk == 'Z' && !gShare && !gWiz) { DoUndoRedo(false); return 0; }
         if (ctrl && (vk == 'Y' || (vk == 'Z' && (GetKeyState(VK_SHIFT) & 0x8000)))) { DoUndoRedo(true); return 0; }
-        if (ctrl && vk >= '1' && vk <= '7' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
+        if (ctrl && vk >= '1' && vk <= '8' && !gSettings && !gCompact && !gWiz) { GoPage((int)(vk - '1')); return 0; }
         break;
     }
     case WM_CHAR: case WM_SYSCHAR:
@@ -4166,7 +4867,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (ch == 8) { if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; } else if (gCaret > 0) { fs.erase((size_t)gCaret - 1, 1); gCaret--; } }
             else if (ch >= 32 && ch != 127) {
                 if (gSelAll) { fs.clear(); gCaret = 0; gSelAll = false; }
-                if (gFocus < 2 ? fs.size() < 48 : (iswdigit(ch) && fs.size() < 5)) { fs.insert(fs.begin() + gCaret, ch); gCaret++; }
+                bool digits = gFocus >= 2 && gFocus <= 4;
+                if (digits ? (iswdigit(ch) && fs.size() < 5) : fs.size() < (gFocus == 5 ? 32u : 48u)) { fs.insert(fs.begin() + gCaret, ch); gCaret++; }
             }
             SaveIni(); Kick();
             return 0;
@@ -4199,6 +4901,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case 9007: gStartup = !gStartup; SetStartup(gStartup); break;
         case 9008: StartUpdateCheck(true); break;
         case 9009: OpenUpdatePage(); break;
+        case 9010: gXOn = !gXOn; gXDirty = true; SetTimerZoom(); SaveIni(); ShowToast(L"CROSSHAIR", gXOn ? L"ON" : L"OFF", -1.f); break;
         default:
             if (LOWORD(w) >= 9100 && LOWORD(w) < 9140 && LOWORD(w) - 9100 < (int)P.size()) {
                 SelectProfile(LOWORD(w) - 9100); ShowToast(L"PROFILE", P[cur].name, -1.f);
@@ -4223,6 +4926,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case 7: case 8: SelectProfile(w == 7 ? cur + 1 : cur - 1); ShowToast(L"PROFILE", P[cur].name, -1.f); break;
         case 9: ToggleCompact(); break;
         case 10: gCompare = !gCompare; Kick(); ShowToast(L"COMPARE", gCompare ? L"ORIGINAL" : L"FILTERED", -1.f); break;
+        case 11: gXOn = !gXOn; gXDirty = true; SetTimerZoom(); SaveIni(); Kick(); ShowToast(L"CROSSHAIR", gXOn ? L"ON" : L"OFF", -1.f); break;
         }
         return 0;
     case WM_TIMER: {
@@ -4295,6 +4999,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(mn, MF_POPUP, (UINT_PTR)pm, L"Profile");
             AppendMenuW(mn, MF_STRING | (gCompare ? MF_CHECKED : 0), 9006, L"Compare (show original)");
             AppendMenuW(mn, MF_STRING | (gWantCompact ? MF_CHECKED : 0), 9004, L"Compact mode");
+            AppendMenuW(mn, MF_STRING | (gXOn ? MF_CHECKED : 0), 9010, L"Crosshair");
             AppendMenuW(mn, MF_STRING, 9005, L"Identify screens");
             AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(mn, MF_STRING | (gStartup ? MF_CHECKED : 0), 9007, L"Start with Windows");
@@ -4473,6 +5178,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         if (vis) Update(dt);
         bool fbusy = UpdateFloat(dt);
         bool zbusy = ZoomUpdate(dt);
+        bool xbusy = XhairUpdate();
         bool ambient = vis && gAmbient && gAnim && GetForegroundWindow() == win;
         bool rendered = false;
         if (vis && (gDirty || gBusy || ambient || liveBusy)) {
@@ -4487,7 +5193,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         }
         wantFrame = vis && (gDirty || gBusy || ambient || liveBusy);
         if (!rendered) {
-            if (liveBusy || fbusy || zbusy) { if (dwmFlush) dwmFlush(); else Sleep(8); }
+            if (liveBusy || fbusy || zbusy || xbusy) { if (dwmFlush) dwmFlush(); else Sleep(8); }
             else { WaitMessage(); QueryPerformanceCounter(&last); wantFrame = true; }
         }
     }
