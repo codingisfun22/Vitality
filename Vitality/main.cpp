@@ -886,7 +886,7 @@ static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; sta
 static bool gResStretch = false, gResRaw = false;
 static bool gComp = false, gCompActive = false, gGlass = false, gGlassEdge = true;
 static int gGlassAmt = 60, gGlassBlur = 2, gGlassFrost = 25, gGlassGrain = 20, gGlassPanel = 45, gGlassTint = (int)0x40202030u;   // blur: 0 off, 2 acrylic, 3 liquid
-static bool gLensOn = true, gLensDown = false; static int gLensSize = 40, gLensStrength = 60;
+static bool gLensOn = true, gLensDown = false; static int gLensSize = 120, gLensBlur = 100, gLensRefr = 100;
 static int gBgSel = 1; static std::wstring gBgFile, gBgSelName; static bool gBgNeedLoad;
 static int gBgCat = 0, gBgHover = -1; static float gBgScr = 0.f, gBgScrT = 0.f;
 static std::wstring BgName(int id); static int BgFind(const std::wstring& n); static int NBg();
@@ -938,7 +938,7 @@ static void WriteIniNow() {
         for (int k = 0; k < NCAL; k++) WI(L"Cal", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gCal[i][k]);
     for (int i = 0; i < (int)MON.size() && i < MAXMON; i++)
         for (int k = 0; k < NTU; k++) WI(L"Tune", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), gTune[i][k]);
-    WI(L"App", L"TuneOn", gTuneOn); WI(L"App", L"Lens", gLensOn); WI(L"App", L"LensSize", gLensSize); WI(L"App", L"LensStrength", gLensStrength);
+    WI(L"App", L"TuneOn", gTuneOn); WI(L"App", L"Lens", gLensOn); WI(L"App", L"LensSize", gLensSize); WI(L"App", L"LensBlur", gLensBlur); WI(L"App", L"LensRefr", gLensRefr);
     for (size_t i = 0; i < P.size(); i++) {
         std::wstring sec = L"Prof" + std::to_wstring(i);
         WS(sec.c_str(), L"Name", P[i].name);
@@ -1050,7 +1050,7 @@ static void LoadIni() {
         for (int k = 0; k < NTU; k++)
             gTune[i][k] = std::max(TUMIN[k], std::min(TUMAX[k], RI(L"Tune", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), TUDEF[k])));
     gTuneOn = RI(L"App", L"TuneOn", 1) != 0;
-    gLensOn = RI(L"App", L"Lens", 1) != 0; gLensSize = std::max(22, std::min(80, RI(L"App", L"LensSize", 40))); gLensStrength = std::max(0, std::min(100, RI(L"App", L"LensStrength", 60)));
+    gLensOn = RI(L"App", L"Lens", 1) != 0; gLensSize = std::max(50, std::min(320, RI(L"App", L"LensSize2", RI(L"App", L"LensSize", 120) < 50 ? 120 : RI(L"App", L"LensSize", 120)))); gLensBlur = std::max(0, std::min(250, RI(L"App", L"LensBlur", 100))); gLensRefr = std::max(0, std::min(300, RI(L"App", L"LensRefr", 100)));
     for (int i = 0; i < NB; i++) {
         BINDS[i].mod = (UINT)RI(L"Keys", K(L"M", i).c_str(), (int)DEF_MOD[i]);
         BINDS[i].vk  = (UINT)RI(L"Keys", K(L"V", i).c_str(), (int)DEF_VK[i]);
@@ -3370,10 +3370,11 @@ static void BuildUI() {
         TG(PG_S3, rx, SPY + 146, cw, L"Restore screens if Vitality crashes", false, []() { return gGuardOn ? 1 : 0; },
            [](int v) { gGuardOn = v != 0; if (gGuardOn) GuardArm(); else GuardDisarm(); SaveIni(); });
         LB(PG_S3, rx, SPY + 188, cw, 120, L"Closing Vitality always puts gamma, GPU vibrance and the color layer back to normal, and so does signing out or shutting down. With this on, a tiny watchdog also restores them if Vitality crashes or is ended from Task Manager.", 2);
-        TG(PG_S2, rx, SPY + 222, cw, L"Cursor lens\nA drop of glass that follows your mouse", false, []() { return gLensOn ? 1 : 0; }, [](int v) { gLensOn = v != 0; SaveIni(); Kick(); });
+        TG(PG_S2, rx, SPY + 222, cw, L"Cursor lens\nLiquid glass that follows your mouse", false, []() { return gLensOn ? 1 : 0; }, [](int v) { gLensOn = v != 0; SaveIni(); Kick(); });
         IT.back().r.h = 40;
-        SL(PG_S2, rx, SPY + 270, cw, L"Lens size", 22, 80, 40, false, []() { return gLensSize; }, [](int v) { gLensSize = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d", v); }, []() { return gLensOn; });
-        SL(PG_S2, rx, SPY + 318, cw, L"Lens strength", 0, 100, 60, false, []() { return gLensStrength; }, [](int v) { gLensStrength = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); }, []() { return gLensOn; });
+        SL(PG_S2, rx, SPY + 268, cw, L"Lens size", 50, 320, 120, false, []() { return gLensSize; }, [](int v) { gLensSize = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d", v); }, []() { return gLensOn; });
+        SL(PG_S2, rx, SPY + 312, cw, L"Lens blur", 0, 250, 100, false, []() { return gLensBlur; }, [](int v) { gLensBlur = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Clear") : F(L"%d%%", v); }, []() { return gLensOn; });
+        SL(PG_S2, rx, SPY + 356, cw, L"Lens refraction", 0, 300, 100, false, []() { return gLensRefr; }, [](int v) { gLensRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gLensOn; });
         // glass tab
         TG(PG_S4, lx, SPY + 114, cw, L"Glass mode\nSee-through window, solid controls", false, []() { return gGlass ? 1 : 0; },
            [](int v) { gGlass = v != 0; ApplyBackdrop(); SaveIni(); Kick(); if (gGlass && !gCompActive) ShowToast(L"GLASS", L"Needs Windows 8 or newer", -1.f); });
@@ -4849,8 +4850,9 @@ static std::wstring ItemTip(const Item& it) {
             { L"REMOVE", L"Stop using your own picture or video." },
             // settings
             { L"Animations", L"All the motion in Vitality's window. Off is calmer and lighter." },
-            { L"Cursor lens", L"A drop of glass rides with your mouse inside Vitality and bends what's under it. It stretches when you move fast and squishes when you click." },
-            { L"Lens size", L"How big the glass drop is." }, { L"Lens strength", L"How much the glass magnifies and bends at its edge." },
+            { L"Cursor lens", L"A squircle of liquid glass rides with your mouse inside Vitality: frosted in the middle, bent hard at the rim." },
+            { L"Lens size", L"How big the glass is." }, { L"Lens blur", L"How frosted the glass is. 0 is perfectly clear." },
+            { L"Lens refraction", L"How hard the rim bends what's under it." },
             { L"Ambient motion (orbs, particles)", L"Slow floating lights in the background." }, { L"Cursor spotlight", L"Cards light up softly where your mouse is." },
             { L"Parallax depth", L"Cards shift slightly with your mouse for a 3D feel." }, { L"Glow intensity", L"How strong the glows around buttons and sliders are." },
             { L"Transition speed", L"How fast screen colors fade when you switch profiles." },
@@ -7309,42 +7311,23 @@ static void BgGalDraw(const Item& it) {
     }
 }
 // ================================================================== cursor lens
-// A drop of glass that rides with the mouse inside Vitality: magnifies in the middle, pulls the edges in
-// like a real lens, with a light rim, glints and a hint of rainbow. It stretches when you fling the mouse,
-// squishes when you click and swells over things you can click. Only Vitality's own window, never the desktop.
-static ID2D1Bitmap1* gLensScene = nullptr; static ID2D1BitmapBrush1* gLensBr = nullptr; static ID2D1RadialGradientBrush* gLensFres = nullptr;
-static void* gLensOwner = nullptr;
-static float gLensA = 0.f, gLensAV = 0.f, gLensSt = 1.f, gLensStV = 0.f, gLensPr = 1.f, gLensPrV = 0.f, gLensHv = 1.f, gLensHvV = 0.f;
-static float gLensVX = 0.f, gLensVY = 0.f, gLensAng = 0.f, gLensLX = -999.f, gLensLY = -999.f;
-static void LensFree() { SafeRelease(gLensBr); SafeRelease(gLensScene); SafeRelease(gLensFres); gLensOwner = nullptr; }
+// Liquid glass around the mouse inside Vitality, ported from OverShifted/LiquidGlass (MIT): a squircle of
+// frosted glass that blurs what's under it, bends it hard at the rim, adds fine grain and a soft angled glow.
+// The frame is drawn offscreen, the small square under the cursor is read back and shaded on the CPU.
+static ID2D1Bitmap1 *gLensScene = nullptr, *gLensRead = nullptr, *gLensOut = nullptr; static void* gLensOwner = nullptr;
+static float gLensA = 0.f, gLensAV = 0.f;
+static std::vector<UINT32> gLensReg, gLensPx; static std::vector<float> gLensCh[3], gLensTmp;
+static void LensFree() { SafeRelease(gLensScene); SafeRelease(gLensRead); SafeRelease(gLensOut); gLensOwner = nullptr; }
 static bool LensWanted() { return gLensOn && gUseSwap && gDC && !gTun && gMX > -100.f && IsWindowVisible(hWnd) && !IsIconic(hWnd); }
 static bool LensActive() { return gLensOn && gUseSwap && gDC && !gTun && gLensA > 0.004f; }
-static void LensSpring(float& x, float& v, float target, float k, float d, float dt) {
-    for (int i = 0; i < 2; i++) { float h = dt / 2; v += (k * (target - x) - d * v) * h; x += v * h; }
-}
 static bool LensUpdate(float dt) {
     dt = std::min(dt, 0.05f);
     bool want = LensWanted();
-    LensSpring(gLensA, gLensAV, want ? 1.f : 0.f, 220.f, 26.f, dt);
-    if (gLensA < 0.002f && !want) { gLensA = 0.f; gLensAV = 0.f; }
-    if (gMX > -100.f && gLensLX > -100.f && dt > 0.f) {
-        float vx = (gMX - gLensLX) / dt, vy = (gMY - gLensLY) / dt, k = 1.f - expf(-18.f * dt);
-        gLensVX += (vx - gLensVX) * k; gLensVY += (vy - gLensVY) * k;
-    } else { gLensVX *= 0.8f; gLensVY *= 0.8f; }
-    gLensLX = gMX; gLensLY = gMY;
-    float sp = sqrtf(gLensVX * gLensVX + gLensVY * gLensVY);
-    if (sp > 60.f) {                                                   // turn smoothly toward the direction of travel
-        float a = atan2f(gLensVY, gLensVX) * 57.2958f, d = fmodf(a - gLensAng + 540.f, 360.f) - 180.f;
-        gLensAng += d * (1.f - expf(-14.f * dt));
-    }
-    LensSpring(gLensSt, gLensStV, 1.f + std::min(0.55f, sp / 2400.f), 320.f, 13.f, dt);    // stretch, wobbles back
-    LensSpring(gLensPr, gLensPrV, gLensDown ? 0.84f : 1.f, 520.f, 15.f, dt);                // click squish, bounces back
-    bool overClick = gHot >= 0 && gHot < (int)IT.size() && IT[gHot].t != T_LABEL;
-    LensSpring(gLensHv, gLensHvV, overClick ? 1.12f : 1.f, 260.f, 18.f, dt);               // swells over clickable things
-    return gLensA > 0.004f && (fabsf(gLensAV) > 0.01f || fabsf(gLensStV) > 0.01f || fabsf(gLensSt - 1.f) > 0.002f || fabsf(gLensPrV) > 0.01f ||
-                               fabsf(gLensPr - (gLensDown ? 0.84f : 1.f)) > 0.002f || fabsf(gLensHvV) > 0.01f || sp > 2.f || (want && gLensA < 0.998f));
+    for (int i = 0; i < 2; i++) { float h = dt / 2; gLensAV += (220.f * ((want ? 1.f : 0.f) - gLensA) - 30.f * gLensAV) * h; gLensA += gLensAV * h; }
+    if (!want && gLensA < 0.003f) { gLensA = 0.f; gLensAV = 0.f; }
+    gLensA = std::min(gLensA, 1.f);
+    return fabsf(gLensAV) > 0.01f || (want && gLensA < 0.997f);
 }
-// Redirect this frame into an offscreen copy so the lens can look at it. Returns the real target to restore.
 static ID2D1Image* LensBegin() {
     if (!LensActive()) return nullptr;
     if (gLensOwner != (void*)gDC) { LensFree(); gLensOwner = gDC; }
@@ -7353,67 +7336,109 @@ static ID2D1Image* LensBegin() {
     if (back && SUCCEEDED(back->QueryInterface(__uuidof(ID2D1Bitmap1), (void**)&tb))) { ps = tb->GetPixelSize(); tb->Release(); }
     if (!back || ps.width == 0) { SafeRelease(back); return nullptr; }
     if (!gLensScene || gLensScene->GetPixelSize().width != ps.width || gLensScene->GetPixelSize().height != ps.height) {
-        SafeRelease(gLensBr); SafeRelease(gLensScene);
+        SafeRelease(gLensScene);
         float dx, dy; gDC->GetDpi(&dx, &dy);
         gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dx, dy), &gLensScene);
-        if (gLensScene) gDC->CreateBitmapBrush(gLensScene, D2D1::BitmapBrushProperties1(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR), &gLensBr);
     }
-    if (!gLensScene || !gLensBr) { SafeRelease(back); return nullptr; }
+    if (!gLensScene) { SafeRelease(back); return nullptr; }
     gDC->SetTarget(gLensScene);
     return back;
 }
-static float LensSmooth(float a, float b, float x) { float t = Clamp01((x - a) / (b - a)); return t * t * (3.f - 2.f * t); }
-// How much the glass magnifies at a given distance from its middle (0 = middle, 1 = rim).
-static float LensM(float r) {
-    float s = gLensStrength / 100.f, mag = 1.f + 0.32f * s, rim = 1.f - 0.5f * s;
-    float base = 1.f + (mag - 1.f) * (1.f - r * r);
-    float k = LensSmooth(0.58f, 1.f, r);
-    return base + (rim - base) * k * k;
+// ---- the shader, on the CPU (same maths and default look as the original's showcase)
+struct LgParams { float power, a, b, c, d, fPower, noise, glowW, glowBias, glowE0, glowE1; };
+static void LgBoxBlur(std::vector<float>& ch, std::vector<float>& tmp, int w, int h, int r) {
+    if (r <= 0) return;
+    float inv = 1.f / (2 * r + 1);
+    for (int y = 0; y < h; y++) {
+        const float* s = &ch[(size_t)y * w]; float* d = &tmp[(size_t)y * w];
+        float acc = s[0] * (r + 1); for (int i = 1; i <= r; i++) acc += s[std::min(i, w - 1)];
+        for (int x = 0; x < w; x++) { d[x] = acc * inv; acc += s[std::min(x + r + 1, w - 1)] - s[std::max(x - r, 0)]; }
+    }
+    for (int x = 0; x < w; x++) {
+        float acc = tmp[x] * (r + 1); for (int i = 1; i <= r; i++) acc += tmp[(size_t)std::min(i, h - 1) * w + x];
+        for (int y = 0; y < h; y++) { ch[(size_t)y * w + x] = acc * inv; acc += tmp[(size_t)std::min(y + r + 1, h - 1) * w + x] - tmp[(size_t)std::max(y - r, 0) * w + x]; }
+    }
+}
+static float LgSdSuper(float px, float py, float n) {                  // signed distance to |x|^n + |y|^n = 1 (approx.)
+    float ax = fabsf(px), ay = fabsf(py), num, den;
+    if (n == 3.f) { num = ax * ax * ax + ay * ay * ay - 1.f; den = 3.f * sqrtf(ax * ax * ax * ax + ay * ay * ay * ay) + 0.00001f; }
+    else { num = powf(ax, n) + powf(ay, n) - 1.f; den = n * sqrtf(powf(ax, 2.f * n - 2.f) + powf(ay, 2.f * n - 2.f)) + 0.00001f; }
+    return num / den;
+}
+static float LgRand(float x, float y) { float v = sinf(x * 12.9898f + y * 78.233f) * 43758.5453f; return v - floorf(v); }
+static void LgRender(int rw, int rh, float lcx, float lcy, float hs, float sigma, const LgParams& P, int sx0, int sy0, int ow, int oh, float ox0, float oy0) {
+    size_t n = (size_t)rw * rh;
+    gLensTmp.resize(n);
+    for (int k = 0; k < 3; k++) { gLensCh[k].resize(n); for (size_t i = 0; i < n; i++) gLensCh[k][i] = ((gLensReg[i] >> (k * 8)) & 255) / 255.f; }
+    if (sigma > 0.3f) {                                                 // three box passes ~ a gaussian blur
+        int r = std::max(1, (int)((sqrtf(12.f * sigma * sigma / 3.f + 1.f) - 1.f) / 2.f + 0.5f));
+        for (int k = 0; k < 3; k++) for (int p = 0; p < 3; p++) LgBoxBlur(gLensCh[k], gLensTmp, rw, rh, r);
+    }
+    gLensPx.assign((size_t)ow * oh, 0u);
+    const float lnCE = logf(P.c * 2.718281828459045f);
+    for (int j = 0; j < oh; j++) for (int i = 0; i < ow; i++) {
+        float X = ox0 + i + 0.5f, Y = oy0 + j + 0.5f, px = (X - lcx) / hs, py = (Y - lcy) / hs;
+        float dd = LgSdSuper(px, py, P.power);
+        float alpha = Clamp01(0.5f - dd * hs);                          // antialiased squircle edge
+        if (alpha <= 0.f) continue;
+        float dist = std::max(0.f, -dd);
+        float f = 1.f - P.b * expf((-P.d * dist - P.a) * lnCE);        // f(x) = 1 - b (ce)^(-dx-a)
+        float s = powf(std::max(1e-4f, f), P.fPower);
+        float sx = lcx + px * s * hs - 0.5f, sy = lcy + py * s * hs - 0.5f;
+        int x0 = (int)floorf(sx), y0 = (int)floorf(sy); float fx = sx - x0, fy = sy - y0;
+        int xa = std::max(0, std::min(rw - 1, x0)), xb = std::max(0, std::min(rw - 1, x0 + 1)), ya = std::max(0, std::min(rh - 1, y0)), yb = std::max(0, std::min(rh - 1, y0 + 1));
+        float nz = (LgRand((sx0 + X) * 1e-3f, (sy0 + Y) * 1e-3f) - 0.5f) * P.noise;
+        float t = Clamp01((dist - P.glowE0) / (P.glowE1 - P.glowE0)), sm = t * t * (3.f - 2.f * t);
+        float mul = sinf(atan2f(-py, px) - 0.5f) * P.glowW * sm + 1.f + P.glowBias;   // texture space has y up
+        UINT32 o = (UINT32)lroundf(alpha * 255.f) << 24;
+        for (int k = 0; k < 3; k++) {
+            const float* c = gLensCh[k].data();
+            float v = c[(size_t)ya * rw + xa] * (1 - fx) * (1 - fy) + c[(size_t)ya * rw + xb] * fx * (1 - fy) + c[(size_t)yb * rw + xa] * (1 - fx) * fy + c[(size_t)yb * rw + xb] * fx * fy;
+            o |= (UINT32)lroundf(Clamp01((v + nz) * mul) * alpha * 255.f) << (k * 8);
+        }
+        gLensPx[(size_t)j * ow + i] = o;
+    }
 }
 static void LensEnd(ID2D1Image* back) {
     if (!back) return;
     gDC->SetTarget(back); back->Release();
     gDC->SetTransform(D2D1::Matrix3x2F::Identity());
     gDC->DrawImage(gLensScene, D2D1::Point2F(0, 0), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
-    if (!BdReady()) return;
-    float a = Clamp01(gLensA), app = 0.55f + 0.45f * a;
-    float R = gLensSize * gLensHv * app;
-    float st = gLensSt, sx = st * (2.f - gLensPr), sy = gLensPr / sqrtf(st);          // squish flattens, stretch thins
-    float ar = gLensAng * 3.14159f / 180.f;
-    float cx = gMX - cosf(ar) * (st - 1.f) * R * 0.55f, cy = gMY - sinf(ar) * (st - 1.f) * R * 0.55f;   // the drop trails the pointer a little
-    if (gMX < -100.f) { cx = gLensLX > -100.f ? gLensLX : cx; cy = gLensLY > -100.f ? gLensLY : cy; }
-    D2D1::Matrix3x2F W = D2D1::Matrix3x2F::Rotation(gLensAng, D2D1::Point2F(cx, cy)), Wi = W;
-    if (!Wi.Invert()) return;
-    gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), a), nullptr);
-    BgBlob(cx, cy + R * 0.22f, R * 1.45f * std::max(sx, sy), R * 1.3f * std::min(sx, sy) + R * 0.1f, 0x000000u, 0.22f);   // soft shadow under the drop
-    gDC->SetTransform(W);
-    const int N = 26;                                                  // nested discs, each showing the frame at its own zoom
-    for (int i = N; i >= 1; i--) {
-        float r = i / (float)N, m = LensM(r - 0.5f / N);
-        gLensBr->SetTransform(D2D1::Matrix3x2F::Scale(D2D1::SizeF(m, m), D2D1::Point2F(cx, cy)) * Wi);
-        gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R * sx * r, R * sy * r), gLensBr);
+    if (gMX < -100.f) return;
+    float dpx, dpy; gDC->GetDpi(&dpx, &dpy); float k = dpx / 96.f;
+    D2D1_SIZE_U ss = gLensScene->GetPixelSize();
+    float hs = gLensSize * 0.5f * k, cx = gMX * k, cy = gMY * k;
+    float sigma = 0.043f * hs * gLensBlur / 100.f;
+    int m = (int)ceilf(3.f * sigma) + 2;
+    int lx0 = (int)floorf(cx - hs), ly0 = (int)floorf(cy - hs), ow = (int)ceilf(2.f * hs) + 2, oh = ow;
+    int rx0 = std::max(0, lx0 - m), ry0 = std::max(0, ly0 - m), rx1 = std::min((int)ss.width, lx0 + ow + m), ry1 = std::min((int)ss.height, ly0 + oh + m);
+    int rw = rx1 - rx0, rh = ry1 - ry0;
+    if (rw < 4 || rh < 4) return;
+    if (!gLensRead || (int)gLensRead->GetPixelSize().width < rw || (int)gLensRead->GetPixelSize().height < rh) {
+        SafeRelease(gLensRead);
+        UINT32 bw = (UINT32)std::max(rw, 256), bh = (UINT32)std::max(rh, 256);
+        gDC->CreateBitmap(D2D1::SizeU(bw, bh), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &gLensRead);
+        if (!gLensRead) return;
     }
-    gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R * sx, R * sy), BgS(0xFFFFFFu, 0.035f));
-    if (!gLensFres) {                                                  // bright fresnel edge, like thick glass
-        ID2D1GradientStopCollection* gs = nullptr;
-        D2D1_GRADIENT_STOP s4[4] = { { 0.f, D2D1::ColorF(1, 1, 1, 0) }, { 0.66f, D2D1::ColorF(1, 1, 1, 0) }, { 0.93f, D2D1::ColorF(1, 1, 1, 0.17f) }, { 1.f, D2D1::ColorF(1, 1, 1, 0.05f) } };
-        if (SUCCEEDED(gDC->CreateGradientStopCollection(s4, 4, &gs))) { gDC->CreateRadialGradientBrush(D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 1.f, 1.f), gs, &gLensFres); gs->Release(); }
+    gDC->Flush();                                                      // make sure the frame is really in the offscreen copy
+    D2D1_POINT_2U dp = { 0, 0 }; D2D1_RECT_U sr = { (UINT32)rx0, (UINT32)ry0, (UINT32)rx1, (UINT32)ry1 };
+    if (FAILED(gLensRead->CopyFromBitmap(&dp, gLensScene, &sr))) return;
+    D2D1_MAPPED_RECT mr;
+    if (FAILED(gLensRead->Map(D2D1_MAP_OPTIONS_READ, &mr))) return;
+    gLensReg.resize((size_t)rw * rh);
+    for (int y = 0; y < rh; y++) memcpy(&gLensReg[(size_t)y * rw], mr.bits + (size_t)y * mr.pitch, (size_t)rw * 4);
+    gLensRead->Unmap();
+    static const LgParams P = { 3.f, 0.7f, 2.3f, 5.2f, 6.9f, 1.f, 0.1f, 0.3f, 0.f, 0.06f, 0.f };   // the original's showcase settings
+    LgParams Q = P; Q.fPower = gLensRefr / 100.f;
+    LgRender(rw, rh, cx - rx0, cy - ry0, hs, sigma, Q, rx0, ry0, ow, oh, (float)(lx0 - rx0), (float)(ly0 - ry0));
+    if (!gLensOut || (int)gLensOut->GetPixelSize().width != ow || (int)gLensOut->GetPixelSize().height != oh) {
+        SafeRelease(gLensOut);
+        gDC->CreateBitmap(D2D1::SizeU(ow, oh), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpy), &gLensOut);
+        if (!gLensOut) return;
     }
-    if (gLensFres) { gLensFres->SetCenter(D2D1::Point2F(cx, cy)); gLensFres->SetRadiusX(R * sx); gLensFres->SetRadiusY(R * sy); gDC->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R * sx, R * sy), gLensFres); }
-    {   // rim: bright where the light hits (top left), faint on the far side
-        D2D1_POINT_2F p0 = Wi.TransformPoint(D2D1::Point2F(cx - R, cy - R)), p1 = Wi.TransformPoint(D2D1::Point2F(cx + R, cy + R));
-        unsigned cc[3] = { 0xFFFFFFu, 0xFFFFFFu, 0xFFFFFFu }; float aa[3] = { 0.95f, 0.18f, 0.55f };
-        ID2D1LinearGradientBrush* rb = BgLin(3, cc, aa, p0.x, p0.y, p1.x, p1.y);
-        if (rb) gDC->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), R * sx - 0.6f, R * sy - 0.6f), rb, 1.3f);
-        gDC->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 0.7f, cy - 0.7f), R * sx - 2.2f, R * sy - 2.2f), BgS(0x6FE7FFu, 0.16f), 1.2f);   // rainbow fringe
-        gDC->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 0.7f, cy + 0.7f), R * sx - 2.2f, R * sy - 2.2f), BgS(0xFFB36Bu, 0.16f), 1.2f);
-    }
-    gDC->SetTransform(D2D1::Matrix3x2F::Rotation(-35.f, D2D1::Point2F(cx - R * 0.4f, cy - R * 0.48f)));   // glints, lit from the top left
-    BgBlob(cx - R * 0.4f * sx, cy - R * 0.48f * sy, R * 0.34f, R * 0.12f, 0xFFFFFFu, 0.55f);
-    gDC->SetTransform(D2D1::Matrix3x2F::Rotation(-35.f, D2D1::Point2F(cx + R * 0.45f, cy + R * 0.5f)));
-    BgBlob(cx + R * 0.45f * sx, cy + R * 0.52f * sy, R * 0.2f, R * 0.07f, 0xFFFFFFu, 0.22f);
-    gDC->SetTransform(D2D1::Matrix3x2F::Identity());
-    gDC->PopLayer();
+    gLensOut->CopyFromMemory(nullptr, gLensPx.data(), (UINT32)ow * 4);
+    gDC->DrawBitmap(gLensOut, D2D1::RectF(lx0 / k, ly0 / k, (lx0 + ow) / k, (ly0 + oh) / k), Clamp01(gLensA), D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
 }
 static void ApplyBackdrop() {
     if (!hWnd) return;
