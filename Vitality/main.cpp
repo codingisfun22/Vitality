@@ -2605,9 +2605,9 @@ static void BuildCompactTabs() {
             while (k < idx.size()) {
                 float ry = IT[idx[k]].r.y; std::vector<int> row;
                 while (k < idx.size() && fabsf(IT[idx[k]].r.y - ry) < 8.f) row.push_back(idx[k++]);
-                bool small = true;
-                for (int i : row) { int tt = IT[i].t; if (!(tt == T_BUTTON || tt == T_MONCHIP || tt == T_LOOKCHIP || tt == T_FIELD || tt == T_WHEEL || (tt == T_LABEL && IT[i].arg == 4))) small = false; }
-                if (row.size() > 1 && small) {
+                bool allSmall = true;
+                for (int i : row) { int tt = IT[i].t; if (!(tt == T_BUTTON || tt == T_MONCHIP || tt == T_LOOKCHIP || tt == T_FIELD || tt == T_WHEEL || (tt == T_LABEL && IT[i].arg == 4))) allSmall = false; }
+                if (row.size() > 1 && allSmall) {
                     float mnx = 1e9f, mxx = -1e9f, rh = 0.f;
                     for (int i : row) { mnx = std::min(mnx, IT[i].r.x); mxx = std::max(mxx, IT[i].r.x + IT[i].r.w); }
                     float sc = std::min(1.f, w / std::max(1.f, mxx - mnx));
