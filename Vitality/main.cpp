@@ -3936,7 +3936,10 @@ static void DivLine(float x, float y, float w, float h, D2D1_COLOR_F solid = Cc(
 static void ChromePane(float x, float y, float w, float h, D2D1_COLOR_F solid) { if (!GlassOn()) FillRR(x, y, w, h, 0, solid); }
 static void Plate(float x, float y, float w, float h, float r) {   // what controls sit on: real glass with a backdrop, dark glass without
     if (!GlassOn()) return;
-    if (!GlassPanel(x, y, w, h, r, false, gCtlRefr)) FillRR(x, y, w, h, r, Cc(14, 14, 16, 0.93f));
+    if (!GlassPanel(x, y, w, h, r, false, gCtlRefr)) {                // see-through window: tinted glass you can see the desktop through
+        FillRR(x, y, w, h, r, Cc(14, 14, 16, std::min(0.93f, GCard() + 0.08f)));
+        if (r > 0.01f) StrokeRR(x, y, w, h, r, Cc(255, 255, 255, 0.10f));
+    }
 }
 static bool GlassUI() { return GlassFx() && gGlFrame && C && C->rt == (ID2D1RenderTarget*)gDC; }   // controls can be drawn as glass this frame
 static void DrawItem(Item& it, int idx) {
@@ -4127,7 +4130,6 @@ static void DrawItem(Item& it, int idx) {
         break;
     }
     case T_LOOK: {
-        if (!GlassUI()) Plate(r.x, r.y, r.w, r.h, 12);
         bool neutral = it.arg >= NLOOKS, live = gPreviewLook == it.arg;
         float lift = -3.f * hv;
         float x = r.x, y = r.y + lift, w = r.w, h = r.h;
@@ -4139,6 +4141,11 @@ static void DrawItem(Item& it, int idx) {
             GlassShine(x, y, w, h, 12, hv);
             float sel = std::max(std::max(hv, it.flash), live ? 1.f : 0.f);
             if (sel > 0.01f) StrokeRR(x, y, w, h, 12, Cc(255, 255, 255, 0.55f * sel), 1.2f);
+        } else if (GlassOn()) {                                         // see-through window: tinted glass card like the rest of the app
+            FillRR(x, y, w, h, 12, Cc(bg, bg, bg, GCard()));
+            FillRR(x + 12, y + 1, w - 24, 1, 0, Cc(255, 255, 255, 0.12f + 0.1f * hv));
+            float sel = std::max(std::max(hv, it.flash), live ? 1.f : 0.f);
+            StrokeRR(x, y, w, h, 12, Cc(255, 255, 255, 0.10f + 0.45f * sel));
         } else {
         FillRR(x, y, w, h, 12, Cc(bg, bg, bg, 0.92f));
         StrokeRR(x, y, w, h, 12, Mix(36, 235, std::max(std::max(hv, it.flash), live ? 1.f : 0.f)));
