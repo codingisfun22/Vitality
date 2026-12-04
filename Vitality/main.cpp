@@ -18,6 +18,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dbghelp.h>
+#include <tlhelp32.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <d2d1.h>
@@ -940,6 +941,110 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
     return EXCEPTION_EXECUTE_HANDLER;
 }
+
+// ================================================================== memory watch (diagnostics)
+// Three crash dumps showed the same damage: one value inside Windows' DirectWrite factory (the pointer
+// to its second method table) was off by exactly one, and the next text draw crashed. A hardware data
+// breakpoint on that value names whoever writes it (call stack in the crashes folder), and the value is
+// put back right away so Vitality keeps running. A per-frame check catches writes the breakpoint can't see.
+static volatile ULONG_PTR gWatchAddr = 0; static ULONG_PTR gWatchVal = 0; static volatile LONG gWatchHits = 0;
+static std::vector<DWORD> gWatchTids; static DWORD gWatchScan = 0;
+static void WatchReport(CONTEXT* ctxIn, const char* how, ULONG_PTR seen) {
+    if (!gCrashDir[0]) return;
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t path[MAX_PATH + 80];
+    swprintf(path, MAX_PATH + 80, L"%ls\\watch-%04u%02u%02u-%02u%02u%02u.txt", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    static char txt[16384]; static char where[512]; size_t n = 0; const size_t cap = sizeof txt;
+    CrashPut(txt, cap, n, "Vitality memory watch\r\n%04u-%02u-%02u %02u:%02u:%02u   %s\r\n\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, gCrashOs);
+    CrashPut(txt, cap, n, "The watched DirectWrite value changed: 0x%llx -> 0x%llx (%s). It was put back.\r\n", (unsigned long long)gWatchVal, (unsigned long long)seen, how);
+    DWORD tid = GetCurrentThreadId();
+    CrashPut(txt, cap, n, "Thread: %s (id %lu)\r\n", tid == gMainTid ? "main (window)" : tid == gWorkerTid ? "worker (screen color)" : tid == (DWORD)gVidTid ? "video backdrop" : "other", (unsigned long)tid);
+    { static char state[1024]; state[0] = 0; CrashState(state, sizeof state); CrashPut(txt, cap, n, "State:  %s\r\n", state); }
+    if (ctxIn && pStackWalk && pSymFta && pSymMb) {
+        if (pSymOpt) pSymOpt(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
+        static bool symOn = false; if (!symOn && pSymInit) { pSymInit(GetCurrentProcess(), nullptr, TRUE); symOn = true; }
+        static CONTEXT ctx; ctx = *ctxIn;
+        STACKFRAME64 sf; memset(&sf, 0, sizeof sf); DWORD mach;
+#if defined(_M_X64) || defined(__x86_64__)
+        mach = IMAGE_FILE_MACHINE_AMD64; sf.AddrPC.Offset = ctx.Rip; sf.AddrFrame.Offset = ctx.Rbp; sf.AddrStack.Offset = ctx.Rsp;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+        mach = IMAGE_FILE_MACHINE_ARM64; sf.AddrPC.Offset = ctx.Pc; sf.AddrFrame.Offset = ctx.Fp; sf.AddrStack.Offset = ctx.Sp;
+#else
+        mach = IMAGE_FILE_MACHINE_I386; sf.AddrPC.Offset = ctx.Eip; sf.AddrFrame.Offset = ctx.Ebp; sf.AddrStack.Offset = ctx.Esp;
+#endif
+        sf.AddrPC.Mode = sf.AddrFrame.Mode = sf.AddrStack.Mode = AddrModeFlat;
+        CrashPut(txt, cap, n, "\r\nWho wrote it (the instruction just before the first line):\r\n");
+        for (int i = 0; i < 40; i++) {
+            if (!pStackWalk(mach, GetCurrentProcess(), GetCurrentThread(), &sf, &ctx, nullptr, pSymFta, pSymMb, nullptr) || !sf.AddrPC.Offset) break;
+            CrashWhere(sf.AddrPC.Offset, where, sizeof where);
+            CrashPut(txt, cap, n, "  %2d  %s\r\n", i, where);
+        }
+    } else CrashPut(txt, cap, n, "\r\nNo call stack: the change happened outside any watched thread (or by the GPU driver).\r\n");
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
+}
+static LONG CALLBACK WatchVeh(EXCEPTION_POINTERS* ep) {
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !gWatchAddr || !(ep->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    ep->ContextRecord->Dr6 = 0;
+    ULONG_PTR now = *(volatile ULONG_PTR*)gWatchAddr;
+    if (now != gWatchVal) {
+        if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(ep->ContextRecord, "caught by the data breakpoint", now);
+        *(volatile ULONG_PTR*)gWatchAddr = gWatchVal;                    // repair (this write trips the breakpoint again, harmlessly)
+    }
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static bool WatchSetThread(HANDLE th) {
+    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (!GetThreadContext(th, &c)) return false;
+    c.Dr0 = gWatchAddr;                                                 // break on any 8-byte write to that address
+    c.Dr7 = (c.Dr7 & ~((DWORD64)0x3 | ((DWORD64)0xF << 16))) | 1 | ((DWORD64)1 << 16) | ((DWORD64)2 << 18);
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    return SetThreadContext(th, &c) != 0;
+}
+static void WatchScanThreads() {                                        // arm every thread of ours that isn't armed yet (new threads too)
+    if (!gWatchAddr) return;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+    THREADENTRY32 te; te.dwSize = sizeof te; DWORD me = GetCurrentProcessId(), self = GetCurrentThreadId();
+    if (Thread32First(snap, &te)) do {
+        if (te.th32OwnerProcessID != me || te.th32ThreadID == self) continue;
+        if (std::find(gWatchTids.begin(), gWatchTids.end(), te.th32ThreadID) != gWatchTids.end()) continue;
+        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
+        if (!th) continue;
+        if (SuspendThread(th) != (DWORD)-1) { if (WatchSetThread(th)) gWatchTids.push_back(te.th32ThreadID); ResumeThread(th); }
+        CloseHandle(th);
+    } while (Thread32Next(snap, &te));
+    CloseHandle(snap);
+    if (gWatchTids.size() > 4000) gWatchTids.erase(gWatchTids.begin(), gWatchTids.begin() + 2000);
+}
+static DWORD WINAPI WatchArmMain(LPVOID p) {                           // a thread can't set its own debug registers: a helper does it for the window thread
+    HANDLE th = (HANDLE)p;
+    if (SuspendThread(th) != (DWORD)-1) { WatchSetThread(th); ResumeThread(th); }
+    return 0;
+}
+static void WatchArm(void* obj) {
+    if (!obj || IsDebuggerPresent()) return;                            // a debugger uses these registers itself
+    gWatchAddr = (ULONG_PTR)obj + 8; gWatchVal = *(ULONG_PTR*)gWatchAddr;
+    AddVectoredExceptionHandler(1, WatchVeh);
+    HANDLE me = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, 0)) {
+        HANDLE h = CreateThread(nullptr, 0, WatchArmMain, me, 0, nullptr);
+        if (h) { WaitForSingleObject(h, 2000); CloseHandle(h); }
+        CloseHandle(me);
+    }
+    gWatchTids.push_back(GetCurrentThreadId());
+    WatchScanThreads();
+}
+static void WatchTick() {                                               // once a frame: check (and repair) the value; arm new threads now and then
+    if (!gWatchAddr) return;
+    ULONG_PTR now = *(volatile ULONG_PTR*)gWatchAddr;
+    if (now != gWatchVal) {
+        if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(nullptr, "found by the per-frame check", now);
+        *(volatile ULONG_PTR*)gWatchAddr = gWatchVal;
+    }
+    DWORD t = GetTickCount();
+    if (t - gWatchScan > 3000) { gWatchScan = t; WatchScanThreads(); }
+}
 static void CrashTerminate() { RaiseException(0xE0000BAD, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
 static void CrashThreadInit() {                                         // per thread: room to report a stack overflow, and catch std::terminate
     ULONG g = 64 * 1024; SetThreadStackGuarantee(&g);
@@ -1093,6 +1198,9 @@ static std::wstring PickIniPath() {
 static void OpenCrashFolder() { if (gCrashDir[0] || CrashDirInit()) ShellExecuteW(nullptr, L"open", gCrashDir, nullptr, nullptr, SW_SHOWNORMAL); }
 static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2 update available, 3 failed, 4 checking
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
+static std::wstring gUpdUrl, gUpdSkip;                // the new version's Vitality.exe download, and a version the user chose to skip
+static bool gUpdAsk = false; static volatile LONG gUpdDl = 0; static volatile float gUpdProg = 0.f; static std::wstring gUpdErr;   // gUpdDl: 0 idle, 1 downloading, 2 done, 3 failed
+static std::wstring gFontPick; static int gTextPct = 100;   // chosen font ("" = automatic) and text size in percent
 static bool gResStretch = false, gResRaw = false;
 static bool gComp = false, gCompActive = false, gGlass = true, gGlassEdge = true;
 static int gGlassLook = 1, gGlassRefr = 100, gCtlRefr = 100; static bool gBgAnim = true;
@@ -1133,7 +1241,7 @@ static void WriteIniNow() {
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
     WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY); WI(L"App", L"ZoomFollow", gZoomFollow);
-    WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"HzSeen", gHzSeen);
+    WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"UpdSkip", gUpdSkip); WS(L"App", L"Font", gFontPick); WI(L"App", L"TextSize", gTextPct); WS(L"App", L"HzSeen", gHzSeen);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
     WI(L"App", L"Glass", gGlass); WI(L"App", L"GlassAmt", gGlassAmt); WI(L"App", L"GlassBlurMode", gGlassBlur); WI(L"App", L"GlassFrost", gGlassFrost);
     WI(L"App", L"GlassGrain", gGlassGrain); WI(L"App", L"GlassPanel", gGlassPanel); WI(L"App", L"GlassTint", gGlassTint); WI(L"App", L"GlassEdge", gGlassEdge); WI(L"App", L"GlassLook", gGlassLook); WI(L"App", L"GlassRefr", gGlassRefr); WI(L"App", L"ControlRefr", gCtlRefr); WI(L"App", L"BackdropAnim", gBgAnim); WS(L"App", L"Backdrop", BgName(gBgSel)); WS(L"App", L"BackdropFile", gBgFile);
@@ -1206,7 +1314,7 @@ static void LoadIni() {
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(40, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(40, std::min(900, RI(L"App", L"ZoomH", 300)));
     gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
-    gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gHzSeen = RS(L"App", L"HzSeen");
+    gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gUpdSkip = RS(L"App", L"UpdSkip"); gFontPick = RS(L"App", L"Font"); gTextPct = std::max(80, std::min(135, RI(L"App", L"TextSize", 100))); gHzSeen = RS(L"App", L"HzSeen");
     gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0; gResRaw = RI(L"App", L"ResRaw", 0) != 0;
     {
         XhInitPresets();
@@ -1360,11 +1468,14 @@ static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow, int refr = -1); static void GlFree(); static bool GlassFx();
 static bool PostLensOK(bool settingsItem); static void PostLensAdd(float x, float y, float w, float h, float r, D2D1_COLOR_F tint, int refr); static void DrawTooltip();
 static void GlassShine(float x, float y, float w, float h, float r, float t);
-struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
+struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void FontGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
 static float gA = 1.f;
-static std::wstring gFam = L"Segoe UI";
+static std::wstring gFam = L"Segoe UI", gFamAuto = L"Segoe UI";
+static bool gTextReset = false;                       // font or size changed: rebuild every text object between frames
+static std::vector<std::wstring> gFonts;              // fonts you can pick: the good-looking ones first, then everything else installed
+static float gFontScr = 0.f, gFontScrT = 0.f; static int gFontHover = -1;
 static std::map<int, IDWriteTextFormat*> gFmt;
 static std::map<IDWriteTextFormat*, IDWriteInlineObject*> gEll;
 static std::unordered_map<std::wstring, IDWriteTextLayout*> gLay, gLayOld;
@@ -1450,14 +1561,69 @@ static IDWriteTextFormat* Fmt(float px, int style) {     // 0 regular, 1 semibol
     auto it = gFmt.find(key); if (it != gFmt.end()) return it->second;
     DWRITE_FONT_WEIGHT w = style == 1 ? DWRITE_FONT_WEIGHT_SEMI_BOLD : style == 2 ? DWRITE_FONT_WEIGHT_LIGHT : style == 3 ? DWRITE_FONT_WEIGHT_BOLD : DWRITE_FONT_WEIGHT_NORMAL;
     IDWriteTextFormat* f = nullptr;
-    gDW->CreateTextFormat(gFam.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px, L"en-us", &f);
+    gDW->CreateTextFormat(gFam.c_str(), nullptr, w, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, px * gTextPct / 100.f, L"en-us", &f);
     gFmt[key] = f;
     IDWriteInlineObject* e = nullptr; if (f) gDW->CreateEllipsisTrimmingSign(f, &e); gEll[f] = e;
     return f;
 }
 // Old text layouts are let go only between frames, never in the middle of one, so nothing Direct2D is
 // still holding from this frame's text can disappear under it.
-static void LayTrim() { if (gLay.size() > 1500) { for (auto& kv : gLayOld) SafeRelease(kv.second); gLayOld.clear(); gLayOld.swap(gLay); } }
+static void LayTrim() {
+    if (gTextReset) {                                                   // new font or size: drop every text object and start over
+        gTextReset = false;
+        for (auto& kv : gLay) SafeRelease(kv.second); gLay.clear();
+        for (auto& kv : gLayOld) SafeRelease(kv.second); gLayOld.clear();
+        for (auto& kv : gEll) SafeRelease(kv.second); gEll.clear();
+        for (auto& kv : gFmt) SafeRelease(kv.second); gFmt.clear();
+        return;
+    }
+    if (gLay.size() > 1500) { for (auto& kv : gLayOld) SafeRelease(kv.second); gLayOld.clear(); gLayOld.swap(gLay); }
+}
+static void FontApply() {                                               // use the picked font (if it's installed) or the automatic one
+    gFam = gFamAuto;
+    if (!gFontPick.empty()) for (auto& f : gFonts) if (f == gFontPick) { gFam = f; break; }
+    gTextReset = true; gRebuild = true;
+}
+static void FontsInit() {
+    static const wchar_t* nice[] = { L"Segoe UI Variable Display", L"Segoe UI", L"Bahnschrift", L"Inter", L"Roboto", L"Montserrat", L"Poppins", L"Open Sans",
+        L"Calibri", L"Corbel", L"Candara", L"Trebuchet MS", L"Verdana", L"Tahoma", L"Arial", L"Franklin Gothic Medium", L"Gill Sans MT", L"Century Gothic",
+        L"Leelawadee UI", L"Nirmala UI", L"Gadugi", L"Ebrima", L"Yu Gothic UI", L"Microsoft YaHei UI", L"Malgun Gothic", L"Cascadia Code", L"Cascadia Mono",
+        L"Consolas", L"Lucida Console", L"Courier New", L"Georgia", L"Cambria", L"Constantia", L"Palatino Linotype", L"Sitka Text", L"Times New Roman",
+        L"Ink Free", L"Segoe Print", L"Segoe Script", L"Comic Sans MS", L"Gabriola", L"Impact", L"Arial Black" };
+    static const wchar_t* skip[] = { L"Symbol", L"Webdings", L"Wingdings", L"Marlett", L"MT Extra", L"Segoe MDL2 Assets", L"Segoe Fluent Icons", L"HoloLens MDL2 Assets",
+        L"Segoe UI Emoji", L"Segoe UI Symbol", L"Segoe UI Historic", L"Bookshelf Symbol 7", L"MS Reference Specialty", L"Wingdings 2", L"Wingdings 3" };
+    std::vector<std::wstring> all;
+    IDWriteFontCollection* sys = nullptr;
+    if (gDW && SUCCEEDED(gDW->GetSystemFontCollection(&sys, FALSE)) && sys) {
+        UINT32 n = sys->GetFontFamilyCount();
+        for (UINT32 i = 0; i < n && all.size() < 2000; i++) {
+            IDWriteFontFamily* fam = nullptr; IDWriteLocalizedStrings* nm = nullptr;
+            if (SUCCEEDED(sys->GetFontFamily(i, &fam)) && fam && SUCCEEDED(fam->GetFamilyNames(&nm)) && nm) {
+                UINT32 idx = 0; BOOL ex = FALSE; nm->FindLocaleName(L"en-us", &idx, &ex); if (!ex) idx = 0;
+                UINT32 len = 0;
+                if (SUCCEEDED(nm->GetStringLength(idx, &len)) && len > 0 && len < 120) {
+                    std::wstring t(len + 1, L'\0');
+                    if (SUCCEEDED(nm->GetString(idx, &t[0], len + 1))) { t.resize(len); if (t[0] != L'@') all.push_back(t); }
+                }
+            }
+            SafeRelease(nm); SafeRelease(fam);
+        }
+        sys->Release();
+    }
+    auto has = [&](const std::wstring& f) { for (auto& a : all) if (_wcsicmp(a.c_str(), f.c_str()) == 0) return true; return false; };
+    auto skipped = [&](const std::wstring& f) { for (auto* k : skip) if (_wcsicmp(k, f.c_str()) == 0) return true; return false; };
+    gFonts.clear();
+    for (auto* f : nice) if (has(f)) gFonts.push_back(f);
+    std::sort(all.begin(), all.end(), [](const std::wstring& a, const std::wstring& b) { return _wcsicmp(a.c_str(), b.c_str()) < 0; });
+    for (auto& f : all) {
+        if (skipped(f)) continue;
+        bool dup = false; for (auto& g : gFonts) if (_wcsicmp(g.c_str(), f.c_str()) == 0) { dup = true; break; }
+        if (!dup && gFonts.size() < 600) gFonts.push_back(f);
+    }
+    gFamAuto = has(L"Segoe UI Variable Display") ? L"Segoe UI Variable Display" : L"Segoe UI";
+    gFam = gFamAuto;
+    if (!gFontPick.empty()) for (auto& f : gFonts) if (f == gFontPick) { gFam = f; break; }
+}
 static IDWriteTextLayout* Lay(const std::wstring& t, float px, int style, float w, float h, int align, int mode, float sp) {
     wchar_t kb[96]; swprintf(kb, 96, L"\x01%d|%d|%d|%d|%d|%d|%d", (int)(px * 10), style, (int)w, (int)h, align, mode, (int)(sp * 10));
     std::wstring key = t + kb;
@@ -1508,7 +1674,7 @@ static float Ease(float t) { return 1.f - powf(1.f - Clamp01(t), 3.f); }
 static float EaseBack(float t) { t = Clamp01(t); float c1 = 1.70158f, c3 = c1 + 1.f; return 1.f + c3 * powf(t - 1.f, 3.f) + c1 * powf(t - 1.f, 2.f); }
 
 // ================================================================== UI model
-enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL, T_XGAL, T_XSW, T_XPART, T_XCOLOR, T_XPREV, T_XSWR, T_CPICK, T_CTAB, T_BGGAL, T_TUNPAD };
+enum IType { T_SLIDER, T_TOGGLE, T_BUTTON, T_NAV, T_KEY, T_LOOK, T_PROF, T_ICON, T_LABEL, T_MON, T_TAB, T_HOLD, T_MONCHIP, T_LOOKCHIP, T_FIELD, T_WIZMON, T_ZKEY, T_WHEEL, T_XGAL, T_XSW, T_XPART, T_XCOLOR, T_XPREV, T_XSWR, T_CPICK, T_CTAB, T_BGGAL, T_TUNPAD, T_FONTGAL };
 struct RF { float x, y, w, h; };
 struct Item {
     IType t; int page; RF r; std::wstring text;
@@ -1530,7 +1696,7 @@ static const int PG_S0 = 8, PG_S1 = 9, PG_S2 = 10, PG_S3 = 11, PG_S4 = 12, PG_SC
 static const float NAVY = 100.f, NAVS = 38.f;
 static const float RCX = 340, RCY = 220, RCW = 440, RCH = 240;     // display-mode confirm panel
 static const float SHX = 210, SHY = 150, SHW = 700, SHH = 400;     // share panel
-static const int PG_XPOP = 19, PG_XPOPC = 20, PG_CPOP = 21, PG_CPOPC = 22, PG_S5 = 23, PG_TUN = 24;
+static const int PG_XPOP = 19, PG_XPOPC = 20, PG_CPOP = 21, PG_CPOPC = 22, PG_S5 = 23, PG_TUN = 24, PG_UPD = 25;
 static int SetPg(int t) { return t < 5 ? PG_S0 + t : PG_S5; }   // floating editors (full / compact)
 static const int NAV_ORDER[8] = { 0, 1, 2, 3, 6, 7, 5, 4 };   // sidebar place -> page
 static const int NAV_SLOT[8] = { 0, 1, 2, 3, 7, 6, 4, 5 };    // page -> sidebar place
@@ -2685,7 +2851,7 @@ static void XColorPick(const Item& it, float x, float y, bool start) {     // th
 }
 
 // ---- update checker (asks GitHub for the latest release tag only)
-struct UpdRes { int state; bool manual; std::wstring tag; };
+struct UpdRes { int state; bool manual; std::wstring tag, url; };
 static int VerCmp(const std::wstring& a, const std::wstring& b) {
     int va[3] = { 0, 0, 0 }, vb[3] = { 0, 0, 0 };
     auto parse = [](const std::wstring& t, int* v) {
@@ -2731,6 +2897,17 @@ static DWORD WINAPI UpdThread(LPVOID p) {
                     for (size_t i = a + 1; i < b; i++) if (body[i] > 32 && body[i] < 127) r->tag += (wchar_t)body[i];
                     r->state = VerCmp(APP_VER, r->tag) < 0 ? 2 : 1;
                 }
+                // the release's .exe download (a file named like Vitality*.exe is preferred), for the one-click updater
+                std::string best;
+                for (size_t q = body.find("\"browser_download_url\""); q != std::string::npos; q = body.find("\"browser_download_url\"", q + 1)) {
+                    size_t c2 = body.find(':', q), u0 = c2 == std::string::npos ? c2 : body.find('"', c2 + 1), u1 = u0 == std::string::npos ? u0 : body.find('"', u0 + 1);
+                    if (u1 == std::string::npos || u1 - u0 < 10 || u1 - u0 > 600) continue;
+                    std::string u = body.substr(u0 + 1, u1 - u0 - 1), lo = u;
+                    for (auto& ch : lo) ch = (char)tolower((unsigned char)ch);
+                    if (lo.compare(0, 19, "https://github.com/") != 0 || lo.size() < 5 || lo.compare(lo.size() - 4, 4, ".exe") != 0) continue;
+                    if (best.empty() || lo.find("vitality") != std::string::npos) best = u;
+                }
+                for (char ch : best) if (ch > 32 && ch < 127) r->url += (wchar_t)ch;
             }
         }
         if (req) WinHttpCloseHandle(req);
@@ -2750,6 +2927,71 @@ static void StartUpdateCheck(bool manual) {
     gUpdThread = CreateThread(nullptr, 0, UpdThread, manual ? (LPVOID)1 : nullptr, 0, nullptr);
     if (!gUpdThread) gUpdState = prev == 4 ? 3 : prev;
     Kick();
+}
+// ---- one-click updater: download the new exe next to this one, swap them, restart
+static DWORD WINAPI UpdDownThread(LPVOID) {
+    CrashThreadInit();
+    wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cur = exe, tmp = cur + L".new", url = gUpdUrl;
+    bool ok = false; std::wstring err = L"Couldn't download the update.";
+    URL_COMPONENTS uc; memset(&uc, 0, sizeof uc); uc.dwStructSize = sizeof uc;
+    wchar_t host[256] = {}, path[2048] = {}; uc.lpszHostName = host; uc.dwHostNameLength = 255; uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
+    HINTERNET ses = nullptr, con = nullptr, req = nullptr;
+    if (WinHttpCrackUrl(url.c_str(), 0, 0, &uc) && uc.nScheme == INTERNET_SCHEME_HTTPS) {
+        ses = WinHttpOpen(L"Vitality-Updater", 4, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!ses) ses = WinHttpOpen(L"Vitality-Updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (ses) { WinHttpSetTimeouts(ses, 10000, 10000, 15000, 30000); con = WinHttpConnect(ses, host, uc.nPort, 0); }
+        if (con) req = WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE);
+    }
+    if (req && WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {   // follows GitHub's redirect
+        DWORD code = 0, len = sizeof code; WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &code, &len, WINHTTP_NO_HEADER_INDEX);
+        DWORD total = 0; len = sizeof total; WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &total, &len, WINHTTP_NO_HEADER_INDEX);
+        HANDLE f = code == 200 ? CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr) : INVALID_HANDLE_VALUE;
+        if (code == 200 && f == INVALID_HANDLE_VALUE) err = L"Can't write next to Vitality.exe here. Download it from the releases page.";
+        if (f != INVALID_HANDLE_VALUE) {
+            std::vector<char> buf(1 << 16); DWORD got = 0, sum = 0; bool wr = true;
+            while (wr && WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got) && got) {
+                DWORD w2 = 0; wr = WriteFile(f, buf.data(), got, &w2, nullptr) && w2 == got; sum += got;
+                if (total) gUpdProg = std::min(1.f, sum / (float)total);
+                if (sum > 200u * 1024u * 1024u) wr = false;
+            }
+            CloseHandle(f);
+            ok = wr && sum > 100 * 1024 && (!total || sum == total);
+        }
+    }
+    if (req) WinHttpCloseHandle(req); if (con) WinHttpCloseHandle(con); if (ses) WinHttpCloseHandle(ses);
+    if (ok) {                                                           // it must be a real 64-bit Windows program
+        HANDLE f = CreateFileW(tmp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        unsigned char hd[1024] = {}; DWORD rd = 0;
+        if (f != INVALID_HANDLE_VALUE) { ReadFile(f, hd, sizeof hd, &rd, nullptr); CloseHandle(f); }
+        DWORD pe = rd >= 64 ? *(DWORD*)(hd + 60) : 0;
+        ok = rd >= 512 && hd[0] == 'M' && hd[1] == 'Z' && pe + 6 < rd && memcmp(hd + pe, "PE\0\0", 4) == 0 && *(WORD*)(hd + pe + 4) == 0x8664;
+        if (!ok) err = L"The download wasn't a valid Vitality program.";
+    }
+    if (ok) {                                                           // swap: a running exe can be renamed, not overwritten
+        std::wstring old = cur + L".old";
+        DeleteFileW(old.c_str());
+        if (MoveFileExW(cur.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            if (!MoveFileExW(tmp.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING)) { MoveFileExW(old.c_str(), cur.c_str(), MOVEFILE_REPLACE_EXISTING); ok = false; err = L"Couldn't put the new version in place."; }
+        } else { ok = false; err = L"Can't replace Vitality.exe here (it may need admin rights). Download it from the releases page."; }
+    }
+    if (!ok) DeleteFileW(tmp.c_str());
+    gUpdErr = ok ? std::wstring() : err;
+    InterlockedExchange(&gUpdDl, ok ? 2 : 3);
+    if (hWnd) PostMessageW(hWnd, WM_APP + 9, ok ? 1 : 0, 0);
+    return 0;
+}
+static void UpdStart() {
+    if (gUpdDl == 1 || gUpdUrl.empty()) return;
+    gUpdProg = 0.f; gUpdErr.clear(); InterlockedExchange(&gUpdDl, 1);
+    HANDLE t = CreateThread(nullptr, 0, UpdDownThread, nullptr, 0, nullptr);
+    if (t) CloseHandle(t); else { InterlockedExchange(&gUpdDl, 3); gUpdErr = L"Couldn't start the download."; }
+    Kick();
+}
+static void UpdRestart() {                                              // start the new exe; it waits for this one to close
+    wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    ShellExecuteW(nullptr, L"open", exe, L"--updated", nullptr, SW_SHOWNORMAL);
+    Quit();
 }
 // Opens a new GitHub issue with the version and Windows build already filled in.
 static void OpenBugReport() {
@@ -3618,6 +3860,9 @@ static void BuildUI() {
         LB(PG_S2, rx, SPY + 108, cw, 22, L"Look", 1);
         SL(PG_S2, rx, SPY + 134, cw, L"Glow intensity", 0, 100, 70, false, []() { return gGlow; }, [](int v) { gGlow = v; }, [](int v) { return F(L"%d%%", v); });
         TG(PG_S2, rx, SPY + 184, cw, L"Change pop-ups (OSD)", false, []() { return gToasts ? 1 : 0; }, [](int v) { gToasts = v != 0; });
+        LB(PG_S2, rx, SPY + 226, cw, 22, L"Text", 1);
+        { Item it = MK(T_FONTGAL, PG_S2, rx, SPY + 252, cw, 150); IT.push_back(it); }
+        SL(PG_S2, rx, SPY + 410, cw, L"Text size", 80, 135, 100, false, []() { return gTextPct; }, [](int v) { if (v != gTextPct) { gTextPct = v; gTextReset = true; SaveIni(); Kick(); } }, [](int v) { return F(L"%d%%", v); });
         // about: version and updates
         LB(PG_S3, lx, SPY + 114, cw, 32, L"", 5, []() { return std::wstring(L"Vitality ") + APP_VER; });
         LB(PG_S3, lx, SPY + 150, cw, 18, L"by slep  \u00B7  made with Claude  \u00B7  MIT license", 2);
@@ -3868,6 +4113,12 @@ static void BuildUI() {
         BT(PT, TIX + (fw + 8) * 2, fy, fw, 32, L"SAVE", []() { CloseTuner(true); }, 1); IT.back().smask = 1 << 7; IT.back().tip = L"Keep everything and close.";
     }
     // ---------- share panel
+    BT(PG_UPD, SHX + 40, SHY + SHH - 80, 200, 36, L"UPDATE NOW", []() { if (gUpdDl == 2) UpdRestart(); else UpdStart(); }, 1);
+    IT.back().dyn = []() { return gUpdDl == 1 ? std::wstring(L"DOWNLOADING...") : gUpdDl == 2 ? std::wstring(L"RESTART NOW") : gUpdDl == 3 ? std::wstring(L"TRY AGAIN") : std::wstring(L"UPDATE NOW"); };
+    BT(PG_UPD, SHX + 252, SHY + SHH - 80, 130, 36, L"LATER", []() { if (gUpdDl != 1) { gUpdAsk = false; Kick(); } });
+    BT(PG_UPD, SHX + 394, SHY + SHH - 80, 266, 36, L"SKIP THIS VERSION", []() { if (gUpdDl != 1) { gUpdSkip = gUpdTag; gUpdAsk = false; SaveIni(); Kick(); } });
+    IT.back().dyn = []() { return gUpdDl == 3 ? std::wstring(L"OPEN RELEASES PAGE") : std::wstring(L"SKIP THIS VERSION"); };
+    IT.back().click = []() { if (gUpdDl == 3) { OpenUpdatePage(); gUpdAsk = false; Kick(); } else if (gUpdDl != 1) { gUpdSkip = gUpdTag; gUpdAsk = false; SaveIni(); Kick(); } };
     BT(PG_SHARE, SHX + 30, SHY + 196, 150, 32, L"COPY CODE", CopyCode, 1);
     BT(PG_SHARE, SHX + 192, SHY + 196, 150, 32, L"SAVE FILE", SaveFileDlg);
     BT(PG_SHARE, SHX + 30, SHY + 296, 150, 32, L"PASTE CODE", []() { PasteCode(); CloseShare(); });
@@ -4462,6 +4713,7 @@ static void DrawItem(Item& it, int idx) {
     }
     case T_TUNPAD: DrawTunPad(it, hv); break;
     case T_BGGAL: BgGalDraw(it); break;
+    case T_FONTGAL: FontGalDraw(it); break;
     case T_XPREV: break;                                             // drawn by the card; this item only takes input
     case T_XSW: {
         unsigned pc = (unsigned)XPAL[it.arg % 12], cc = XElCol();
@@ -4866,6 +5118,38 @@ static void DrawShareOverlay() {
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_SHARE) DrawItem(IT[i], i);
     gA = sA;
 }
+static Spring gUpdSp;
+static void DrawUpdOverlay() {
+    if ((gUpdSp.x <= 0.003f && !gUpdAsk) || gCompact) return;
+    float e = Clamp01(gUpdSp.x), sc = 0.92f + 0.08f * gUpdSp.x;
+    FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 0.55f * e));
+    XF pan(D2D1::Matrix3x2F::Scale(D2D1::SizeF(sc, sc), D2D1::Point2F(SHX + SHW / 2, SHY + SHH / 2)));
+    float sA = gA; gA = e;
+    GlowRR(SHX, SHY, SHW, SHH, 22, 0.6f);
+    if (!GlassPanel(SHX, SHY, SHW, SHH, 22, true)) { FillRR(SHX, SHY, SHW, SHH, 22, Cc(10, 10, 12)); StrokeRR(SHX, SHY, SHW, SHH, 22, Cc(70, 70, 70)); }
+    else FillRR(SHX, SHY, SHW, SHH, 22, Cc(0, 0, 0, 0.30f));
+    float t = gTime;                                                    // a slow ring of light around the version badge
+    for (int i = 0; i < 3; i++) { float ph = fmodf(t * 0.6f + i / 3.f, 1.f); StrokeRR(SHX + 40 - ph * 10, SHY + 44 - ph * 10, 84 + ph * 20, 84 + ph * 20, 26 + ph * 10, Cc(255, 255, 255, 0.35f * (1.f - ph)), 1.5f); }
+    GlowRR(SHX + 40, SHY + 44, 84, 84, 26, 0.8f);
+    FillRR(SHX + 40, SHY + 44, 84, 84, 26, Cc(255, 255, 255, 0.92f));
+    Txt(L"NEW", SHX + 40, SHY + 56, 84, 24, 12, 1, Cc(0, 0, 0), 1);
+    Txt(gUpdTag, SHX + 40, SHY + 76, 84, 40, 20, 1, Cc(0, 0, 0), 1);
+    Txt(L"An update is ready", SHX + 150, SHY + 44, SHW - 190, 40, 28, 2, Cc(255, 255, 255));
+    Txt(L"You have " + std::wstring(APP_VER) + L".  Vitality " + gUpdTag + L" is out.", SHX + 152, SHY + 90, SHW - 190, 24, 14, 0, Cc(225, 225, 225));
+    std::wstring line = gUpdDl == 1 ? F(L"Downloading...  %d%%", (int)(gUpdProg * 100.f)) : gUpdDl == 2 ? std::wstring(L"Ready. Restart to finish: your settings and profiles stay.")
+                      : gUpdDl == 3 ? gUpdErr : std::wstring(L"Update now and Vitality downloads it, swaps it in and restarts. Takes a few seconds.");
+    TxtWrap(line, SHX + 152, SHY + 128, SHW - 190, 60, 13, gUpdDl == 3 ? Cc(255, 160, 150) : Cc(190, 190, 190));
+    if (gUpdDl == 1 || gUpdDl == 2) {                                   // progress: a glass tube filling with light
+        float bx = SHX + 152, by = SHY + 200, bw = SHW - 192, bh = 12, pr = gUpdDl == 2 ? 1.f : (float)gUpdProg;
+        FillRR(bx, by, bw, bh, bh / 2, Cc(0, 0, 0, 0.35f));
+        if (pr > 0.f) { GlowRR(bx, by, std::max(bh, bw * pr), bh, bh / 2, 0.7f); FillRR(bx, by, std::max(bh, bw * pr), bh, bh / 2, Cc(255, 255, 255, 0.95f)); }
+        float sx = bx + fmodf(t * 220.f, bw + 80.f) - 40.f;            // shimmer
+        if (gUpdDl == 1) FillRR(std::max(bx, sx), by, std::min(40.f, bx + bw - std::max(bx, sx)), bh, bh / 2, Cc(255, 255, 255, 0.25f));
+        StrokeRR(bx, by, bw, bh, bh / 2, Cc(255, 255, 255, 0.18f), 1.f);
+    }
+    for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_UPD) DrawItem(IT[i], i);
+    gA = sA;
+}
 static void DrawResConfirm() {
     if (gResT <= 0.003f && !gResConfirm) return;
     float e = Clamp01(gResT), s = 0.93f + 0.07f * e;
@@ -5238,6 +5522,8 @@ static std::wstring ItemTip(const Item& it) {
             { L"Screen matching (from Match screens)", L"Turns the Match screens corrections on or off." },
             { L"Auto-switch profile by window title", L"Switch profiles automatically when a matching game or app is in front." },
             { L"UNLOCK FULL GAMMA", L"Removes Windows' limit on how far gamma can go. Needs a restart." },
+            { L"Text size", L"Makes every word in Vitality bigger or smaller." },
+            { L"UPDATE NOW", L"Downloads the new Vitality, swaps it in and restarts. Your settings stay." },
             { L"REPORT A BUG", L"Opens a new GitHub issue with your Vitality version and Windows build filled in." },
             { L"CRASH REPORTS", L"Opens the folder where Vitality saves a report if it ever crashes. Send one with a bug report." },
             { L"START WITH WINDOWS...", L"Opens Windows' Startup apps page, where you can turn Vitality on." },
@@ -5260,6 +5546,7 @@ static std::wstring ItemTip(const Item& it) {
     case T_KEY: return L"Click, then press a new shortcut. Esc cancels.";
     case T_LOOK: case T_LOOKCHIP: return it.arg >= 0 && it.arg < NLOOKS ? std::wstring(LOOKS[it.arg].desc) + L". Click to apply." : std::wstring(L"Back to neutral.");
     case T_MONCHIP: case T_MON: return L"Click to include or skip this screen.";
+    case T_FONTGAL: return gFontHover < 0 ? std::wstring() : (gFontHover == 0 ? std::wstring(L"Automatic: Segoe UI Variable, the Windows 11 font.") : gFonts[gFontHover - 1] + L": click to use it everywhere in Vitality.");
     case T_BGGAL: return gBgHover < 0 ? std::wstring() : (gBgHover == 0 ? std::wstring(L"Your own picture or video. Click to pick one, or drop it on the window.") : BgName(gBgHover) + L": click to make it your window background.");
     case T_TAB: return L"";
     default: break;
@@ -5408,7 +5695,7 @@ static void RenderMain() {
     if (!rt) return;
     C = &gMainCtx;
     gGlFrame = false;
-    BgCacheTrim(); LayTrim();
+    WatchTick(); BgCacheTrim(); LayTrim();
     rt->BeginDraw();
     ID2D1Image* lensBack = gUseSwap ? LensBegin() : nullptr;          // cursor lens: draw the frame offscreen first
     LensHoleBuild();
@@ -5502,6 +5789,7 @@ static void RenderMain() {
         DrawRippleAndCompare(W);
         DrawNote(W, H - PRV);
         DrawShareOverlay();
+        DrawUpdOverlay();
         DrawWizardOverlay();
         DrawTunerOverlay();
         DrawResConfirm();
@@ -5641,6 +5929,8 @@ static bool Eligible(const Item& it) {
         return true;
     }
     if (it.page == PG_WIZ) return false;
+    if (gUpdAsk && !gCompact) return it.page == PG_UPD;                 // (compact mode shows it once you open the full window)
+    if (it.page == PG_UPD) return false;
     if (gShare) return it.page == PG_SHARE;
     if (it.page == PG_SHARE) return false;
     if (gCompact) return it.page == PG_COMPACT && gModeT > 0.5f;
@@ -5693,6 +5983,7 @@ static void Update(float dt) {
     if (BdBusy()) busy = true;                                         // the backdrop is moving
     if (LensUpdate(dt)) busy = true;                                   // the cursor lens is moving
     if (gSettings && gSetTab == 5) {                                   // gallery scroll glides
+        { float df = gFontScrT - gFontScr; if (fabsf(df) > 0.3f && gAnim) { gFontScr += df * (1.f - expf(-14.f * dt)); busy = true; } else gFontScr = gFontScrT; }
         float d = gBgScrT - gBgScr;
         if (fabsf(d) > 0.3f && gAnim) { gBgScr += d * (1.f - expf(-14.f * dt)); busy = true; } else gBgScr = gBgScrT;
     }
@@ -5742,6 +6033,8 @@ static void Update(float dt) {
     busy |= gTabSp.Step(SPX + 30 + STAB_SLOT[gSetTab] * 120.f, dt, 320.f, 28.f);
     busy |= Approach(gCmpT, (gCompare || gCompareHold) ? 1.f : 0.f, dt, 16.f);
     busy |= gShareSp.Step(gShare ? 1.f : 0.f, dt, 230.f, 24.f);
+    busy |= gUpdSp.Step(gUpdAsk && !gCompact ? 1.f : 0.f, dt, 230.f, 22.f);
+    if (gUpdAsk && (gUpdDl == 1 || gUpdSp.x > 0.01f)) busy = true;   // progress and the badge's ring keep animating
     busy |= gWizSp.Step(gWiz ? 1.f : 0.f, dt, 230.f, 24.f);
     busy |= gWizProg.Step((float)gWizStep, dt, 160.f, 20.f);
     if (gAnim) { gWizStepT += dt; if (gWizStepT < 0.5f) busy = true; } else gWizStepT = 10.f;
@@ -5817,6 +6110,7 @@ static void Update(float dt) {
         Item& it = IT[i];
         bool vis = gCompact ? it.page == PG_COMPACT : (it.page == gPage || it.page == PG_GLOBAL || (setVis && it.page >= PG_S0 && it.page <= PG_SC));
         if (it.page == PG_SHARE) vis = gShare || gShareSp.x > 0.003f;
+        if (it.page == PG_UPD) vis = gUpdAsk || gUpdSp.x > 0.003f;
         if (it.page == PG_WIZ) vis = gWiz || gWizSp.x > 0.003f;
         if (it.page == PG_TUN) vis = gTun || gTunSp.x > 0.003f;
         if (it.page == PG_S5) vis = setVis;
@@ -8265,6 +8559,76 @@ static void BgGalDraw(const Item& it) {
         FillRR(r.x + r.w - 4, r.y + f * (r.h - bh), 2, bh, 1, Cc(255, 255, 255, 0.6f));
     }
 }
+// ================================================================== font gallery
+// Each font is shown in itself. Tiles are made from a small cache of per-font text, so the list scrolls smoothly.
+static std::unordered_map<std::wstring, IDWriteTextLayout*> gFontPrev;
+static const float FG_H = 38.f, FG_GAP = 8.f;
+static int FontGalCount() { return (int)gFonts.size() + 1; }
+static float FontGalMax(const RF& r) { int rows = (FontGalCount() + 1) / 2; return std::max(0.f, rows * (FG_H + FG_GAP) - FG_GAP - r.h); }
+static int FontGalAt(const RF& r, float x, float y) {
+    float tw = (r.w - 14.f - FG_GAP) / 2.f, lx = x - r.x, ly = y - r.y + gFontScr;
+    if (lx < 0 || y < r.y || y > r.y + r.h || lx > tw * 2 + FG_GAP) return -1;
+    int col = lx > tw + FG_GAP * 0.5f ? 1 : 0, row = (int)(ly / (FG_H + FG_GAP));
+    if (ly - row * (FG_H + FG_GAP) > FG_H) return -1;
+    int k = row * 2 + col; return k < FontGalCount() ? k : -1;
+}
+static IDWriteTextLayout* FontPrev(const std::wstring& fam, float w) {
+    std::wstring key = fam + L"|" + std::to_wstring((int)w);
+    auto it = gFontPrev.find(key); if (it != gFontPrev.end()) return it->second;
+    if (gFontPrev.size() > 700) { for (auto& kv : gFontPrev) SafeRelease(kv.second); gFontPrev.clear(); }
+    IDWriteTextFormat* f = nullptr; IDWriteTextLayout* l = nullptr;
+    if (gDW && SUCCEEDED(gDW->CreateTextFormat(fam.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.f, L"en-us", &f)) && f) {
+        f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        IDWriteInlineObject* e = nullptr; gDW->CreateEllipsisTrimmingSign(f, &e);
+        DWRITE_TRIMMING tr = { DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 }; f->SetTrimming(&tr, e);
+        gDW->CreateTextLayout(fam.c_str(), (UINT32)fam.size(), f, std::max(10.f, w), FG_H, &l);
+        SafeRelease(e); f->Release();
+    }
+    gFontPrev[key] = l;
+    return l;
+}
+static void FontPick(int k) {
+    if (k < 0) return;
+    gFontPick = k == 0 ? std::wstring() : gFonts[k - 1];
+    FontApply(); SaveIni(); Kick();
+}
+static void FontGalDraw(const Item& it) {
+    const RF& r = it.r;
+    float tw = (r.w - 14.f - FG_GAP) / 2.f;
+    D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
+    float mx = (gMX - T._31) / std::max(0.01f, T._11), my = (gMY - T._32) / std::max(0.01f, T._22);
+    gFontHover = gMX > -100 ? FontGalAt(r, mx, my) : -1;
+    int sel = 0; if (!gFontPick.empty()) for (int i = 0; i < (int)gFonts.size(); i++) if (gFonts[i] == gFontPick) { sel = i + 1; break; }
+    C->rt->PushAxisAlignedClip(Rc(r.x - 6, r.y - 2, r.w + 12, r.h + 4), D2D1_ANTIALIAS_MODE_ALIASED);
+    int r0 = std::max(0, (int)(gFontScr / (FG_H + FG_GAP))), r1 = (int)((gFontScr + r.h) / (FG_H + FG_GAP)) + 1;
+    for (int row = r0; row <= r1; row++) for (int col = 0; col < 2; col++) {
+        int k = row * 2 + col; if (k >= FontGalCount()) break;
+        float x = r.x + col * (tw + FG_GAP), y = r.y + row * (FG_H + FG_GAP) - gFontScr;
+        bool hv = k == gFontHover, on = k == sel;
+        if (hv) y -= 1.5f;
+        if (on) GlowRR(x, y, tw, FG_H, 11, 0.8f);
+        Plate(x, y, tw, FG_H, 11);
+        if (!GlassOn()) FillRR(x, y, tw, FG_H, 11, Cc(18, 18, 20));
+        if (on) FillRR(x, y, tw, FG_H, 11, Cc(255, 255, 255, 0.16f));
+        else if (hv) FillRR(x, y, tw, FG_H, 11, Cc(255, 255, 255, 0.07f));
+        if (on || hv) StrokeRR(x, y, tw, FG_H, 11, Cc(255, 255, 255, on ? 0.8f : 0.3f), 1.2f);
+        const std::wstring fam = k == 0 ? gFamAuto : gFonts[k - 1];
+        if (k == 0) Txt(L"Automatic", x + 12, y, tw - 40, FG_H, 14, 1, Cc(255, 255, 255));
+        else TxtL(FontPrev(fam, tw - 40), x + 12, y, on ? Cc(255, 255, 255) : Mix(215, 255, hv ? 1.f : 0.f));
+        if (on) {                                                       // a small check mark
+            float cx = x + tw - 18, cy = y + FG_H / 2;
+            C->rt->DrawLine(D2D1::Point2F(cx - 5, cy), D2D1::Point2F(cx - 1.5f, cy + 3.5f), B(Cc(255, 255, 255)), 2.f, gRound);
+            C->rt->DrawLine(D2D1::Point2F(cx - 1.5f, cy + 3.5f), D2D1::Point2F(cx + 5, cy - 4), B(Cc(255, 255, 255)), 2.f, gRound);
+        }
+    }
+    C->rt->PopAxisAlignedClip();
+    float mxs = FontGalMax(r);
+    if (mxs > 1.f) {
+        float bh = std::max(26.f, r.h * r.h / (r.h + mxs)), f = Clamp01(gFontScr / mxs);
+        FillRR(r.x + r.w - 4, r.y, 3, r.h, 1.5f, Cc(255, 255, 255, 0.10f));
+        FillRR(r.x + r.w - 4, r.y + f * (r.h - bh), 3, bh, 1.5f, Cc(255, 255, 255, 0.7f));
+    }
+}
 // ================================================================== cursor lens
 // Liquid glass around the mouse inside Vitality, ported from OverShifted/LiquidGlass (MIT): a squircle of
 // clear glass that bends what's under it hard at the rim and adds a soft angled glow. No grain.
@@ -8781,6 +9145,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (it.t == T_CPICK) { gCPItem = i; gCPDrag = true; CPPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
         if (it.t == T_BGGAL) { BgPick(BgGalAt(it.r, x, y)); Kick(); return 0; }
+        if (it.t == T_FONTGAL) { FontPick(FontGalAt(it.r, x, y)); return 0; }
         if (it.t == T_TUNPAD) { gTunPadDrag = i; TunPadPick(it, x, y); SetCapture(h); return 0; }
         if (it.t == T_XCOLOR) { gXCDrag = i; XColorPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
         if (it.t == T_XPREV) { gXTest = true; SetCapture(h); Kick(); return 0; }
@@ -8824,6 +9189,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gNumIdx >= 0) NumApply(true);
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
         int i = HitTest(pt.x / gS, pt.y / gS);
+        if (i >= 0 && IT[i].t == T_FONTGAL) { gFontScrT = std::max(0.f, std::min(FontGalMax(IT[i].r), gFontScrT - GET_WHEEL_DELTA_WPARAM(w) / 120.f * 64.f)); Kick(); return 0; }
         if (i >= 0 && IT[i].t == T_BGGAL) { gBgScrT = std::max(0.f, std::min(BgGalMax(IT[i].r), gBgScrT - GET_WHEEL_DELTA_WPARAM(w) / 120.f * 72.f)); Kick(); return 0; }
         if (gCompact && !gPartPop && !gColPop && pt.y / gS >= CTOP && (i < 0 || (IT[i].t != T_WHEEL && IT[i].t != T_XGAL && IT[i].t != T_XPREV))) {
             gCScrT[gCTab] = std::max(0.f, std::min(gCMax[gCTab], gCScrT[gCTab] - GET_WHEEL_DELTA_WPARAM(w) / 120.f * 72.f));
@@ -9088,7 +9454,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 4) {
             KillTimer(h, 4); SetTimer(h, 4, 30 * 60 * 1000, nullptr);
             int nowMin = (int)(time(nullptr) / 60);
-            if (SelfUpdates() && gUpdAuto && (gUpdLast <= 0 || nowMin - gUpdLast >= 12 * 60 || nowMin < gUpdLast)) StartUpdateCheck(false);
+            static bool firstCheck = true;                             // every start, then every 6 hours
+            if (SelfUpdates() && gUpdAuto && (firstCheck || gUpdLast <= 0 || nowMin - gUpdLast >= 6 * 60 || nowMin < gUpdLast)) StartUpdateCheck(false);
+            firstCheck = false;
             return 0;
         }
         if (w == 5) { KillTimer(h, 5); if (IsWindowVisible(h)) CheckRefreshHint(); return 0; }
@@ -9117,11 +9485,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         Kick();
         return 0;
     }
+    case WM_APP + 9: Kick(); return 0;                                  // update download finished (the dialog shows the result)
     case WM_APP + 5: {
         UpdRes* r = (UpdRes*)l;
         if (!r) return 0;
         gUpdState = r->state;
-        if (r->state == 2) gUpdTag = r->tag;
+        if (r->state == 2) { gUpdTag = r->tag; gUpdUrl = r->url; }
+        if (r->state == 2 && SelfUpdates() && !gUpdUrl.empty() && (r->manual || gUpdTag != gUpdSkip) && gUpdDl != 1) {
+            gUpdAsk = true; gUpdErr.clear();                            // ask: update now, later, or skip this version
+            if (!IsWindowVisible(h)) TrayBalloon(L"Vitality update available", L"Version " + gUpdTag + L" is ready. Open Vitality to update.");
+            if (r->state != 3) { gUpdLast = (int)(time(nullptr) / 60); SaveIni(); }
+            delete r; Kick();
+            return 0;
+        }
         if (r->state != 3) { gUpdLast = (int)(time(nullptr) / 60); SaveIni(); }
         if (r->state == 2 && (r->manual || gUpdTag != gUpdSeen)) {
             gUpdSeen = gUpdTag; SaveIni();
@@ -9211,7 +9587,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         for (int i = 1; av && i < ac; i++) { DWORD at = GetFileAttributesW(av[i]); if (at != INVALID_FILE_ATTRIBUTES && !(at & FILE_ATTRIBUTE_DIRECTORY)) argFile = av[i]; }
         if (av) LocalFree(av);
     }
+    bool justUpdated = wcsstr(GetCommandLineW(), L"--updated") != nullptr;
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Vitality.SingleInstance");
+    for (int tries = 0; justUpdated && GetLastError() == ERROR_ALREADY_EXISTS && tries < 100; tries++) {   // the old version is still closing
+        if (mtx) CloseHandle(mtx); Sleep(100); mtx = CreateMutexW(nullptr, TRUE, L"Vitality.SingleInstance");
+    }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND ex = FindWindowW(L"VitalityWnd", nullptr);
         if (ex && !argFile.empty()) {
@@ -9242,14 +9622,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     }
     gD2D->QueryInterface(__uuidof(ID2D1Factory1), (void**)&gD2D1);
     gD2D->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &gRound);
-    {
-        IDWriteFontCollection* sys = nullptr;
-        if (SUCCEEDED(gDW->GetSystemFontCollection(&sys, FALSE)) && sys) {
-            UINT32 idx = 0; BOOL ex = FALSE;
-            if (SUCCEEDED(sys->FindFamilyName(L"Segoe UI Variable Display", &idx, &ex)) && ex) gFam = L"Segoe UI Variable Display";
-            sys->Release();
-        }
-    }
+    WatchArm(gDW);                                                     // diagnostics for the DirectWrite crash (see "memory watch")
 
     for (int i = 0; i < NB; i++) { DEF_MOD[i] = BINDS[i].mod; DEF_VK[i] = BINDS[i].vk; }
     CalResetAll();
@@ -9262,6 +9635,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gWorker = CreateThread(nullptr, 0, Worker, nullptr, 0, &gWorkerTid);
     if (gWorker) WaitForSingleObject(gWorkerReady, 3000);
     LoadIni();
+    FontsInit();
     RememberModes();
     if (gGuardOn) GuardArm();
     gStartup = GetStartup();
@@ -9331,6 +9705,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     else { ShowWindow(win, SW_SHOW); SetForegroundWindow(win); }
 
     LARGE_INTEGER fq, last, now; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&last);
+    {   // after an update: remove the previous exe and say so
+        wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        DeleteFileW((std::wstring(exe) + L".old").c_str());
+        if (wcsstr(GetCommandLineW(), L"--updated")) { gUpdState = 1; ShowToast(L"UPDATED", std::wstring(L"You're on ") + APP_VER, -1.f); }
+    }
     MSG msg;
     bool wantFrame = true;
     for (;;) {
