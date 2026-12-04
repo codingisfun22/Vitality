@@ -26,13 +26,14 @@ Vitality is a small, single-file Windows app (C++, Direct2D) that controls the s
 - **Zoom lens.** A click-through magnifier on a hotkey: GPU Lanczos upscaling with contrast-adaptive sharpening, round or rectangular, from 40 px up to 1200 px, fixed in the middle or following your mouse. Borderless and windowed games.
 - **Exact values and max ranges.** Right-click any slider to type a number. Turn on Max ranges to unlock every slider past the safe limits.
 - **Safe exit.** Closing, signing out or shutting down restores your screens. A tiny watchdog also restores gamma and vibrance if Vitality crashes or is ended from Task Manager.
+- **Crash reports.** If Vitality ever crashes, a short report and a minidump are saved to `%LOCALAPPDATA%\Vitality\crashes` (Settings > General > CRASH REPORTS), the screens are restored and you can restart it in one click.
 - **Update checker.** Tells you when a new release is out (header button, tray notification, Settings > About).
 - **Compact mode.** Every page in a small window: an icon tab bar, tabs that slide, and each tab scrolls on its own.
 - **Rebindable global hotkeys,** tray icon with a profile menu, start with Windows, smooth screen transitions, animations pause while the window is hidden.
 
 ## Download
 
-Grab `Vitality.exe` from the [Releases](../../releases) page (or [`bin/Vitality.exe`](bin/Vitality.exe)) and run it. The full source is in this repo and attached to every release. There is no installer. Settings are saved to `vitality.ini` next to the exe.
+Grab `Vitality.exe` from the [Releases](../../releases) page (or [`bin/Vitality.exe`](bin/Vitality.exe)) and run it. The full source is in this repo and attached to every release. There is no installer. Settings are saved to `%APPDATA%\Vitality\vitality.ini` (settings from older versions next to the exe are copied over once; put an empty file named `portable` next to the exe to keep them there instead).
 
 Windows SmartScreen may warn about an unsigned app: click **More info**, then **Run anyway**.
 

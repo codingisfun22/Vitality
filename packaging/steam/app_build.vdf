@@ -1,0 +1,11 @@
+"AppBuild"
+{
+	"AppID"		"REPLACE_APP_ID"
+	"Desc"		"Vitality 1.2.0"
+	"ContentRoot"	"..\content\"
+	"BuildOutput"	"..\output\"
+	"Depots"
+	{
+		"REPLACE_DEPOT_ID"	"depot_build.vdf"
+	}
+}

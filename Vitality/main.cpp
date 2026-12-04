@@ -16,6 +16,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <dbghelp.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <d2d1.h>
@@ -38,12 +40,15 @@
 #include <unordered_map>
 #include <functional>
 #include <climits>
+#include <exception>
 #include <cstring>
 #include <cstdlib>
 #include <cwchar>
 #include <cwctype>
 #include <cmath>
 #include <ctime>
+#include <cstdarg>
+#include <cstdio>
 
 #pragma comment(lib, "d2d1.lib")
 #pragma comment(lib, "d3d11.lib")
@@ -650,7 +655,9 @@ static HANDLE gEvt = nullptr, gWorkerReady = nullptr, gWorker = nullptr;
 static AState gPending; static bool gPendingForce = false, gQuit = false;
 static AState gLastPosted; static bool gPostedOnce = false;
 
+static void CrashThreadInit();
 static DWORD WINAPI Worker(LPVOID) {
+    CrashThreadInit();
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     bool magReady = magInitP && magUninitP && magSetP && magInitP();
     gMagOk = magReady;
@@ -754,13 +761,13 @@ static void PostState(const AState& s, bool force) {
 // (crash, Task Manager), it puts every screen's gamma and GPU vibrance back to how they were.
 // The color layer needs nothing: Windows removes it when the process ends.
 struct GuardShm {
-    LONG clean, nMon, nGpu, pad;
+    LONG clean, nMon, nGpu, crashed;
     wchar_t dev[MAXMON][32]; WORD ramp[MAXMON][3][256]; BYTE rampOk[MAXMON];
     int gpuVendor[4], gpuOrig[4]; wchar_t gpuName[4][96];
     DWORD modeW[MAXMON], modeH[MAXMON], modeHz[MAXMON], modeFix[MAXMON]; BYTE modeOk[MAXMON];
 };
 struct StartMode; static void GuardModes(GuardShm* g);
-static HANDLE gGuardMap = nullptr, gGuardProc = nullptr; static GuardShm* gGuardShm = nullptr; static bool gGuardOn = true;
+static HANDLE gGuardMap = nullptr, gGuardProc = nullptr; static GuardShm* gGuardShm = nullptr; static bool gGuardOn = true; static GuardShm* gGuardShmCrash = nullptr;
 static void CopyW(wchar_t* dst, size_t cap, const std::wstring& s) {
     size_t n = std::min(cap - 1, s.size()); memcpy(dst, s.c_str(), n * sizeof(wchar_t)); dst[n] = 0;
 }
@@ -772,6 +779,7 @@ static void GuardArm() {
         gGuardShm = (GuardShm*)MapViewOfFile(gGuardMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(GuardShm));
         if (!gGuardShm) return;
         memset(gGuardShm, 0, sizeof(GuardShm));
+        gGuardShmCrash = gGuardShm;
         int n = std::min((int)MON.size(), MAXMON);
         for (int i = 0; i < n; i++) {
             CopyW(gGuardShm->dev[i], 32, MON[i].dev);
@@ -797,6 +805,158 @@ static void GuardArm() {
     }
 }
 static void GuardDisarm() { if (gGuardShm) InterlockedExchange(&gGuardShm->clean, 1); }
+
+// ================================================================== crash reports
+// If Vitality ever crashes, a short report (what went wrong and where) and a minidump are written to
+// %LOCALAPPDATA%\Vitality\crashes. The watchdog then puts the screens back and offers a restart.
+// Everything the crash path needs is prepared at startup, so it never has to load or allocate much.
+typedef BOOL (WINAPI *PFN_MDWD)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION, PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+typedef BOOL (WINAPI *PFN_SW64)(DWORD, HANDLE, HANDLE, LPSTACKFRAME64, PVOID, PREAD_PROCESS_MEMORY_ROUTINE64, PFUNCTION_TABLE_ACCESS_ROUTINE64, PGET_MODULE_BASE_ROUTINE64, PTRANSLATE_ADDRESS_ROUTINE64);
+typedef BOOL (WINAPI *PFN_SYMINIT)(HANDLE, PCSTR, BOOL);
+typedef DWORD (WINAPI *PFN_SYMOPT)(DWORD);
+typedef BOOL (WINAPI *PFN_SYMFROM)(HANDLE, DWORD64, PDWORD64, PSYMBOL_INFO);
+static PFN_MDWD pMiniDump = nullptr; static PFN_SW64 pStackWalk = nullptr; static PFN_SYMINIT pSymInit = nullptr; static PFN_SYMOPT pSymOpt = nullptr;
+static PFN_SYMFROM pSymFrom = nullptr; static PFUNCTION_TABLE_ACCESS_ROUTINE64 pSymFta = nullptr; static PGET_MODULE_BASE_ROUTINE64 pSymMb = nullptr;
+static wchar_t gCrashDir[MAX_PATH] = {}; static char gCrashOs[96] = "Windows";
+static DWORD gMainTid = 0, gWorkerTid = 0; static volatile LONG gVidTid = 0;
+static void CrashState(char* out, size_t cap);                         // what Vitality was showing (defined near the end)
+static bool CrashDirInit() {                                            // %LOCALAPPDATA%\Vitality\crashes
+    wchar_t b[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0, b))) return false;
+    std::wstring d = std::wstring(b) + L"\\Vitality"; CreateDirectoryW(d.c_str(), nullptr);
+    d += L"\\crashes"; CreateDirectoryW(d.c_str(), nullptr);
+    if (d.size() >= MAX_PATH - 40) return false;
+    wcscpy(gCrashDir, d.c_str());
+    return true;
+}
+static void CrashPrune() {                                              // keep the newest 10 reports
+    std::vector<std::wstring> names; WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW((std::wstring(gCrashDir) + L"\\crash-*").c_str(), &fd);
+    if (f == INVALID_HANDLE_VALUE) return;
+    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName); } while (FindNextFileW(f, &fd));
+    FindClose(f);
+    std::sort(names.begin(), names.end());                              // names carry the date, oldest first
+    size_t keep = 20;                                                   // 10 reports = 10 .txt + 10 .dmp
+    for (size_t i = 0; i + keep < names.size(); i++) DeleteFileW((std::wstring(gCrashDir) + L"\\" + names[i]).c_str());
+}
+static void CrashPut(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
+    if (n + 1 >= cap) return;
+    va_list a; va_start(a, fmt); int k = vsnprintf(buf + n, cap - n, fmt, a); va_end(a);
+    if (k > 0) n = std::min(cap - 1, n + (size_t)k);
+}
+static const char* CrashName(DWORD c) {
+    switch (c) {
+    case EXCEPTION_ACCESS_VIOLATION: return "access violation (used memory that isn't there)";
+    case EXCEPTION_STACK_OVERFLOW: return "stack overflow";
+    case EXCEPTION_INT_DIVIDE_BY_ZERO: return "divide by zero";
+    case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal instruction";
+    case EXCEPTION_IN_PAGE_ERROR: return "in-page error (file or disk)";
+    case EXCEPTION_ARRAY_BOUNDS_EXCEEDED: return "array bounds";
+    case EXCEPTION_DATATYPE_MISALIGNMENT: return "misaligned data";
+    case EXCEPTION_PRIV_INSTRUCTION: return "privileged instruction";
+    case 0xC0000409: return "stack buffer overrun / fast fail";
+    case 0xC0000374: return "heap corruption";
+    case 0xE06D7363: return "unhandled C++ exception";
+    case 0xE0000BAD: return "std::terminate (uncaught exception)";
+    }
+    return "unknown";
+}
+static void CrashWhere(DWORD64 a, char* out, size_t cap) {
+    HMODULE m = nullptr; char mod[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)(ULONG_PTR)a, &m) && m) {
+        char full[MAX_PATH] = {};
+        if (GetModuleFileNameA(m, full, MAX_PATH)) { const char* b = strrchr(full, '\\'); strncpy(mod, b ? b + 1 : full, MAX_PATH - 1); mod[MAX_PATH - 1] = 0; }
+    }
+    char sym[300] = "";
+    if (pSymFrom) {
+        static DWORD64 sbuf[(sizeof(SYMBOL_INFO) + 256 + 7) / 8];
+        SYMBOL_INFO* si = (SYMBOL_INFO*)sbuf; memset(sbuf, 0, sizeof sbuf); si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 255;
+        DWORD64 disp = 0;
+        if (pSymFrom(GetCurrentProcess(), a, &disp, si)) snprintf(sym, sizeof sym, "   %s +0x%llx", si->Name, (unsigned long long)disp);
+    }
+    snprintf(out, cap, "%s+0x%llx%s", mod, (unsigned long long)(a - (DWORD64)(ULONG_PTR)m), sym);
+}
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) { Sleep(20000); return EXCEPTION_EXECUTE_HANDLER; }   // another thread is already writing the report
+    if (gGuardShmCrash) InterlockedExchange(&gGuardShmCrash->crashed, 1);
+    if (!gCrashDir[0] || !ep || !ep->ExceptionRecord) return EXCEPTION_EXECUTE_HANDLER;
+    SYSTEMTIME st; GetLocalTime(&st);
+    static wchar_t base[MAX_PATH + 64], path[MAX_PATH + 80];
+    swprintf(base, MAX_PATH + 64, L"%ls\\crash-%04u%02u%02u-%02u%02u%02u", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    if (pMiniDump) {
+        swprintf(path, MAX_PATH + 80, L"%ls.dmp", base);
+        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            MINIDUMP_EXCEPTION_INFORMATION mi; mi.ThreadId = GetCurrentThreadId(); mi.ExceptionPointers = ep; mi.ClientPointers = FALSE;
+            pMiniDump(GetCurrentProcess(), GetCurrentProcessId(), f, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory), &mi, nullptr, nullptr);
+            CloseHandle(f);
+        }
+    }
+    static char txt[24576]; size_t n = 0; const size_t cap = sizeof txt;
+    static char where[512];
+    const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+    DWORD tid = GetCurrentThreadId();
+    const char* th = tid == gMainTid ? "main (window)" : tid == gWorkerTid ? "worker (screen color)" : tid == (DWORD)gVidTid ? "video backdrop" : "other";
+    CrashPut(txt, cap, n, "Vitality crash report\r\n%04u-%02u-%02u %02u:%02u:%02u   %s\r\n\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, gCrashOs);
+    CrashPut(txt, cap, n, "What:   0x%08lX  %s\r\n", (unsigned long)er->ExceptionCode, CrashName(er->ExceptionCode));
+    CrashWhere((DWORD64)(ULONG_PTR)er->ExceptionAddress, where, sizeof where);
+    CrashPut(txt, cap, n, "Where:  %s\r\n", where);
+    if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
+        CrashPut(txt, cap, n, "        tried to %s address 0x%llx\r\n", er->ExceptionInformation[0] == 1 ? "write" : er->ExceptionInformation[0] == 8 ? "run" : "read", (unsigned long long)er->ExceptionInformation[1]);
+    CrashPut(txt, cap, n, "Thread: %s (id %lu)\r\n", th, (unsigned long)tid);
+    { static char state[1024]; state[0] = 0; CrashState(state, sizeof state); CrashPut(txt, cap, n, "State:  %s\r\n", state); }
+    CrashPut(txt, cap, n, "\r\nCall stack:\r\n");
+    if (pStackWalk && pSymFta && pSymMb && ep->ContextRecord) {
+        if (pSymOpt) pSymOpt(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
+        if (pSymInit) pSymInit(GetCurrentProcess(), nullptr, TRUE);
+        static CONTEXT ctx; ctx = *ep->ContextRecord;
+        STACKFRAME64 sf; memset(&sf, 0, sizeof sf); DWORD mach;
+#if defined(_M_X64) || defined(__x86_64__)
+        mach = IMAGE_FILE_MACHINE_AMD64; sf.AddrPC.Offset = ctx.Rip; sf.AddrFrame.Offset = ctx.Rbp; sf.AddrStack.Offset = ctx.Rsp;
+#elif defined(_M_ARM64) || defined(__aarch64__)
+        mach = IMAGE_FILE_MACHINE_ARM64; sf.AddrPC.Offset = ctx.Pc; sf.AddrFrame.Offset = ctx.Fp; sf.AddrStack.Offset = ctx.Sp;
+#else
+        mach = IMAGE_FILE_MACHINE_I386; sf.AddrPC.Offset = ctx.Eip; sf.AddrFrame.Offset = ctx.Ebp; sf.AddrStack.Offset = ctx.Esp;
+#endif
+        sf.AddrPC.Mode = sf.AddrFrame.Mode = sf.AddrStack.Mode = AddrModeFlat;
+        for (int i = 0; i < 48; i++) {
+            if (!pStackWalk(mach, GetCurrentProcess(), GetCurrentThread(), &sf, &ctx, nullptr, pSymFta, pSymMb, nullptr) || !sf.AddrPC.Offset) break;
+            CrashWhere(sf.AddrPC.Offset, where, sizeof where);
+            CrashPut(txt, cap, n, "  %2d  %s\r\n", i, where);
+        }
+    } else CrashPut(txt, cap, n, "  (dbghelp.dll not available)\r\n");
+    CrashPut(txt, cap, n, "\r\nIf you report this, send this file and the .dmp next to it.\r\n");
+    swprintf(path, MAX_PATH + 80, L"%ls.txt", base);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static void CrashTerminate() { RaiseException(0xE0000BAD, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
+static void CrashThreadInit() {                                         // per thread: room to report a stack overflow, and catch std::terminate
+    ULONG g = 64 * 1024; SetThreadStackGuarantee(&g);
+    std::set_terminate(CrashTerminate);
+}
+static void CrashInit() {
+    gMainTid = GetCurrentThreadId();
+    if (!CrashDirInit()) return;
+    HMODULE dh = LoadLibraryW(L"dbghelp.dll");
+    if (dh) {
+        pMiniDump = (PFN_MDWD)GetProcAddress(dh, "MiniDumpWriteDump"); pStackWalk = (PFN_SW64)GetProcAddress(dh, "StackWalk64");
+        pSymInit = (PFN_SYMINIT)GetProcAddress(dh, "SymInitialize"); pSymOpt = (PFN_SYMOPT)GetProcAddress(dh, "SymSetOptions");
+        pSymFrom = (PFN_SYMFROM)GetProcAddress(dh, "SymFromAddr");
+        pSymFta = (PFUNCTION_TABLE_ACCESS_ROUTINE64)GetProcAddress(dh, "SymFunctionTableAccess64"); pSymMb = (PGET_MODULE_BASE_ROUTINE64)GetProcAddress(dh, "SymGetModuleBase64");
+    }
+    {   // the real Windows version (GetVersionEx lies to apps without a manifest)
+        typedef LONG (WINAPI *PFN_RGV)(OSVERSIONINFOW*);
+        PFN_RGV rgv = (PFN_RGV)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+        OSVERSIONINFOW v; memset(&v, 0, sizeof v); v.dwOSVersionInfoSize = sizeof v;
+        if (rgv && rgv(&v) == 0) snprintf(gCrashOs, sizeof gCrashOs, "Windows %lu.%lu build %lu", (unsigned long)v.dwMajorVersion, (unsigned long)v.dwMinorVersion, (unsigned long)v.dwBuildNumber);
+    }
+    SetUnhandledExceptionFilter(CrashFilter);
+    CrashThreadInit();
+    CrashPrune();
+}
 static void InitNvapi(); static void InitAdl(); static void InitMonitors();
 static int GuardMain(DWORD pid) {
     HANDLE pr = OpenProcess(SYNCHRONIZE, FALSE, pid);
@@ -832,6 +992,15 @@ static int GuardMain(DWORD pid) {
             for (int j = 0; j < g->nGpu && j < 4; j++) if (g->gpuVendor[j] == NV[d].vendor && NV[d].name == g->gpuName[j]) { k = j; break; }
             if (k < 0 && (int)d < g->nGpu && g->gpuVendor[d] == NV[d].vendor) k = (int)d;
             if (k >= 0) SetVib(NV[d], std::max(NV[d].mn, std::min(NV[d].mx, g->gpuOrig[k])));
+        }
+    }
+    if (g->crashed) {                                                   // a real crash (not Task Manager): say so and offer a restart
+        std::wstring msg = L"Vitality closed unexpectedly.\n\nYour screens, colors and mouse cursor have been put back.";
+        if (CrashDirInit()) msg += L"\n\nA crash report was saved in:\n" + std::wstring(gCrashDir);
+        msg += L"\n\nStart Vitality again?";
+        if (MessageBoxW(nullptr, msg.c_str(), L"Vitality", MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) == IDYES) {
+            wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            ShellExecuteW(nullptr, L"open", exe, nullptr, nullptr, SW_SHOWNORMAL);
         }
     }
     return 0;
@@ -881,6 +1050,39 @@ static std::wstring BindText(const Bind& b) {
 
 // ================================================================== INI + startup
 static const wchar_t* APP_VER = L"1.2.0";
+// Where this copy came from. Steam and the Microsoft Store update the app themselves, so the
+// GitHub update check is off there; the Store build also can't use the Run key or HKLM.
+enum { CH_DIRECT, CH_STEAM, CH_STORE };
+static int gChannel = CH_DIRECT;
+static void DetectChannel() {
+    typedef LONG (WINAPI *PFN_GCPFN)(UINT32*, PWSTR);
+    PFN_GCPFN gcp = (PFN_GCPFN)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetCurrentPackageFullName");
+    UINT32 len = 0;
+    if (gcp && gcp(&len, nullptr) == ERROR_INSUFFICIENT_BUFFER) { gChannel = CH_STORE; return; }   // running from an MSIX package
+    wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring e = exe; for (auto& ch : e) ch = (wchar_t)towlower(ch);
+    std::wstring dir = e.substr(0, e.find_last_of(L"\\/") + 1);
+    if (e.find(L"\\steamapps\\") != std::wstring::npos || GetEnvironmentVariableW(L"SteamAppId", nullptr, 0) > 0 ||
+        GetFileAttributesW((dir + L"steam_appid.txt").c_str()) != INVALID_FILE_ATTRIBUTES) gChannel = CH_STEAM;
+}
+static bool SelfUpdates() { return gChannel == CH_DIRECT; }          // only the GitHub download checks GitHub
+// Settings live in %APPDATA%\Vitality (never next to the exe: Program Files, Steam and the Store
+// install folders are read-only). A file named "portable" next to the exe keeps the old behaviour.
+static std::wstring PickIniPath() {
+    wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir = exe; dir = dir.substr(0, dir.find_last_of(L"\\/") + 1);
+    std::wstring old = dir + L"vitality.ini";
+    if (gChannel == CH_DIRECT && (GetFileAttributesW((dir + L"portable").c_str()) != INVALID_FILE_ATTRIBUTES ||
+                                  GetFileAttributesW((dir + L"portable.txt").c_str()) != INVALID_FILE_ATTRIBUTES)) return old;
+    wchar_t b[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA | CSIDL_FLAG_CREATE, nullptr, 0, b))) return old;
+    std::wstring d = std::wstring(b) + L"\\Vitality"; CreateDirectoryW(d.c_str(), nullptr);
+    std::wstring ini = d + L"\\vitality.ini";
+    if (GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES && GetFileAttributesW(old.c_str()) != INVALID_FILE_ATTRIBUTES)
+        CopyFileW(old.c_str(), ini.c_str(), TRUE);                      // bring settings over from older versions
+    return ini;
+}
+static void OpenCrashFolder() { if (gCrashDir[0] || CrashDirInit()) ShellExecuteW(nullptr, L"open", gCrashDir, nullptr, nullptr, SW_SHOWNORMAL); }
 static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2 update available, 3 failed, 4 checking
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
 static bool gResStretch = false, gResRaw = false;
@@ -961,7 +1163,7 @@ static DWORD gSaveDue = 0;
 static void SaveIni() { gSaveDue = GetTickCount() + 600; if (!gSaveDue) gSaveDue = 1; }
 static void LoadIni() {
     TuneRanges();
-    int n = RI(L"App", L"Count", 0);
+    int n = std::max(0, std::min(200, RI(L"App", L"Count", 0)));
     for (int i = 0; i < n; i++) {
         std::wstring sec = L"Prof" + std::to_wstring(i);
         Profile p = NewProfile(RS(sec.c_str(), L"Name"));
@@ -1139,6 +1341,7 @@ static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; } 
 static float GCard() { return GlassOn() ? 0.86f * (1.f - gGlassPanel / 100.f * 0.88f) : 0.86f; }
 static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy();
 static ID2D1Image* LensBegin(); static void LensEnd(ID2D1Image* back); static bool LensUpdate(float dt); static void LensFree();
+static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop(bool pushed); static bool gGlFrame = false;
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow); static void GlFree();
 struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
@@ -2479,6 +2682,7 @@ static int VerCmp(const std::wstring& a, const std::wstring& b) {
     return 0;
 }
 static DWORD WINAPI UpdThread(LPVOID p) {
+    CrashThreadInit();
     UpdRes* r = new UpdRes(); r->manual = p != nullptr; r->state = 3;
     HINTERNET ses = WinHttpOpen(L"Vitality-UpdateCheck", 4 /* automatic proxy */, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!ses) ses = WinHttpOpen(L"Vitality-UpdateCheck", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -3345,6 +3549,9 @@ static void BuildUI() {
         float lx = SPX + 30, rx = SPX + 450, cw = 380;
         LB(PG_S1, lx, SPY + 108, cw, 22, L"Startup and tray", 1);
         TG(PG_S1, lx, SPY + 136, cw, L"Start with Windows", false, []() { return gStartup ? 1 : 0; }, [](int v) { gStartup = v != 0; SetStartup(gStartup); });
+        IT.back().shown = []() { return gChannel != CH_STORE; };
+        BT(PG_S1, lx, SPY + 138, cw, 30, L"START WITH WINDOWS...", []() { ShellExecuteW(nullptr, L"open", L"ms-settings:startupapps", nullptr, nullptr, SW_SHOWNORMAL); }, 1);
+        IT.back().shown = []() { return gChannel == CH_STORE; };
         TG(PG_S1, lx, SPY + 172, cw, L"Start hidden in tray", false, []() { return gStartHidden ? 1 : 0; }, [](int v) { gStartHidden = v != 0; });
         TG(PG_S1, lx, SPY + 208, cw, L"Close button hides to tray", false, []() { return gCloseTray ? 1 : 0; }, [](int v) { gCloseTray = v != 0; });
         LB(PG_S1, lx, SPY + 252, cw, 22, L"Keeping your colors", 1);
@@ -3360,6 +3567,8 @@ static void BuildUI() {
         TG(PG_S1, rx, SPY + 280, cw, L"Screen matching (from Match screens)", false, []() { return gCalOn ? 1 : 0; }, [](int v) { gCalOn = v != 0; });
         TG(PG_S1, rx, SPY + 316, cw, L"Max ranges (unlock every slider)", false, []() { return gExt ? 1 : 0; }, [](int v) { gExt = v != 0; gRebuild = true; SaveIni(); });
         BT(PG_S1, rx, SPY + 356, 220, 30, L"UNLOCK FULL GAMMA", UnlockGamma);
+        IT.back().shown = []() { return gChannel != CH_STORE; };
+        BT(PG_S1, rx + 232, SPY + 356, cw - 232, 30, L"CRASH REPORTS", OpenCrashFolder);
         // appearance
         LB(PG_S2, lx, SPY + 108, cw, 22, L"Motion", 1);
         TG(PG_S2, lx, SPY + 134, cw, L"Animations", false, []() { return gAnim ? 1 : 0; }, [](int v) { gAnim = v != 0; });
@@ -3381,12 +3590,18 @@ static void BuildUI() {
         LB(PG_S3, lx, SPY + 114, cw, 32, L"", 5, []() { return std::wstring(L"Vitality ") + APP_VER; });
         LB(PG_S3, lx, SPY + 150, cw, 18, L"by slep  \u00B7  made with Claude  \u00B7  MIT license", 2);
         LB(PG_S3, lx, SPY + 184, cw, 24, L"", 1, []() { return UpdText(); });
+        IT.back().shown = []() { return SelfUpdates(); };
         TG(PG_S3, lx, SPY + 216, cw, L"Check for updates automatically", false, []() { return gUpdAuto ? 1 : 0; }, [](int v) { gUpdAuto = v != 0; SaveIni(); });
+        IT.back().shown = []() { return SelfUpdates(); };
         BT(PG_S3, lx, SPY + 262, 140, 30, L"CHECK NOW", []() { StartUpdateCheck(true); });
+        IT.back().shown = []() { return SelfUpdates(); };
         BT(PG_S3, lx + 152, SPY + 262, 228, 30, L"", OpenUpdatePage, 1);
         IT.back().dyn = []() { return gUpdState == 2 ? L"DOWNLOAD " + gUpdTag : std::wstring(L"OPEN RELEASES PAGE"); };
+        IT.back().shown = []() { return SelfUpdates(); };
         LB(PG_S3, lx, SPY + 304, cw, 44, L"The check only asks GitHub for the newest version number. Nothing about you or your PC is sent.", 2);
-        IT.back().r.h = 40;
+        IT.back().r.h = 40; IT.back().shown = []() { return SelfUpdates(); };
+        LB(PG_S3, lx, SPY + 184, cw, 44, L"", 2, []() { return gChannel == CH_STEAM ? std::wstring(L"Updates arrive automatically through Steam.") : std::wstring(L"Updates arrive automatically through the Microsoft Store."); });
+        IT.back().r.h = 40; IT.back().shown = []() { return !SelfUpdates(); };
         // glass tab
         TG(PG_S4, lx, SPY + 114, cw, L"Glass mode\nSee-through window, solid controls", false, []() { return gGlass ? 1 : 0; },
            [](int v) { gGlass = v != 0; if (gGlass && gGlassBlur == 0) gGlassBlur = 3; ApplyBackdrop(); SaveIni(); Kick(); if (gGlass && !gCompActive) ShowToast(L"GLASS", L"Needs Windows 8 or newer", -1.f); });
@@ -3675,6 +3890,7 @@ static void DrawGrain(float w, float h, float op) {
     gGrainBr->SetOpacity(op);
     rt->FillRectangle(D2D1::RectF(0, 0, w, h), gGrainBr);
 }
+static void GrainReset() { SafeRelease(gGrainBr); SafeRelease(gGrainBmp); gGrainRT = nullptr; }
 static void Plate(float x, float y, float w, float h, float r) { if (GlassOn()) FillRR(x, y, w, h, r, Cc(14, 14, 16, 0.93f)); }
 static void DrawItem(Item& it, int idx) {
     const RF& r = it.r;
@@ -4880,6 +5096,8 @@ static std::wstring ItemTip(const Item& it) {
             { L"Screen matching (from Match screens)", L"Turns the Match screens corrections on or off." },
             { L"Auto-switch profile by window title", L"Switch profiles automatically when a matching game or app is in front." },
             { L"UNLOCK FULL GAMMA", L"Removes Windows' limit on how far gamma can go. Needs a restart." },
+            { L"CRASH REPORTS", L"Opens the folder where Vitality saves a report if it ever crashes. Send one with a bug report." },
+            { L"START WITH WINDOWS...", L"Opens Windows' Startup apps page, where you can turn Vitality on." },
             { L"RESET KEYBINDS", L"All shortcuts back to default." },
             { L"On screen", L"Show the crosshair on your screen." }, { L"DONE", L"Close." },
         };
@@ -5038,8 +5256,10 @@ static void RenderMain() {
     ID2D1RenderTarget* rt = gUseSwap ? (ID2D1RenderTarget*)gDC : (ID2D1RenderTarget*)gHwndRT;
     if (!rt) return;
     C = &gMainCtx;
+    gGlFrame = false;
     rt->BeginDraw();
     ID2D1Image* lensBack = gUseSwap ? LensBegin() : nullptr;          // cursor lens: draw the frame offscreen first
+    LensHoleBuild();
     rt->SetTransform(D2D1::Matrix3x2F::Identity());
     if (GlassOn()) {
         unsigned tc = (unsigned)gGlassTint; float ta = (tc >> 24) / 255.f;
@@ -5049,7 +5269,7 @@ static void RenderMain() {
     bool liq = BdDraw();                                               // backdrop: a live wallpaper behind the panels
     if (GlassOn()) {                                                    // frost haze + film grain
         if (gGlassFrost > 0 && !liq) rt->FillRectangle(D2D1::RectF(0, 0, LWd(), LHt()), B(D2D1::ColorF(1, 1, 1, gGlassFrost / 100.f * 0.26f)));
-        if (gGlassGrain > 0) DrawGrain(LWd(), LHt(), gGlassGrain / 100.f * 0.55f);
+        if (gGlassGrain > 0) { bool hp = LensHolePush(); DrawGrain(LWd(), LHt(), gGlassGrain / 100.f * 0.55f); LensHolePop(hp); }
     }
     float sh = Ease(gShowT) * Ease(gModeT);
     bool fadeLayer = GlassOn() && gUseSwap && gDC && sh < 0.999f;      // fade with real transparency instead of black
@@ -5168,7 +5388,7 @@ static void RenderMain() {
     if (gUseSwap) {
         HRESULT pr = hr == D2DERR_RECREATE_TARGET ? hr : gSwap->Present(1, 0);
         if (hr == D2DERR_RECREATE_TARGET || pr == DXGI_ERROR_DEVICE_REMOVED || pr == DXGI_ERROR_DEVICE_RESET) gUseSwap = false;
-    } else if (hr == D2DERR_RECREATE_TARGET) { ReleaseCtx(gMainCtx); SafeRelease(gHwndRT); }
+    } else if (hr == D2DERR_RECREATE_TARGET) { ReleaseCtx(gMainCtx); SafeRelease(gHwndRT); GrainReset(); }
 }
 
 // ================================================================== live state (smooth screen transitions)
@@ -5276,6 +5496,9 @@ static void Update(float dt) {
     bool busy = false;
     if (gRebuild) {
         gRebuild = false; gNumIdx = -1; gHot = gDown = gDrag = -1;
+        // any drag that pointed at an item of the old list must end: the new list has different items
+        if (gTunPadDrag >= 0 || gXCDrag >= 0 || gWDrag >= 0 || gCPDrag || gXGDrag) ReleaseCapture();
+        gTunPadDrag = gXCDrag = gWDrag = gXGItem = gCPItem = gTipIdx = -1; gCPDrag = false; gXGDrag = false;
         BuildUI(); gTabClock = 10.f;
     }
     if (gNumIdx >= 0) { busy = true; gCaretT += dt; }
@@ -6455,7 +6678,7 @@ static void ReleaseSwap() {
     if (gDC) gDC->SetTarget(nullptr);
     SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev);
     if (gSwapWait) { CloseHandle(gSwapWait); gSwapWait = nullptr; }
-    BdFree(); LensFree(); GlFree();
+    BdFree(); LensFree(); GlFree(); GrainReset();
     SafeRelease(gDcVis); SafeRelease(gDcTgt); SafeRelease(gDcDev); gCompActive = false;
     SafeRelease(gSwap); SafeRelease(gD3D);
     gUseSwap = false;
@@ -6561,8 +6784,12 @@ static std::wstring BgName(int id) { BgBuildList(); return id >= 0 && id < (int)
 static int BgFind(const std::wstring& n) { BgBuildList(); for (int i = 0; i < (int)BGS.size(); i++) if (BGS[i].n == n) return i; return 1; }
 // ---- your own picture or video
 static std::vector<UINT32> gBgPx; static int gBgW = 0, gBgH = 0; static ID2D1Bitmap1* gBgBmp = nullptr; static bool gBgNew = false;
-static HANDLE gVidTh = nullptr; static volatile LONG gVidStop = 0, gVidPause = 1, gVidFresh = 0, gVidFail = 0;
-static CRITICAL_SECTION gVidCs; static bool gVidCsOk = false; static std::vector<UINT32> gVidPx; static int gVidW = 0, gVidH = 0; static std::wstring gVidPath;
+static HANDLE gVidTh = nullptr; static volatile LONG gVidPause = 1, gVidFresh = 0, gVidFail = 0;
+// Each video thread gets its own copy of the path and its own stop flag; the last of the two owners frees it.
+struct VidCtx { std::wstring path; volatile LONG stop; volatile LONG refs; };
+static VidCtx* gVidCtx = nullptr;
+static void VidCtxRelease(VidCtx* c) { if (c && InterlockedDecrement(&c->refs) == 0) delete c; }
+static CRITICAL_SECTION gVidCs; static bool gVidCsOk = false; static std::vector<UINT32> gVidPx; static int gVidW = 0, gVidH = 0;
 
 static bool BdActive() { return GlassOn() && gGlassBlur == 3 && gUseSwap && gDC; }
 static void BdFree() {
@@ -6644,6 +6871,7 @@ static void BgCover(ID2D1Bitmap1* bmp, float x0, float y0, float w, float h) {
 }
 // Paints backdrop `id` into the rect. Everything scales with the rect so thumbnails look like the real thing.
 static void BgPaint(int id, float x0, float y0, float w, float h, float t) {
+    if (!(w > 2.f && h > 2.f && w < 20000.f && h < 20000.f) || !std::isfinite(t)) return;   // every pattern steps by its size
     BgBuildList();
     if (id < 0 || id >= (int)BGS.size()) id = 1;
     if (id == 0 && !gBgBmp) id = 1;
@@ -7304,15 +7532,20 @@ static bool BgIsMedia(const std::wstring& p) {
     for (auto v : ix) if (e == v) return true;
     return false;
 }
-static void VidStop() {
-    if (gVidTh) { InterlockedExchange(&gVidStop, 1); WaitForSingleObject(gVidTh, 3000); CloseHandle(gVidTh); gVidTh = nullptr; }
-    InterlockedExchange(&gVidStop, 0); InterlockedExchange(&gVidFresh, 0);
+static void VidStop(DWORD waitMs = 3000) {
+    if (gVidCtx) InterlockedExchange(&gVidCtx->stop, 1);
+    if (gVidTh) { WaitForSingleObject(gVidTh, waitMs); CloseHandle(gVidTh); gVidTh = nullptr; }   // a slow thread finishes on its own later
+    VidCtxRelease(gVidCtx); gVidCtx = nullptr;
+    InterlockedExchange(&gVidFresh, 0);
 }
-static DWORD WINAPI VidThread(LPVOID) {
+static void CrashThreadInit();
+static DWORD WINAPI VidThread(LPVOID arg) {
+    VidCtx* ctx = (VidCtx*)arg;
+    CrashThreadInit(); InterlockedExchange(&gVidTid, (LONG)GetCurrentThreadId());
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IMFAttributes* at = nullptr; IMFSourceReader* rd = nullptr;
     HRESULT hr = MFCreateAttributes(&at, 1);
-    if (SUCCEEDED(hr)) { at->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE); hr = MFCreateSourceReaderFromURL(gVidPath.c_str(), at, &rd); }
+    if (SUCCEEDED(hr)) { at->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE); hr = MFCreateSourceReaderFromURL(ctx->path.c_str(), at, &rd); }
     SafeRelease(at);
     const DWORD VS = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
     UINT32 nw = 0, nh = 0, w = 0, h = 0;
@@ -7334,11 +7567,11 @@ static DWORD WINAPI VidThread(LPVOID) {
         }
         if (SUCCEEDED(hr)) { IMFMediaType* ct = nullptr; if (SUCCEEDED(rd->GetCurrentMediaType(VS, &ct))) { MFGetAttributeSize(ct, MF_MT_FRAME_SIZE, &w, &h); ct->Release(); } }
     }
-    if (FAILED(hr) || !w || !h) { InterlockedExchange(&gVidFail, 1); SafeRelease(rd); CoUninitialize(); return 0; }
+    if (FAILED(hr) || !w || !h || w > 8192 || h > 8192) { if (!ctx->stop) InterlockedExchange(&gVidFail, 1); SafeRelease(rd); CoUninitialize(); VidCtxRelease(ctx); return 0; }
     std::vector<UINT32> loc((size_t)w * h);
     LARGE_INTEGER fq, base; QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&base);
     LONGLONG ts0 = 0; bool rebase = true; int frames = 0;
-    while (!gVidStop) {
+    while (!ctx->stop) {
         if (gVidPause) { Sleep(40); rebase = true; continue; }
         DWORD si = 0, fl = 0; LONGLONG ts = 0; IMFSample* smp = nullptr;
         hr = rd->ReadSample(VS, 0, &si, &fl, &ts, &smp);
@@ -7351,12 +7584,12 @@ static DWORD WINAPI VidThread(LPVOID) {
         }
         if (fl & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
             IMFMediaType* ct = nullptr;
-            if (SUCCEEDED(rd->GetCurrentMediaType(VS, &ct))) { UINT32 a = 0, b = 0; MFGetAttributeSize(ct, MF_MT_FRAME_SIZE, &a, &b); ct->Release(); if (a && b) { w = a; h = b; loc.assign((size_t)w * h, 0); } }
+            if (SUCCEEDED(rd->GetCurrentMediaType(VS, &ct))) { UINT32 a = 0, b = 0; MFGetAttributeSize(ct, MF_MT_FRAME_SIZE, &a, &b); ct->Release(); if (a && b && a <= 8192 && b <= 8192) { w = a; h = b; loc.assign((size_t)w * h, 0); } }
         }
         if (!smp) continue;
         if (rebase) { QueryPerformanceCounter(&base); ts0 = ts; rebase = false; }
         for (;;) {                                                     // wait for this frame's moment
-            if (gVidStop || gVidPause) break;
+            if (ctx->stop || gVidPause) break;
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
             double wait = (ts - ts0) / 1e7 - (double)(now.QuadPart - base.QuadPart) / fq.QuadPart;
             if (wait <= 0.002) break;
@@ -7367,25 +7600,29 @@ static DWORD WINAPI VidThread(LPVOID) {
         if (SUCCEEDED(smp->ConvertToContiguousBuffer(&mb))) {
             IMF2DBuffer* b2 = nullptr; BYTE* p0 = nullptr; LONG pitch = 0; bool ok = false;
             if (SUCCEEDED(mb->QueryInterface(__uuidof(IMF2DBuffer), (void**)&b2)) && SUCCEEDED(b2->Lock2D(&p0, &pitch))) {
-                for (UINT32 y = 0; y < h; y++) { const UINT32* s = (const UINT32*)(p0 + (LONG_PTR)y * pitch); UINT32* dd = &loc[(size_t)y * w]; for (UINT32 x = 0; x < w; x++) dd[x] = s[x] | 0xFF000000u; }
-                b2->Unlock2D(); ok = true;
+                if (loc.size() == (size_t)w * h && (LONG)(w * 4) <= (pitch < 0 ? -pitch : pitch)) {
+                    for (UINT32 y = 0; y < h; y++) { const UINT32* s = (const UINT32*)(p0 + (LONG_PTR)y * pitch); UINT32* dd = &loc[(size_t)y * w]; for (UINT32 x = 0; x < w; x++) dd[x] = s[x] | 0xFF000000u; }
+                    ok = true;
+                }
+                b2->Unlock2D();
             } else {
                 BYTE* p = nullptr; DWORD mx = 0, cur = 0;
                 if (SUCCEEDED(mb->Lock(&p, &mx, &cur))) {
-                    if (cur >= w * h * 4) { for (size_t i = 0; i < (size_t)w * h; i++) loc[i] = ((const UINT32*)p)[i] | 0xFF000000u; ok = true; }
+                    if (cur >= w * h * 4 && loc.size() == (size_t)w * h) { for (size_t i = 0; i < (size_t)w * h; i++) loc[i] = ((const UINT32*)p)[i] | 0xFF000000u; ok = true; }
                     mb->Unlock();
                 }
             }
             SafeRelease(b2); mb->Release();
-            if (ok) {
+            if (ok && !ctx->stop) {
                 EnterCriticalSection(&gVidCs); gVidPx = loc; gVidW = (int)w; gVidH = (int)h; LeaveCriticalSection(&gVidCs);
                 InterlockedExchange(&gVidFresh, 1); frames++;
             }
         }
         smp->Release();
     }
-    if (!frames) InterlockedExchange(&gVidFail, 1);
+    if (!frames && !ctx->stop) InterlockedExchange(&gVidFail, 1);
     SafeRelease(rd); CoUninitialize();
+    VidCtxRelease(ctx);
     return 0;
 }
 static bool BgLoadPicture(const std::wstring& p) {
@@ -7421,9 +7658,11 @@ static bool BgSetFile(const std::wstring& p, bool quiet) {
         if (!mf) mf = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
         if (mf) {
             if (!gVidCsOk) { InitializeCriticalSection(&gVidCs); gVidCsOk = true; }
-            gVidPath = p; InterlockedExchange(&gVidFail, 0); InterlockedExchange(&gVidPause, 0);
-            gVidTh = CreateThread(nullptr, 0, VidThread, nullptr, 0, nullptr);
-            if (gVidTh) { gBgKind = 2; ok = true; SafeRelease(gBgBmp); gBgPx.clear(); }
+            InterlockedExchange(&gVidFail, 0); InterlockedExchange(&gVidPause, 0);
+            VidCtx* c = new VidCtx(); c->path = p; c->stop = 0; c->refs = 2;
+            gVidTh = CreateThread(nullptr, 0, VidThread, c, 0, nullptr);
+            if (gVidTh) { gVidCtx = c; gBgKind = 2; ok = true; SafeRelease(gBgBmp); gBgPx.clear(); }
+            else delete c;
         }
     }
     if (!ok) { if (!quiet) ShowToast(L"BACKDROP", L"Can't open that file", -1.f); return false; }
@@ -7571,7 +7810,7 @@ static void GlBuildMap(float ww, float wh) {
     else gGlMap->CopyFromMemory(nullptr, gGlMapPx.data(), (UINT32)mw * 4);
 }
 // After the backdrop is in gGlBack: blur it, bend it, and make the brush panes fill with.
-static void GlPrepare(float ww, float wh) {
+static bool GlPrepare(float ww, float wh) {
     GlBuildMap(ww, wh);
     gGlPrev.swap(gGlPanes); gGlPanes.clear();
     float sigma; unsigned tint; float ta, gr; GlLook(sigma, tint, ta, gr);
@@ -7580,14 +7819,15 @@ static void GlPrepare(float ww, float wh) {
     ID2D1Effect* last = gGlSat ? gGlSat : gGlBlur;
     if (gGlDisp && gGlMap) { gGlDisp->SetInput(1, gGlMap); gGlDisp->SetValue(0, 2.f * GL_MAXOFF); last = gGlDisp; }
     ID2D1Image* out = nullptr; last->GetOutput(&out);
-    if (!out) return;
+    if (!out) return false;
     if (!gGlBr) gDC->CreateImageBrush(out, D2D1::ImageBrushProperties(D2D1::RectF(0, 0, ww, wh), D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR), &gGlBr);
     if (gGlBr) { gGlBr->SetImage(out); D2D1_RECT_F sr = D2D1::RectF(0, 0, ww, wh); gGlBr->SetSourceRectangle(&sr); }
     out->Release();
+    return gGlBr != nullptr;
 }
 // Fills a rounded rect with liquid glass. Returns false when glass panels are off (caller draws its normal fill).
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow) {
-    if (!GlassFx() || !gGlBr || w <= 2 || h <= 2) return false;
+    if (!GlassFx() || !gGlBr || !gGlFrame || !gDC || C->rt != (ID2D1RenderTarget*)gDC || w <= 2 || h <= 2) return false;
     D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
     gGlPanes.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11 });
     D2D1::Matrix3x2F inv = T; if (!inv.Invert()) return false;
@@ -7601,7 +7841,9 @@ static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow)
     if (wash > 0.01f) FillRR(x, y, w, h, r, D2D1::ColorF(0.03f, 0.03f, 0.04f, wash * gA));
     if (gGlNoiseBr && gGlassGrain > 0) {
         gGlNoiseBr->SetTransform(inv); gGlNoiseBr->SetOpacity(Clamp01(gr * gGlassGrain / 90.f * gA));
+        bool hp = LensHolePush();
         if (r <= 0.01f) C->rt->FillRectangle(Rc(x, y, w, h), gGlNoiseBr); else C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), gGlNoiseBr);
+        LensHolePop(hp);
     }
     if (r > 0.01f) {                                                      // glow: light from the top left, shade bottom right
         ID2D1LinearGradientBrush* lb = nullptr; ID2D1GradientStopCollection* gs = nullptr;
@@ -7638,7 +7880,7 @@ static bool BdDraw() {
         if (dim > 0.01f) gDC->FillRectangle(D2D1::RectF(0, 0, ww, wh), B(D2D1::ColorF(0, 0, 0, dim)));
         gDC->SetTarget(back);
         gDC->DrawBitmap(gGlBack, D2D1::RectF(0, 0, ww, wh), sh, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
-        GlPrepare(ww, wh);
+        gGlFrame = GlPrepare(ww, wh);
     } else {
         gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), sh), nullptr);
         gDC->PushAxisAlignedClip(D2D1::RectF(0, 0, ww, wh), D2D1_ANTIALIAS_MODE_ALIASED);
@@ -7732,14 +7974,46 @@ static void BgGalDraw(const Item& it) {
 }
 // ================================================================== cursor lens
 // Liquid glass around the mouse inside Vitality, ported from OverShifted/LiquidGlass (MIT): a squircle of
-// frosted glass that blurs what's under it, bends it hard at the rim, adds fine grain and a soft angled glow.
+// clear glass that bends what's under it hard at the rim and adds a soft angled glow. No grain.
 // The frame is drawn offscreen, the small square under the cursor is read back and shaded on the CPU.
 static ID2D1Bitmap1 *gLensScene = nullptr, *gLensRead = nullptr, *gLensOut = nullptr; static void* gLensOwner = nullptr;
 static float gLensA = 0.f, gLensAV = 0.f;
 static std::vector<UINT32> gLensReg, gLensPx; static std::vector<float> gLensCh[3], gLensTmp;
-static void LensFree() { SafeRelease(gLensScene); SafeRelease(gLensRead); SafeRelease(gLensOut); gLensOwner = nullptr; }
+static ID2D1PathGeometry* gLensHole = nullptr;
+static void LensFree() { SafeRelease(gLensScene); SafeRelease(gLensRead); SafeRelease(gLensOut); SafeRelease(gLensHole); gLensOwner = nullptr; }
 static bool LensWanted() { return gLensOn && BdActive() && gUseSwap && gDC && !gTun && gMX > -100.f && IsWindowVisible(hWnd) && !IsIconic(hWnd); }
 static bool LensActive() { return gLensOn && BdActive() && gUseSwap && gDC && !gTun && gLensA > 0.004f; }
+// The window's film grain is kept out of the spot under the lens, so the lens never magnifies grain.
+static void LensHoleBuild() {
+    SafeRelease(gLensHole);
+    if (!LensActive() || gMX < -100.f || !gD2D) return;
+    float hs = gLensSize * 0.5f + 0.5f, cx = gMX, cy = gMY, wd = LWd(), ht = LHt();
+    if (FAILED(gD2D->CreatePathGeometry(&gLensHole))) { gLensHole = nullptr; return; }
+    ID2D1GeometrySink* sk = nullptr;
+    if (FAILED(gLensHole->Open(&sk))) { SafeRelease(gLensHole); return; }
+    sk->SetFillMode(D2D1_FILL_MODE_ALTERNATE);                         // outer rect minus the squircle
+    sk->BeginFigure(D2D1::Point2F(-4, -4), D2D1_FIGURE_BEGIN_FILLED);
+    sk->AddLine(D2D1::Point2F(wd + 4, -4)); sk->AddLine(D2D1::Point2F(wd + 4, ht + 4)); sk->AddLine(D2D1::Point2F(-4, ht + 4));
+    sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+    const int N = 96;
+    for (int i = 0; i < N; i++) {                                       // |x|^3 + |y|^3 = 1
+        float a = i * 6.2831853f / N, c = cosf(a), sn = sinf(a);
+        float x = (c < 0 ? -1.f : 1.f) * powf(fabsf(c), 2.f / 3.f), y = (sn < 0 ? -1.f : 1.f) * powf(fabsf(sn), 2.f / 3.f);
+        D2D1_POINT_2F pt = D2D1::Point2F(cx + x * hs, cy + y * hs);
+        if (i == 0) sk->BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED); else sk->AddLine(pt);
+    }
+    sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+    if (FAILED(sk->Close())) { sk->Release(); SafeRelease(gLensHole); return; }
+    sk->Release();
+}
+static bool LensHolePush() {                                            // call with the transform the grain is drawn under
+    if (!gLensHole || !gDC || C->rt != (ID2D1RenderTarget*)gDC) return false;
+    D2D1::Matrix3x2F T; gDC->GetTransform(&T);
+    D2D1::Matrix3x2F inv = T; if (!inv.Invert()) return false;
+    gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), gLensHole, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, inv), nullptr);
+    return true;
+}
+static void LensHolePop(bool pushed) { if (pushed && gDC) gDC->PopLayer(); }
 static bool LensUpdate(float dt) {
     dt = std::min(dt, 0.05f);
     bool want = LensWanted();
@@ -7785,7 +8059,6 @@ static float LgSdSuper(float px, float py, float n) {                  // signed
     else { num = powf(ax, n) + powf(ay, n) - 1.f; den = n * sqrtf(powf(ax, 2.f * n - 2.f) + powf(ay, 2.f * n - 2.f)) + 0.00001f; }
     return num / den;
 }
-static float LgRand(float x, float y) { float v = sinf(x * 12.9898f + y * 78.233f) * 43758.5453f; return v - floorf(v); }
 static void LgRender(int rw, int rh, float lcx, float lcy, float hs, float sigma, const LgParams& P, int sx0, int sy0, int ow, int oh, float ox0, float oy0) {
     size_t n = (size_t)rw * rh;
     gLensTmp.resize(n);
@@ -7795,29 +8068,68 @@ static void LgRender(int rw, int rh, float lcx, float lcy, float hs, float sigma
         for (int k = 0; k < 3; k++) for (int p = 0; p < 3; p++) LgBoxBlur(gLensCh[k], gLensTmp, rw, rh, r);
     }
     gLensPx.assign((size_t)ow * oh, 0u);
-    const float lnCE = logf(P.c * 2.718281828459045f);
+    // How much the glass shrinks the view, by distance from the rim: f(x) = 1 - b (ce)^(-dx-a), raised to the
+    // refraction power. Kept in a table so the per-pixel work is just a lookup.
+    static float lut[1025]; static float lutKey[6] = { -1.f, 0, 0, 0, 0, 0 };
+    const float LUT_MAX = 1.5f;
+    if (lutKey[0] != P.fPower || lutKey[1] != P.a || lutKey[2] != P.b || lutKey[3] != P.c || lutKey[4] != P.d) {
+        const float lnCE = logf(P.c * 2.718281828459045f);
+        for (int k = 0; k <= 1024; k++) {
+            float dist = k * LUT_MAX / 1024.f, f = 1.f - P.b * expf((-P.d * dist - P.a) * lnCE);
+            lut[k] = powf(std::max(1e-4f, f), P.fPower);
+        }
+        lutKey[0] = P.fPower; lutKey[1] = P.a; lutKey[2] = P.b; lutKey[3] = P.c; lutKey[4] = P.d;
+    }
+    auto shrink = [&](float dist) {
+        if (dist >= LUT_MAX) return lut[1024];
+        float u = dist * (1024.f / LUT_MAX); int k = (int)u; float t = u - k;
+        return lut[k] + (lut[k + 1] - lut[k]) * t;
+    };
+    auto mapTo = [&](float X, float Y, float& sx, float& sy) {          // where this spot of the glass looks
+        float px = (X - lcx) / hs, py = (Y - lcy) / hs;
+        float s = shrink(std::max(0.f, -LgSdSuper(px, py, P.power)));
+        sx = lcx + px * s * hs - 0.5f; sy = lcy + py * s * hs - 0.5f;
+    };
+    auto fetch = [&](float sx, float sy, float* acc) {                  // bilinear read of the scene
+        int x0 = (int)floorf(sx), y0 = (int)floorf(sy); float fx = sx - x0, fy = sy - y0;
+        int xa = std::max(0, std::min(rw - 1, x0)), xb = std::max(0, std::min(rw - 1, x0 + 1)), ya = std::max(0, std::min(rh - 1, y0)), yb = std::max(0, std::min(rh - 1, y0 + 1));
+        size_t i00 = (size_t)ya * rw + xa, i10 = (size_t)ya * rw + xb, i01 = (size_t)yb * rw + xa, i11 = (size_t)yb * rw + xb;
+        float w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
+        for (int k = 0; k < 3; k++) { const float* c = gLensCh[k].data(); acc[k] += c[i00] * w00 + c[i10] * w10 + c[i01] * w01 + c[i11] * w11; }
+    };
     for (int j = 0; j < oh; j++) for (int i = 0; i < ow; i++) {
         float X = ox0 + i + 0.5f, Y = oy0 + j + 0.5f, px = (X - lcx) / hs, py = (Y - lcy) / hs;
         float dd = LgSdSuper(px, py, P.power);
         float alpha = Clamp01(0.5f - dd * hs);                          // antialiased squircle edge
         if (alpha <= 0.f) continue;
         float dist = std::max(0.f, -dd);
-        float f = 1.f - P.b * expf((-P.d * dist - P.a) * lnCE);        // f(x) = 1 - b (ce)^(-dx-a)
-        float s = powf(std::max(1e-4f, f), P.fPower);
-        float sx = lcx + px * s * hs - 0.5f, sy = lcy + py * s * hs - 0.5f;
-        int x0 = (int)floorf(sx), y0 = (int)floorf(sy); float fx = sx - x0, fy = sy - y0;
-        int xa = std::max(0, std::min(rw - 1, x0)), xb = std::max(0, std::min(rw - 1, x0 + 1)), ya = std::max(0, std::min(rh - 1, y0)), yb = std::max(0, std::min(rh - 1, y0 + 1));
-        float nz = (LgRand((sx0 + X) * 1e-3f, (sy0 + Y) * 1e-3f) - 0.5f) * P.noise;
+        float acc[3] = { 0.f, 0.f, 0.f };
+        float sx, sy; mapTo(X, Y, sx, sy);
+        // The rim squeezes a lot of the scene into a few pixels, mostly across the rim. One sample per pixel
+        // there sparkles like grain, so rim pixels average several samples spread across the rim (the middle
+        // stays a sharp 1:1 copy).
+        float s0 = shrink(dist);
+        if (dist < 0.4f && s0 < 0.999f) {
+            float nx = px * fabsf(px), ny = py * fabsf(py), nl = sqrtf(nx * nx + ny * ny);   // squircle normal
+            if (nl > 1e-6f) { nx /= nl; ny /= nl; } else { nx = 1.f; ny = 0.f; }
+            float ax, ay, bx, by; mapTo(X + nx, Y + ny, ax, ay); mapTo(X - ny, Y + nx, bx, by);
+            float fu = sqrtf((ax - sx) * (ax - sx) + (ay - sy) * (ay - sy)), fv = sqrtf((bx - sx) * (bx - sx) + (by - sy) * (by - sy));
+            int nu = fu > 1.15f ? std::min(12, (int)ceilf(fu * 1.5f)) : 1, nv = fv > 1.15f ? std::min(4, (int)ceilf(fv * 1.5f)) : 1;
+            if (nu * nv > 1) {
+                for (int b = 0; b < nv; b++) for (int a = 0; a < nu; a++) {
+                    float tu = (a + 0.5f) / nu - 0.5f, tv = (b + 0.5f) / nv - 0.5f, qx, qy;
+                    mapTo(X + nx * tu - ny * tv, Y + ny * tu + nx * tv, qx, qy); fetch(qx, qy, acc);
+                }
+                float inv = 1.f / (nu * nv); acc[0] *= inv; acc[1] *= inv; acc[2] *= inv;
+            } else fetch(sx, sy, acc);
+        } else fetch(sx, sy, acc);
         float t = Clamp01((dist - P.glowE0) / (P.glowE1 - P.glowE0)), sm = t * t * (3.f - 2.f * t);
         float mul = sinf(atan2f(-py, px) - 0.5f) * P.glowW * sm + 1.f + P.glowBias;   // texture space has y up
         UINT32 o = (UINT32)lroundf(alpha * 255.f) << 24;
-        for (int k = 0; k < 3; k++) {
-            const float* c = gLensCh[k].data();
-            float v = c[(size_t)ya * rw + xa] * (1 - fx) * (1 - fy) + c[(size_t)ya * rw + xb] * fx * (1 - fy) + c[(size_t)yb * rw + xa] * (1 - fx) * fy + c[(size_t)yb * rw + xb] * fx * fy;
-            o |= (UINT32)lroundf(Clamp01((v + nz) * mul) * alpha * 255.f) << (k * 8);
-        }
+        for (int k = 0; k < 3; k++) o |= (UINT32)lroundf(Clamp01(acc[k] * mul) * alpha * 255.f) << (k * 8);
         gLensPx[(size_t)j * ow + i] = o;
     }
+    (void)sx0; (void)sy0;
 }
 static void LensEnd(ID2D1Image* back) {
     if (!back) return;
@@ -7849,7 +8161,7 @@ static void LensEnd(ID2D1Image* back) {
     gLensReg.resize((size_t)rw * rh);
     for (int y = 0; y < rh; y++) memcpy(&gLensReg[(size_t)y * rw], mr.bits + (size_t)y * mr.pitch, (size_t)rw * 4);
     gLensRead->Unmap();
-    static const LgParams P = { 3.f, 0.7f, 2.3f, 5.2f, 6.9f, 1.f, 0.1f, 0.3f, 0.f, 0.06f, 0.f };   // the original's showcase settings
+    static const LgParams P = { 3.f, 0.7f, 2.3f, 5.2f, 6.9f, 1.f, 0.f, 0.3f, 0.f, 0.06f, 0.f };    // the original's showcase settings, minus the grain
     LgParams Q = P; Q.fPower = gLensRefr / 100.f;
     LgRender(rw, rh, cx - rx0, cy - ry0, hs, sigma, Q, rx0, ry0, ow, oh, (float)(lx0 - rx0), (float)(ly0 - ry0));
     if (!gLensOut || (int)gLensOut->GetPixelSize().width != ow || (int)gLensOut->GetPixelSize().height != oh) {
@@ -8073,7 +8385,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             gWDrag = i; SetCapture(h); Kick(); return 0;
         }
         if (it.t == T_SLIDER) BeginSliderDrag(i, x);
-        else if (it.t == T_TOGGLE) { if (it.prof) PushUndo(false); it.set(it.get() ? 0 : 1); }
+        else if (it.t == T_TOGGLE && it.set && it.get) { if (it.prof) PushUndo(false); auto st = it.set; st(it.get() ? 0 : 1); }
         else if (it.t == T_HOLD) { gCompareHold = true; SetCapture(h); }
         else if (it.click) {
             if (it.t != T_ICON) {
@@ -8081,7 +8393,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 gRipX = it.r.x + (par ? gParOX : 0.f); gRipY = it.r.y + (par ? gParOY : 0.f); gRipW = it.r.w; gRipH = it.r.h; gRipPX = x; gRipPY = y; gRipT = 0.f;
             }
             if (it.t == T_LOOK) it.flash = 1.f;
-            it.click();
+            std::function<void()> fn = it.click; fn();
         }
         Kick(); return 0;
     }
@@ -8367,7 +8679,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 4) {
             KillTimer(h, 4); SetTimer(h, 4, 30 * 60 * 1000, nullptr);
             int nowMin = (int)(time(nullptr) / 60);
-            if (gUpdAuto && (gUpdLast <= 0 || nowMin - gUpdLast >= 12 * 60 || nowMin < gUpdLast)) StartUpdateCheck(false);
+            if (SelfUpdates() && gUpdAuto && (gUpdLast <= 0 || nowMin - gUpdLast >= 12 * 60 || nowMin < gUpdLast)) StartUpdateCheck(false);
             return 0;
         }
         if (w == 5) { KillTimer(h, 5); if (IsWindowVisible(h)) CheckRefreshHint(); return 0; }
@@ -8438,9 +8750,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(mn, MF_STRING, 9011, L"Reset mouse cursor");
             AppendMenuW(mn, MF_STRING, 9005, L"Identify screens");
             AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(mn, MF_STRING | (gStartup ? MF_CHECKED : 0), 9007, L"Start with Windows");
-            if (gUpdState == 2) AppendMenuW(mn, MF_STRING, 9009, (L"Download update " + gUpdTag).c_str());
-            else AppendMenuW(mn, MF_STRING, 9008, L"Check for updates");
+            if (gChannel != CH_STORE) AppendMenuW(mn, MF_STRING | (gStartup ? MF_CHECKED : 0), 9007, L"Start with Windows");
+            if (SelfUpdates()) {
+                if (gUpdState == 2) AppendMenuW(mn, MF_STRING, 9009, (L"Download update " + gUpdTag).c_str());
+                else AppendMenuW(mn, MF_STRING, 9008, L"Check for updates");
+            }
             AppendMenuW(mn, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(mn, MF_STRING, 9003, L"Exit");
             POINT pt; GetCursorPos(&pt); SetForegroundWindow(h);
@@ -8451,6 +8765,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CLOSE: if (gCloseTray) { gShowTarget = 0; Kick(); } else Quit(); return 0;
     case WM_DESTROY:
+        VidStop(400);
         XCursorRestore();
         if (gResConfirm) ResRevert();
         RestoreModes();
@@ -8465,6 +8780,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+static void CrashState(char* out, size_t cap) {
+    char ver[16] = {}; for (int i = 0; i < 15 && APP_VER[i]; i++) ver[i] = (char)APP_VER[i];
+    snprintf(out, cap, "v%s %s | page %d%s%s | effects %d | screens %d | %s | glass %d/%d look %d | backdrop %d (kind %d) | lens %d | crosshair %d cursor %d | tuning %d",
+             ver, gChannel == CH_STEAM ? "Steam" : gChannel == CH_STORE ? "Store" : "direct", gPage, gCompact ? " compact" : "", gSettings ? " settings" : "",
+             gEnabled ? 1 : 0, (int)MON.size(), gUseSwap ? "swapchain" : "hwnd-rt", gGlass ? 1 : 0, gGlassBlur, gGlassLook, gBgSel, gBgKind, gLensOn ? 1 : 0,
+             gXOn ? 1 : 0, gXCursor ? 1 : 0, gTun ? 1 : 0);
+}
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     gInst = hi;
     {
@@ -8472,6 +8794,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         if (av && ac >= 3 && !wcscmp(av[1], L"--guard")) { DWORD pid = (DWORD)wcstoul(av[2], nullptr, 10); LocalFree(av); return GuardMain(pid); }
         if (av) LocalFree(av);
     }
+    CrashInit();
+    DetectChannel();
     std::wstring argFile;
     {
         int ac = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &ac);
@@ -8520,14 +8844,13 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
 
     for (int i = 0; i < NB; i++) { DEF_MOD[i] = BINDS[i].mod; DEF_VK[i] = BINDS[i].vk; }
     CalResetAll();
-    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    gIni = exe; gIni = gIni.substr(0, gIni.find_last_of(L"\\/") + 1) + L"vitality.ini";
+    gIni = PickIniPath();
 
     InitMonitors(); ScanHdr(); InitNvapi(); InitAdl(); LoadMag();
     InitializeCriticalSection(&gCS);
     gEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     gWorkerReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    gWorker = CreateThread(nullptr, 0, Worker, nullptr, 0, nullptr);
+    gWorker = CreateThread(nullptr, 0, Worker, nullptr, 0, &gWorkerTid);
     if (gWorker) WaitForSingleObject(gWorkerReady, 3000);
     LoadIni();
     RememberModes();
@@ -8654,6 +8977,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         }
     }
 done:
+    VidStop(400);
     if (mtx) CloseHandle(mtx);
+    // Settings are saved and the screens restored by now. End here instead of running global destructors,
+    // which could race a helper thread that is still finishing (a classic crash on exit).
+    TerminateProcess(GetCurrentProcess(), 0);
     return 0;
 }

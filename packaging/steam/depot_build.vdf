@@ -1,0 +1,13 @@
+"DepotBuild"
+{
+	"DepotID"	"REPLACE_DEPOT_ID"
+	"FileMapping"
+	{
+		"LocalPath"	"*"
+		"DepotPath"	"."
+		"Recursive"	"1"
+	}
+	"FileExclusion"	"*.pdb"
+	"FileExclusion"	"steam_appid.txt"
+	"FileExclusion"	"vitality.ini"
+}
