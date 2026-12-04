@@ -1355,8 +1355,9 @@ static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; } 
 static float GCard() { return GlassOn() ? 0.86f * (1.f - gGlassPanel / 100.f * 0.88f) : 0.86f; }
 static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy(); static void BgCacheTrim(); static void BgThumbFreeFwd(); static void BgThumbPrep();
 static ID2D1Image* LensBegin(); static void LensEnd(ID2D1Image* back); static bool LensUpdate(float dt); static void LensFree();
-static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop(bool pushed); static bool gGlFrame = false;
+static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop(bool pushed); static bool gGlFrame = false; static void PostFreeFwd();
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow, int refr = -1); static void GlFree(); static bool GlassFx();
+static bool PostLensOK(bool settingsItem); static void PostLensAdd(float x, float y, float w, float h, float r, D2D1_COLOR_F tint, int refr); static void DrawTooltip();
 struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
@@ -3949,7 +3950,9 @@ static void DrawItem(Item& it, int idx) {
             if (it.def != INT_MIN) { float dx = x0 + (it.def - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn); Circle(dx, ty, 1.6f, Cc(255, 255, 255, 0.45f)); }
             float kw = 26.f + 4.f * hv + 16.f * cl, kh = 17.f + 2.f * hv + 11.f * cl;
             FillRR(kx - kw / 2 - 1, ty - kh / 2 + 2.5f, kw + 2, kh + 1, kh / 2, Cc(0, 0, 0, 0.22f));
-            if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
+            if (PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5)) {                                   // a real lens: bends the track under it, like the cursor lens
+                PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (1.f - cl) * 0.30f), gCtlRefr);
+            } else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
                 if (cl < 0.999f) FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (1.f - cl) * 0.93f * gA));
             } else Circle(kx, ty, 7.f, Cc(255, 255, 255));
         } else {
@@ -3987,7 +3990,10 @@ static void DrawItem(Item& it, int idx) {
             float kw = 18.f + stretch + 6.f * mv, kh = 18.f + 2.f * mv;
             float kx = sx + 3 + on * (sw2 - 6 - kw), ky = sy + (sh2 - kh) / 2;
             FillRR(kx - 0.5f, ky + 2.f, kw + 1, kh, kh / 2, Cc(0, 0, 0, 0.25f));
-            if (GlassPanel(kx, ky, kw, kh, kh / 2, false, gCtlRefr)) {
+            if (PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5)) {
+                float kc = 1.f - mv * 0.85f;
+                PostLensAdd(kx, ky, kw, kh, kh / 2, on > 0.5f ? D2D1::ColorF(0.05f, 0.05f, 0.06f, kc * 0.62f) : D2D1::ColorF(1, 1, 1, kc * 0.55f), gCtlRefr);
+            } else if (GlassPanel(kx, ky, kw, kh, kh / 2, false, gCtlRefr)) {
                 float kc = 1.f - mv * 0.85f;                            // knob: dark on a white track, white on a glass one
                 FillRR(kx, ky, kw, kh, kh / 2, on > 0.5f ? D2D1::ColorF(0.07f, 0.07f, 0.08f, kc * 0.9f * gA) : D2D1::ColorF(1, 1, 1, kc * 0.92f * gA));
             } else FillRR(kx, ky, kw, kh, kh / 2, Mix(150, 0, on));
@@ -4711,12 +4717,12 @@ static void DrawNumEdit() {
     float e = Ease(gNumT), sA = gA; gA = e;
     XF xf(D2D1::Matrix3x2F::Scale(D2D1::SizeF(0.92f + 0.08f * e, 0.92f + 0.08f * e), D2D1::Point2F(bx + bw - 30, by + bh)));
     GlowRR(bx, by, bw, bh, 12, 0.7f);
-    FillRR(bx, by, bw, bh, 12, Cc(10, 10, 10));
-    StrokeRR(bx, by, bw, bh, 12, Cc(255, 255, 255, 0.55f));
-    Tracked(L"EXACT VALUE", bx + 14, by + 10, 9, 1, Cc(140, 140, 140), 1.8f);
+    bool gl = GlassPanel(bx, by, bw, bh, 14, true);
+    if (!gl) { FillRR(bx, by, bw, bh, 12, Cc(10, 10, 10)); StrokeRR(bx, by, bw, bh, 12, Cc(255, 255, 255, 0.55f)); }
+    Tracked(L"EXACT VALUE", bx + 14, by + 10, 9, 1, Cc(gl ? 200 : 140, gl ? 200 : 140, gl ? 200 : 140), 1.8f);
     float ix = bx + 12, iy = by + 28, iw = bw - 24, ih = 28;
-    FillRR(ix, iy, iw, ih, 7, Cc(22, 22, 22));
-    StrokeRR(ix, iy, iw, ih, 7, Cc(255, 255, 255, 0.85f));
+    if (gl) { FillRR(ix, iy, iw, ih, ih / 2, Cc(0, 0, 0, 0.32f)); StrokeRR(ix, iy, iw, ih, ih / 2, Cc(255, 255, 255, 0.35f)); }   // a glass well for the number
+    else { FillRR(ix, iy, iw, ih, 7, Cc(22, 22, 22)); StrokeRR(ix, iy, iw, ih, 7, Cc(255, 255, 255, 0.85f)); }
     std::wstring t = gNumIdx >= 0 ? gNumBuf : std::wstring();
     float tw = t.empty() ? 0.f : TextW(t, 15, 1, 0);
     if (gNumSel && !t.empty()) FillRR(ix + 9, iy + 5, tw + 3, ih - 10, 3, Cc(255, 255, 255, 0.22f));
@@ -5229,9 +5235,11 @@ static void DrawTooltip() {
     XF pop(D2D1::Matrix3x2F::Scale(D2D1::SizeF(0.94f + 0.06f * e, 0.94f + 0.06f * e), D2D1::Point2F(x, y)) * D2D1::Matrix3x2F::Translation(0, (1.f - e) * 6.f));
     for (int i = 4; i >= 1; --i) FillRR(x - i, y - i + 4, bw + i * 2, bh + i * 2, 10 + i, D2D1::ColorF(0, 0, 0, 0.06f * e));
     GlowRR(x, y, bw, bh, 10, 0.3f);
-    FillRR(x, y, bw, bh, 10, Cc(16, 16, 18, 0.97f));
-    FillRR(x + 10, y + 0.5f, bw - 20, 1, 0, Cc(255, 255, 255, 0.22f));
-    StrokeRR(x, y, bw, bh, 10, Cc(255, 255, 255, 0.14f));
+    if (!GlassPanel(x, y, bw, bh, 12, false)) {
+        FillRR(x, y, bw, bh, 10, Cc(16, 16, 18, 0.97f));
+        FillRR(x + 10, y + 0.5f, bw - 20, 1, 0, Cc(255, 255, 255, 0.22f));
+        StrokeRR(x, y, bw, bh, 10, Cc(255, 255, 255, 0.14f));
+    } else FillRR(x, y, bw, bh, 12, Cc(0, 0, 0, 0.25f));                // a little darker so the words read over any backdrop
     TxtL(l, x + 14, y + 11, Cc(228, 228, 228));
     gA = sA;
 }
@@ -5385,8 +5393,8 @@ static void RenderMain() {
         float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
         if (GlassUI()) {                                                // the selection is a drop of glass that slides (and stretches) between pages
             float ph = NAVS - 8 + stretch, py = ny + 3 - stretch / 2;
-            GlassPanel(12, py, SBW - 24, ph, ph / 2, false, gCtlRefr);
-            FillRR(12, py, SBW - 24, ph, ph / 2, Cc(255, 255, 255, 0.06f));
+            if (PostLensOK(false)) PostLensAdd(12, py, SBW - 24, ph, ph / 2, D2D1::ColorF(1, 1, 1, 0.05f), gCtlRefr);   // a lens over the page names
+            else { GlassPanel(12, py, SBW - 24, ph, ph / 2, false, gCtlRefr); FillRR(12, py, SBW - 24, ph, ph / 2, Cc(255, 255, 255, 0.06f)); }
         } else {
         FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
         GlowRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, 0.9f);
@@ -5485,10 +5493,10 @@ static void RenderMain() {
             GlowCircle(px, py, 6.f, 0.6f);
         }
     }
-    DrawTooltip();
     if (fadeLayer) gDC->PopLayer();
     else if (sh < 0.999f) FillRR(0, 0, LWd(), LHt(), 0, D2D1::ColorF(0, 0, 0, 1.f - sh));
     LensEnd(lensBack);
+    if (sh > 0.98f) { rt->SetTransform(D2D1::Matrix3x2F::Identity()); gA = 1.f; DrawTooltip(); }   // on top of the glass knobs
     HRESULT hr = rt->EndDraw();
     if (gUseSwap) {
         HRESULT pr = hr == D2DERR_RECREATE_TARGET ? hr : gSwap->Present(1, 0);
@@ -6783,7 +6791,7 @@ static void ReleaseSwap() {
     if (gDC) gDC->SetTarget(nullptr);
     SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev); gRtGen++;
     if (gSwapWait) { CloseHandle(gSwapWait); gSwapWait = nullptr; }
-    BdFree(); LensFree(); GlFree(); GrainReset();
+    BdFree(); LensFree(); GlFree(); GrainReset(); PostFreeFwd();
     SafeRelease(gDcVis); SafeRelease(gDcTgt); SafeRelease(gDcDev); gCompActive = false;
     SafeRelease(gSwap); SafeRelease(gD3D);
     gUseSwap = false;
@@ -7833,7 +7841,7 @@ static void BgSync() {
 // bent hard at the rim with the same curve as OverShifted's LiquidGlass (f(x) = 1 - b(ce)^(-dx-a)),
 // with fine grain, a light top-left rim and a darker bottom-right one, a soft shadow and a rim light from the mouse.
 static ID2D1Bitmap1 *gGlBack = nullptr, *gGlMap = nullptr, *gGlNoise = nullptr;
-static ID2D1Effect *gGlBlur = nullptr, *gGlDisp = nullptr, *gGlSat = nullptr;
+static ID2D1Effect *gGlBlur = nullptr, *gGlDisp = nullptr, *gGlSat = nullptr, *gGlGain = nullptr, *gGlArith = nullptr;
 static ID2D1BitmapBrush1* gGlNoiseBr = nullptr; static ID2D1ImageBrush* gGlBr = nullptr; static ID2D1RadialGradientBrush* gGlRim = nullptr;
 static ID2D1LinearGradientBrush *gGlSpec = nullptr, *gGlSheen = nullptr, *gGlDepth = nullptr;
 static void* gGlOwner = nullptr;
@@ -7842,18 +7850,19 @@ static ID2D1Bitmap1* gGlMapFull = nullptr; static bool gGlMapDirty = true;
 static std::vector<GlPane> gGlPanes, gGlPrev; static unsigned long long gGlKey = 1; static int gGlMW = 0, gGlMH = 0; static std::vector<UINT32> gGlMapPx;
 static const float GL_CELL = 2.f, GL_MAXOFF = 140.f;
 static void GlFree() {
-    SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlMapFull); gGlMapDirty = true; SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat);
+    SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlMapFull); gGlMapDirty = true; SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat); SafeRelease(gGlGain); SafeRelease(gGlArith);
     SafeRelease(gGlNoiseBr); SafeRelease(gGlBr); SafeRelease(gGlRim); SafeRelease(gGlSpec); SafeRelease(gGlSheen); SafeRelease(gGlDepth); gGlOwner = nullptr; gGlKey = 1; gGlMW = gGlMH = 0;
 }
 static bool GlassFx() { return BdActive(); }                            // glass panels bend the backdrop, so they need one
 static const GUID kGlBlur = { 0x1feb6d69, 0x2fe6, 0x4ac9, { 0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5 } };
 static const GUID kGlDisp = { 0xedc48364, 0x0417, 0x4111, { 0x94, 0x50, 0x43, 0x84, 0x5f, 0xa9, 0xf8, 0x90 } };
 static const GUID kGlColor = { 0x921f03d6, 0x641c, 0x47df, { 0x85, 0x2d, 0xb4, 0xbb, 0x61, 0x53, 0xae, 0x11 } };
+static const GUID kGlArithG = { 0xfc151437, 0x049a, 0x4784, { 0xa2, 0x4a, 0xf1, 0xc4, 0xda, 0xf2, 0x09, 0x87 } };
 // Blur sigma (DIPs), tint and grain for each glass look.
 static void GlLook(float& sigma, unsigned& tint, float& tintA, float& grain) {
     float fr = gGlassFrost / 50.f;                                       // Frost slider scales the blur (25 = the look's own)
     switch (gGlassLook) {
-    case 0: sigma = 1.5f * fr; tint = 0xFFFFFFu; tintA = 0.02f; grain = 0.6f; break;           // clear
+    case 0: sigma = 0.6f * fr; tint = 0xFFFFFFu; tintA = 0.f; grain = 0.f; break;              // clear: like the cursor lens, no frost, no grain
     default: sigma = 7.f * fr; tint = 0xFFFFFFu; tintA = 0.07f; grain = 1.f; break;            // regular
     case 2: sigma = 14.f * fr; tint = 0x0A0A10u; tintA = 0.42f; grain = 0.8f; break;           // thick
     case 3: { sigma = 9.f * fr; unsigned tc = (unsigned)gGlassTint; tint = tc & 0xFFFFFFu; tintA = 0.18f + 0.3f * ((tc >> 24) / 255.f); grain = 1.f; break; }   // tinted
@@ -7873,6 +7882,11 @@ static bool GlMake(D2D1_SIZE_U ps, float dpx) {
         if (SUCCEEDED(gDC->CreateEffect(kGlDisp, &gGlDisp))) {
             gGlDisp->SetValue(1, (UINT32)0); gGlDisp->SetValue(2, (UINT32)1);   // x from red, y from green
             if (gGlSat) gGlDisp->SetInputEffect(0, gGlSat); else gGlDisp->SetInputEffect(0, gGlBlur);
+            if (SUCCEEDED(gDC->CreateEffect(kGlColor, &gGlGain)) && SUCCEEDED(gDC->CreateEffect(kGlArithG, &gGlArith))) {
+                gGlGain->SetValue(0, D2D1::Matrix5x4F(0, 0, 0, 0,  0, 0, 0, 0,  1, 1, 1, 0,  0, 0, 0, 0,  0, 0, 0, 1));
+                gGlArith->SetValue(0, D2D1::Vector4F(2.f * 0.3f, 1.f - 0.3f, 0.f, 0.f)); gGlArith->SetValue(1, (BOOL)TRUE);
+                gGlArith->SetInputEffect(0, gGlDisp); gGlArith->SetInputEffect(1, gGlGain);
+            } else { SafeRelease(gGlGain); SafeRelease(gGlArith); }
         }
         const int N = 128; std::vector<UINT32> np((size_t)N * N);       // grain tile
         for (int i = 0; i < N * N; i++) {
@@ -7933,7 +7947,9 @@ static void GlBuildMap(float ww, float wh) {
             float dx = -nx * off, dy = -ny * off;                       // look further inside: the rim stretches what's behind
             UINT32 rr = (UINT32)std::max(0L, std::min(255L, lroundf(127.5f + dx / (2.f * GL_MAXOFF) * 255.f)));
             UINT32 gg = (UINT32)std::max(0L, std::min(255L, lroundf(127.5f + dy / (2.f * GL_MAXOFF) * 255.f)));
-            gGlMapPx[k] = 0xFF000000u | (rr << 16) | (gg << 8) | 128u;
+            float gt = Clamp01((dist / Rn - 0.10f) / (0.f - 0.10f)), gsm = gt * gt * (3.f - 2.f * gt);
+            UINT32 bb = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f + 0.5f * sinf(atan2f(-ny, nx) - 0.5f) * gsm) * 255.f)));   // the lens's angled glow
+            gGlMapPx[k] = 0xFF000000u | (rr << 16) | (gg << 8) | bb;
         }
     }
     if (!gGlMap) gDC->CreateBitmap(D2D1::SizeU(mw, mh), gGlMapPx.data(), (UINT32)mw * 4,
@@ -7959,7 +7975,7 @@ static bool GlPrepare(float ww, float wh) {
     gGlBlur->SetInput(0, gGlBack);
     gGlBlur->SetValue(0, std::max(0.01f, sigma));
     ID2D1Effect* last = gGlSat ? gGlSat : gGlBlur;
-    if (gGlDisp && gGlMapFull) { gGlDisp->SetInput(1, gGlMapFull); gGlDisp->SetValue(0, 2.f * GL_MAXOFF); last = gGlDisp; }
+    if (gGlDisp && gGlMapFull) { gGlDisp->SetInput(1, gGlMapFull); gGlDisp->SetValue(0, 2.f * GL_MAXOFF); last = gGlDisp; if (gGlArith && gGlGain) { gGlGain->SetInput(0, gGlMapFull); last = gGlArith; } }
     ID2D1Image* out = nullptr; last->GetOutput(&out);
     if (!out) return false;
     if (!gGlBr) gDC->CreateImageBrush(out, D2D1::ImageBrushProperties(D2D1::RectF(0, 0, ww, wh), D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR), &gGlBr);
@@ -8226,8 +8242,10 @@ static bool LensUpdate(float dt) {
     gLensA = std::min(gLensA, 1.f);
     return fabsf(gLensAV) > 0.01f || (want && gLensA < 0.997f);
 }
+static bool gSceneOn = false;
 static ID2D1Image* LensBegin() {
-    if (!LensActive()) return nullptr;
+    gSceneOn = false;
+    if (!LensActive() && !(BdActive() && gUseSwap && gDC)) return nullptr;   // glass controls read the frame too
     if (gLensOwner != RtTok(gDC)) { LensFree(); gLensOwner = RtTok(gDC); }
     ID2D1Image* back = nullptr; gDC->GetTarget(&back);
     ID2D1Bitmap1* tb = nullptr; D2D1_SIZE_U ps = { 0, 0 };
@@ -8240,6 +8258,7 @@ static ID2D1Image* LensBegin() {
     }
     if (!gLensScene) { SafeRelease(back); return nullptr; }
     gDC->SetTarget(gLensScene);
+    gSceneOn = true;
     return back;
 }
 // ---- the shader, on the CPU (same maths and default look as the original's showcase)
@@ -8335,12 +8354,125 @@ static void LgRender(int rw, int rh, float lcx, float lcy, float hs, float sigma
     }
     (void)sx0; (void)sy0;
 }
+
+// ================================================================== glass controls that bend the UI under them
+// Slider and switch knobs and the sidebar pill are true lenses, like the cursor lens: the frame is drawn
+// offscreen first, then each one is drawn on top by bending what is really under it (the track, the
+// icons) with the same curve as the cursor lens, plus its angled glow. All on the GPU.
+struct PostLens { float x, y, w, h, r, a; D2D1_COLOR_F tint; int refr; };
+static std::vector<PostLens> gPost;
+static ID2D1Bitmap1* gPostMap = nullptr; static ID2D1Effect *gPostDisp = nullptr, *gPostGain = nullptr, *gPostArith = nullptr; static void* gPostOwner = nullptr;
+static std::unordered_map<unsigned long long, ID2D1Bitmap1*> gLensMaps;
+static const float POST_MAXOFF = 40.f, LENS_GLOW = 0.3f;
+static void PostFree();
+static void PostFreeFwd() { PostFree(); }
+static void PostFree() {
+    SafeRelease(gPostMap); SafeRelease(gPostDisp); SafeRelease(gPostGain); SafeRelease(gPostArith);
+    for (auto& kv : gLensMaps) SafeRelease(kv.second); gLensMaps.clear(); gPostOwner = nullptr;
+}
+static bool PostLensOK(bool settingsItem) {
+    return gSceneOn && gGlFrame && C && C->rt == (ID2D1RenderTarget*)gDC && gA > 0.05f && gNumT < 0.01f && gPartT < 0.003f && gColT < 0.003f &&
+           !gWiz && !gTun && (!gSettings || settingsItem);
+}
+static void PostLensAdd(float x, float y, float w, float h, float r, D2D1_COLOR_F tint, int refr) {
+    D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
+    gPost.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11, Clamp01(gA), tint, refr });
+}
+// One lens's bend map at its own size: rounded-rect shape, OverShifted's f(x) across the whole lens,
+// red/green = where to look, blue = the angled glow (0.5 = none).
+static ID2D1Bitmap1* LensMapGet(float w, float h, float r, int refr, float k, float dpx) {
+    unsigned long long key = 1469598103934665603ULL;
+    int v[5] = { (int)lroundf(w * 2), (int)lroundf(h * 2), (int)lroundf(r * 2), refr, (int)lroundf(k * 100) };
+    for (int x : v) { key ^= (unsigned long long)(unsigned)x; key *= 1099511628211ULL; }
+    auto it = gLensMaps.find(key); if (it != gLensMaps.end()) return it->second;
+    if (gLensMaps.size() > 96) { for (auto& kv : gLensMaps) SafeRelease(kv.second); gLensMaps.clear(); }
+    int pw = std::max(2, (int)ceilf(w * k)), ph = std::max(2, (int)ceilf(h * k));
+    std::vector<UINT32> px((size_t)pw * ph, 0xFF808080u);
+    const float A = 0.7f, Bc = 2.3f, D = 6.9f, lnCE = logf(5.2f * 2.718281828459045f), fp = refr / 100.f, maxpx = POST_MAXOFF * k;
+    float Rn = std::max(4.f, std::min(w, h) * 0.5f), rr = std::min(r, std::min(w, h) * 0.5f), hx = w / 2 - rr, hy = h / 2 - rr;
+    for (int j = 0; j < ph; j++) for (int i = 0; i < pw; i++) {
+        float X = (i + 0.5f) / k - w / 2, Y = (j + 0.5f) / k - h / 2;
+        float qx = fabsf(X) - hx, qy = fabsf(Y) - hy, sx = X < 0 ? -1.f : 1.f, sy = Y < 0 ? -1.f : 1.f;
+        float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f), ol = sqrtf(ox * ox + oy * oy);
+        float sdf = ol + std::min(std::max(qx, qy), 0.f) - rr;
+        if (sdf > 0.f) continue;
+        float dn = -sdf / Rn, nx, ny;
+        if (qx > 0 && qy > 0) { nx = ox / ol * sx; ny = oy / ol * sy; } else if (qx > qy) { nx = sx; ny = 0.f; } else { nx = 0.f; ny = sy; }
+        float f = 1.f - Bc * expf((-D * dn - A) * lnCE), s2 = powf(std::max(1e-3f, f), fp);
+        float off = std::min(maxpx, (1.f - s2) * Rn * k);
+        float t = Clamp01((dn - 0.08f) / (0.f - 0.08f)), sm = t * t * (3.f - 2.f * t);
+        float g = sinf(atan2f(-ny, nx) - 0.5f) * sm;                    // the lens's glow: bright on one side of the rim, shaded on the other
+        UINT32 R = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f - nx * off / (2.f * maxpx)) * 255.f)));
+        UINT32 G = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f - ny * off / (2.f * maxpx)) * 255.f)));
+        UINT32 B = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f + 0.5f * g) * 255.f)));
+        px[(size_t)j * pw + i] = 0xFF000000u | (R << 16) | (G << 8) | B;
+    }
+    ID2D1Bitmap1* b = nullptr;
+    gDC->CreateBitmap(D2D1::SizeU(pw, ph), px.data(), (UINT32)pw * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpx, dpx), &b);
+    gLensMaps[key] = b;
+    return b;
+}
+static const GUID kFxArith = { 0xfc151437, 0x049a, 0x4784, { 0xa2, 0x4a, 0xf1, 0xc4, 0xda, 0xf2, 0x09, 0x87 } };
+static const GUID kFxDisp = { 0xedc48364, 0x0417, 0x4111, { 0x94, 0x50, 0x43, 0x84, 0x5f, 0xa9, 0xf8, 0x90 } };
+static const GUID kFxColor = { 0x921f03d6, 0x641c, 0x47df, { 0x85, 0x2d, 0xb4, 0xbb, 0x61, 0x53, 0xae, 0x11 } };
+// gain = blue channel as gray; out = scene * (1 + glow * (2 * gain - 1))
+static void GainSetup(ID2D1Effect* gain, ID2D1Effect* arith, float glow) {
+    gain->SetValue(0, D2D1::Matrix5x4F(0, 0, 0, 0,  0, 0, 0, 0,  1, 1, 1, 0,  0, 0, 0, 0,  0, 0, 0, 1));
+    arith->SetValue(0, D2D1::Vector4F(2.f * glow, 1.f - glow, 0.f, 0.f));
+    arith->SetValue(1, (BOOL)TRUE);
+}
+static void PostDraw(ID2D1Image* back) {
+    std::vector<PostLens> L; L.swap(gPost);
+    if (L.empty() || !gLensScene || !gDC) return;
+    if (gPostOwner != RtTok(gDC)) {
+        PostFree(); gPostOwner = RtTok(gDC);
+        gDC->CreateEffect(kFxDisp, &gPostDisp); gDC->CreateEffect(kFxColor, &gPostGain); gDC->CreateEffect(kFxArith, &gPostArith);
+        if (gPostDisp) { gPostDisp->SetValue(1, (UINT32)0); gPostDisp->SetValue(2, (UINT32)1); }
+        if (gPostGain && gPostArith) GainSetup(gPostGain, gPostArith, LENS_GLOW);
+    }
+    if (!gPostDisp) return;
+    float dpx, dpy; gDC->GetDpi(&dpx, &dpy); float k = dpx / 96.f;
+    D2D1_SIZE_U ps = gLensScene->GetPixelSize();
+    if (!gPostMap || gPostMap->GetPixelSize().width != ps.width || gPostMap->GetPixelSize().height != ps.height) {
+        SafeRelease(gPostMap);
+        gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gPostMap);
+        if (!gPostMap) return;
+    }
+    gDC->SetTarget(gPostMap);                                           // all the lenses' maps, in place
+    gDC->SetTransform(D2D1::Matrix3x2F::Identity());
+    gDC->Clear(D2D1::ColorF(0.5f, 0.5f, 0.5f, 1.f));
+    for (auto& l : L) { ID2D1Bitmap1* m = LensMapGet(l.w, l.h, l.r, l.refr, k, dpx); if (m) gDC->DrawBitmap(m, D2D1::RectF(l.x, l.y, l.x + l.w, l.y + l.h), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR); }
+    gDC->SetTarget(back);
+    gPostDisp->SetInput(0, gLensScene); gPostDisp->SetInput(1, gPostMap); gPostDisp->SetValue(0, 2.f * POST_MAXOFF * k);
+    ID2D1Image* out = nullptr;
+    if (gPostGain && gPostArith) { gPostGain->SetInput(0, gPostMap); gPostArith->SetInputEffect(0, gPostDisp); gPostArith->SetInputEffect(1, gPostGain); gPostArith->GetOutput(&out); }
+    else gPostDisp->GetOutput(&out);
+    if (!out) return;
+    ID2D1Factory* f = nullptr; gDC->GetFactory(&f);
+    for (auto& l : L) {
+        ID2D1RoundedRectangleGeometry* g = nullptr;
+        D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(l.x, l.y, l.x + l.w, l.y + l.h), l.r, l.r);
+        if (!f || FAILED(f->CreateRoundedRectangleGeometry(rr, &g))) continue;
+        gDC->PushLayer(D2D1::LayerParameters1(D2D1::RectF(l.x - 1, l.y - 1, l.x + l.w + 1, l.y + l.h + 1), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), l.a), nullptr);
+        gDC->DrawImage(out);
+        if (l.tint.a > 0.002f) { ID2D1SolidColorBrush* tb = nullptr; gDC->CreateSolidColorBrush(l.tint, &tb); if (tb) { gDC->FillRoundedRectangle(rr, tb); tb->Release(); } }
+        if (gGlSpec) {                                                  // the same bright edge as the glass panels
+            gGlSpec->SetStartPoint(D2D1::Point2F(l.x, l.y)); gGlSpec->SetEndPoint(D2D1::Point2F(l.x + std::min(l.w, l.h * 2.5f + 40.f), l.y + l.h)); gGlSpec->SetOpacity(1.f);
+            gDC->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l.x + 0.6f, l.y + 0.6f, l.x + l.w - 0.6f, l.y + l.h - 0.6f), std::max(0.f, l.r - 0.6f), std::max(0.f, l.r - 0.6f)), gGlSpec, 1.2f);
+        }
+        gDC->PopLayer();
+        g->Release();
+    }
+    SafeRelease(f); out->Release();
+}
 static void LensEnd(ID2D1Image* back) {
-    if (!back) return;
+    if (!back) { gPost.clear(); return; }
     gDC->SetTarget(back); back->Release();
     gDC->SetTransform(D2D1::Matrix3x2F::Identity());
     gDC->DrawImage(gLensScene, D2D1::Point2F(0, 0), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
-    if (gMX < -100.f) return;
+    PostDraw(back);
+    gSceneOn = false;
+    if (gMX < -100.f || !LensActive()) return;
     float dpx, dpy; gDC->GetDpi(&dpx, &dpy); float k = dpx / 96.f;
     D2D1_SIZE_U ss = gLensScene->GetPixelSize();
     float hs = gLensSize * 0.5f * k, cx = gMX * k, cy = gMY * k;
