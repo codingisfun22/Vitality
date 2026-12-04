@@ -1213,7 +1213,7 @@ static std::wstring BindText(const Bind& b) {
 }
 
 // ================================================================== INI + startup
-static const wchar_t* APP_VER = L"1.3.0";
+static const wchar_t* APP_VER = L"1.3.1";
 // Where this copy came from. Steam and the Microsoft Store update the app themselves, so the
 // GitHub update check is off there; the Store build also can't use the Run key or HKLM.
 enum { CH_DIRECT, CH_STEAM, CH_STORE };

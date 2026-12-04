@@ -1,3 +1,13 @@
+# Vitality 1.3.1
+
+By **slep** · built with **Claude** by Anthropic
+
+## Changes in 1.3.1
+- **The original cursor lens is back**, with its silky edge and the same bend as before.
+- **Cleaner switches:** no glow ring around the line of light.
+
+---
+
 # Vitality 1.3.0
 
 By **slep** · built with **Claude** by Anthropic
