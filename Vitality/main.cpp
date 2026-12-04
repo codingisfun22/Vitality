@@ -1504,7 +1504,7 @@ static IDCompositionDevice* gDcDev = nullptr; static IDCompositionTarget* gDcTgt
 static bool GlassOn() { return gGlass && gCompActive; }
 static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; }       // background opacity
 static float GCard() { return GlassOn() ? 0.86f * (1.f - gGlassPanel / 100.f * 0.88f) : 0.86f; }
-static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy(); static void BgCacheTrim(); static void BgThumbFreeFwd(); static void BgThumbPrep();
+static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy(); static void BgCacheTrim(); static void BgThumbFreeFwd(); static void BgThumbPrep(); static void LensMapsTrim(); static void XBmTrim();
 static ID2D1Image* LensBegin(); static void LensEnd(ID2D1Image* back); static bool LensUpdate(float dt); static void LensFree();
 static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop(bool pushed); static bool gGlFrame = false; static void PostFreeFwd();
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow, int refr = -1); static void GlFree(); static bool GlassFx();
@@ -2686,10 +2686,10 @@ static unsigned long long XHash(const Xh& x, float k, bool crisp, float spread, 
     if (gAnim && x.v[XK_ANIM]) mix((unsigned long long)(gTime * 120.f));
     return h;
 }
+static void XBmTrim() { if (gXBm.size() > 400) { for (auto& e : gXBm) SafeRelease(e.second.bmp); gXBm.clear(); } }
 static void XBlit(int key, const Xh& x, float k, bool crisp, float spread, bool fire, float cx, float cy, float zoom, bool nearest) {
     ID2D1RenderTarget* rt = C->rt;
-    if (gXBm.size() > 400) { for (auto& e : gXBm) SafeRelease(e.second.bmp); gXBm.clear(); }
-    XBm& b = gXBm[key];
+    XBm& b = gXBm[key];                                                // (a full cache is emptied between frames: XBmTrim)
     if (b.rt != RtTok(rt)) { SafeRelease(b.bmp); b.rt = RtTok(rt); b.hash = 0; }
     unsigned long long h = XHash(x, k, crisp, spread, fire);
     if (!b.bmp || b.hash != h) {
@@ -4298,6 +4298,7 @@ static void DrawItem(Item& it, int idx) {
             float m = it.sp.x, mc = Clamp01(m);
             float tx0 = x0 - 7, tw = x1 - x0 + 14, th = 12.f, tyy = ty - th / 2;
             if (!lens) FillRR(tx0, tyy, tw, th, th / 2, Cc(0, 0, 0, 0.18f));      // (clear tube when it's a real lens)
+            FillRR(tx0 + 4, ty - 1.f, tw - 8, 2.f, 1.f, Cc(255, 255, 255, 0.22f + 0.08f * hv));   // the whole track, dim, so you can see where it goes
             if (kx > x0) {                                                        // the liquid: a crisp line of light inside the clear tube
                 float lw = kx - tx0 - 4;
                 GlowRR(tx0 + 4, ty - 1.5f, lw, 3, 1.5f, 0.45f + 0.35f * hv + 0.3f * mc);
@@ -4312,10 +4313,11 @@ static void DrawItem(Item& it, int idx) {
             // clear like the cursor lens at rest; while you hold or drag it, a little frost and a sharp marker at the
             // exact value (the middle of the lens doesn't bend, so the marker stays crisp) make it easy to follow
             FillRR(kx - 1.f, ty - kh * 0.30f, 2.f, kh * 0.60f, 1.f, Cc(255, 255, 255, 0.45f + 0.5f * mc));
-            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.16f * mc + 0.03f * hv);
+            FillRR(kx - kw / 2 + 1.f, ty - kh / 2 + 2.5f, kw - 2.f, kh, kh / 2, Cc(0, 0, 0, 0.18f));   // a soft shadow under the bead
+            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.10f + 0.14f * mc + 0.04f * hv);   // a whisper of frost at rest (easy to spot), a bit more while held
             if (lens) PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, tint, gCtlRefr);
             else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
-                StrokeRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, Cc(255, 255, 255, 0.35f), 1.f);
+                FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (0.14f + 0.14f * mc) * gA));
             } else Circle(kx, ty, 7.f, Cc(255, 255, 255));
         } else {
         FillRR(x0, ty - 1, x1 - x0, 2, 1, Cc(44, 44, 44));
@@ -4352,14 +4354,14 @@ static void DrawItem(Item& it, int idx) {
             // liquid glass switch, exactly like the cursor lens: a clear bending track with a line of light that shows on / off
             float sw2 = 46, sh2 = 24; sx = r.x + r.w - sw2; sy = r.y + (r.h - sh2) / 2;
             bool tl = PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5);
-            if (!tl && !GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));   // (a real lens track stays clear)
+            if (!tl) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(255, 255, 255, 0.05f));   // (no lens here: a faint track, no rim)
             {   // no knob: just the line of light. Off = a short dim line, on = it runs the whole track and glows (it stretches as it moves)
                 float st = std::min(5.f, fabsf(it.sp.v) * 0.3f), lw = std::min(sw2 - 12.f, (sw2 - 12) * (0.28f + 0.72f * on) + st), th2 = 3.f + 0.6f * on;
                 float la = (0.30f + 0.65f * on + 0.08f * hv) * gA;
                 if (on > 0.01f) GlowRR(sx + 6, sy + sh2 / 2 - th2 / 2, lw, th2, th2 / 2, on * 0.85f);
                 FillRR(sx + 6, sy + sh2 / 2 - th2 / 2, lw, th2, th2 / 2, D2D1::ColorF(1, 1, 1, Clamp01(la)));
                 if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the clear track bends it
-                else StrokeRR(sx, sy, sw2, sh2, sh2 / 2, Cc(255, 255, 255, 0.25f + 0.2f * hv), 1.f);
+                // (no outline: it read as a ring around the switch)
             }
             break;
         }
@@ -5773,7 +5775,7 @@ static void RenderMain() {
     if (!rt) return;
     C = &gMainCtx;
     gGlFrame = false;
-    WatchTick(); BgCacheTrim(); LayTrim();
+    WatchTick(); BgCacheTrim(); LayTrim(); LensMapsTrim(); XBmTrim();   // caches are emptied only here, between frames, never mid-frame
     rt->BeginDraw();
     ID2D1Image* lensBack = gUseSwap ? LensBegin() : nullptr;          // cursor lens: draw the frame offscreen first
     LensHoleBuild();
@@ -6539,16 +6541,6 @@ static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
 static Layer LZ; static bool gZShown = false;
 static ID2D1Bitmap* gZBmp = nullptr; static ID2D1BitmapBrush* gZBrush = nullptr; static void* gZBmpRT = nullptr; static int gZBmpW = 0, gZBmpH = 0;
 static void SetTimerZoom() { if (gZoomOn || (gXOn && (gXAds || gX.v[XK_SPREAD] > 0 || gX.v[XK_FIRE]))) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
-// Direct3D's own lock around every call, so nothing (Direct2D, the driver, Windows) can ever use the device from two threads at once.
-static const GUID kIID_D3D10Multithread = { 0x9B7E4E00, 0x342C, 0x4106, { 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0 } };
-struct VtMultithread : public IUnknown {
-    virtual void STDMETHODCALLTYPE Enter() = 0; virtual void STDMETHODCALLTYPE Leave() = 0;
-    virtual BOOL STDMETHODCALLTYPE SetMultithreadProtected(BOOL on) = 0; virtual BOOL STDMETHODCALLTYPE GetMultithreadProtected() = 0;
-};
-static void D3DProtect(IUnknown* dev) {
-    VtMultithread* mt = nullptr;
-    if (dev && SUCCEEDED(dev->QueryInterface(kIID_D3D10Multithread, (void**)&mt)) && mt) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
-}
 static void ZCapFree() {
     ZFxFree();
     ReleaseCtx(gZCtx);
@@ -6574,8 +6566,7 @@ static bool ZCapInit(HMONITOR hm) {
     f->Release();
     if (!found) return false;
     D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
-    if (SUCCEEDED(hr)) D3DProtect(gZC.dev);
+    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
     IDXGIOutput1* o1 = nullptr;
     if (SUCCEEDED(hr)) hr = out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1);
     if (SUCCEEDED(hr)) hr = o1->DuplicateOutput(gZC.dev, &gZC.dup);
@@ -9029,15 +9020,17 @@ static void PostLensAdd(float x, float y, float w, float h, float r, D2D1_COLOR_
 }
 // One lens's bend map at its own size: rounded-rect shape, OverShifted's f(x) across the whole lens,
 // red/green = where to look, blue = the angled glow (0.5 = none).
+static void LensMapsTrim() { if (gLensMaps.size() > 160) { for (auto& kv : gLensMaps) SafeRelease(kv.second); gLensMaps.clear(); } }
 static ID2D1Bitmap1* LensMapGet(float w, float h, float r, int refr, float k, float dpx) {
+    w = std::max(2.f, roundf(w)); h = std::max(2.f, roundf(h)); r = roundf(r);                 // whole pixels: one map serves many frames
     unsigned long long key = 1469598103934665603ULL;
-    int v[5] = { (int)lroundf(w * 2), (int)lroundf(h * 2), (int)lroundf(r * 2), refr, (int)lroundf(k * 100) };
+    int v[5] = { (int)w, (int)h, (int)r, refr, (int)lroundf(k * 100) };
     for (int x : v) { key ^= (unsigned long long)(unsigned)x; key *= 1099511628211ULL; }
     auto it = gLensMaps.find(key); if (it != gLensMaps.end()) return it->second;
-    if (gLensMaps.size() > 96) { for (auto& kv : gLensMaps) SafeRelease(kv.second); gLensMaps.clear(); }
     int pw = std::max(2, (int)ceilf(w * k)), ph = std::max(2, (int)ceilf(h * k));
     std::vector<UINT32> px((size_t)pw * ph, 0xFF808080u);
     const float A = 0.7f, Bc = 2.3f, D = 6.9f, lnCE = logf(5.2f * 2.718281828459045f), fp = refr / 100.f, maxpx = POST_MAXOFF * k;
+    float gk = Clamp01((std::min(w, h) - 16.f) / 90.f) * 0.9f + 0.1f;  // small lenses (switches, slider tubes) get almost no rim glow: no ring
     float Rn = std::max(4.f, std::min(w, h) * 0.5f), rr = std::min(r, std::min(w, h) * 0.5f), hx = w / 2 - rr, hy = h / 2 - rr;
     for (int j = 0; j < ph; j++) for (int i = 0; i < pw; i++) {
         float X = (i + 0.5f) / k - w / 2, Y = (j + 0.5f) / k - h / 2;
@@ -9050,7 +9043,7 @@ static ID2D1Bitmap1* LensMapGet(float w, float h, float r, int refr, float k, fl
         float f = 1.f - Bc * expf((-D * dn - A) * lnCE), s2 = powf(std::max(1e-3f, f), fp);
         float off = std::min(maxpx, (1.f - s2) * Rn * k);
         float t = Clamp01((dn - 0.08f) / (0.f - 0.08f)), sm = t * t * (3.f - 2.f * t);
-        float g = sinf(atan2f(-ny, nx) - 0.5f) * sm;                    // the lens's glow: bright on one side of the rim, shaded on the other
+        float g = sinf(atan2f(-ny, nx) - 0.5f) * sm * gk;               // the lens's glow: bright on one side of the rim, shaded on the other
         UINT32 R = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f - nx * off / (2.f * maxpx)) * 255.f)));
         UINT32 G = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f - ny * off / (2.f * maxpx)) * 255.f)));
         UINT32 B = (UINT32)std::max(0L, std::min(255L, lroundf((0.5f + 0.5f * g) * 255.f)));
@@ -9175,14 +9168,13 @@ static void ApplyBackdrop() {
 }
 static bool CreateSwapChainRT() {
     if (!gD2D1) return false;
-    // No driver worker threads: a crash dump showed the NVIDIA driver's own background thread reading
-    // damaged memory. With this flag every GPU call runs on our window thread, in order.
-    UINT fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
+    // (Plain device. Turning on Direct3D's lock and "no driver threads" here made Direct2D crash inside its own
+    // command buffer, d2d1.dll+0xd77cc, many times an hour; the damage they were meant to stop is fixed at its source.)
+    UINT fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
     if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv + 1, 3, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
     if (FAILED(hr)) return false;
-    D3DProtect(gD3D);
     IDXGIDevice1* dx = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
     hr = gD3D->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx);
     if (SUCCEEDED(hr)) hr = dx->GetAdapter(&ad);
