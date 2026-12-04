@@ -1358,6 +1358,7 @@ static ID2D1Image* LensBegin(); static void LensEnd(ID2D1Image* back); static bo
 static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop(bool pushed); static bool gGlFrame = false; static void PostFreeFwd();
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow, int refr = -1); static void GlFree(); static bool GlassFx();
 static bool PostLensOK(bool settingsItem); static void PostLensAdd(float x, float y, float w, float h, float r, D2D1_COLOR_F tint, int refr); static void DrawTooltip();
+static void GlassShine(float x, float y, float w, float h, float r, float t);
 struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
@@ -1515,6 +1516,7 @@ struct Item {
     std::function<int(int)> toDisp, fromDisp; int amn, amx;
     std::function<bool()> shown; std::wstring tip;
     float hov, prs, vis, flash; Spring sp; bool init; int card; int smask;
+    float kv = 0.f, kp = -1.f;                                          // slider knob speed (for the liquid stretch)
 };
 struct CardDef { int page; RF r; std::wstring title; };
 static std::vector<Item> IT;
@@ -3935,25 +3937,34 @@ static void DrawItem(Item& it, int idx) {
         int iv = (int)lroundf(it.vis);
         std::wstring vt = it.fmt ? it.fmt(iv) : F(L"%d", iv);
         float vw = r.w < 200 ? 44.f : 96.f, fs = r.w < 200 ? 11.5f : 13.f;
-        Txt(it.text, r.x, r.y, r.w - vw, 20, fs, 0, Mix(150, 255, hv));
+        Txt(it.text, r.x, r.y, r.w - vw, 20, fs, 0, GlassOn() ? Mix(220, 255, hv) : Mix(150, 255, hv));
         Txt(vt, r.x + r.w - vw, r.y, vw, 20, fs, 1, Cc(255, 255, 255), 2);
         float ty = r.y + 34, x0 = r.x + 7, x1 = r.x + r.w - 7;
         float kx = std::max(x0, std::min(x1, x0 + (it.vis - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn)));
         bool drag = gDrag == idx;
         if (GlassUI()) {
-            // liquid glass slider: a glass groove, a bright fill, and a knob that swells into a clear lens while you drag it
-            float cl = drag ? 1.f : std::max(it.prs, 0.f);
-            FillRR(x0 - 3, ty - 3, x1 - x0 + 6, 6, 3, Cc(0, 0, 0, 0.34f));
-            FillRR(x0 - 3, ty - 3, x1 - x0 + 6, 2, 1, Cc(0, 0, 0, 0.22f));
-            StrokeRR(x0 - 3, ty - 3, x1 - x0 + 6, 6, 3, Cc(255, 255, 255, 0.10f), 1.f);
-            if (kx > x0) { GlowRR(x0 - 3, ty - 3, kx - x0 + 3, 6, 3, 0.35f + 0.3f * hv); FillRR(x0 - 3, ty - 3, kx - x0 + 6, 6, 3, Cc(255, 255, 255, 0.95f)); }
-            if (it.def != INT_MIN) { float dx = x0 + (it.def - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn); Circle(dx, ty, 1.6f, Cc(255, 255, 255, 0.45f)); }
-            float kw = 26.f + 4.f * hv + 16.f * cl, kh = 17.f + 2.f * hv + 11.f * cl;
-            FillRR(kx - kw / 2 - 1, ty - kh / 2 + 2.5f, kw + 2, kh + 1, kh / 2, Cc(0, 0, 0, 0.22f));
-            if (PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5)) {                                   // a real lens: bends the track under it, like the cursor lens
-                PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (1.f - cl) * 0.30f), gCtlRefr);
-            } else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
-                if (cl < 0.999f) FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (1.f - cl) * 0.93f * gA));
+            // Liquid glass slider: a glass tube with glowing liquid inside, and a knob that is a white glass pill
+            // at rest and swells (with a bounce) into a clear lens while you drag it, stretching with speed.
+            bool setItem = (it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5;
+            bool lens = PostLensOK(setItem);
+            float m = it.sp.x, mc = Clamp01(m);
+            float tx0 = x0 - 7, tw = x1 - x0 + 14, th = 12.f, tyy = ty - th / 2;
+            FillRR(tx0, tyy, tw, th, th / 2, Cc(0, 0, 0, 0.30f));                   // inside of the tube
+            if (kx > x0) {                                                        // the liquid
+                GlowRR(tx0 + 3, ty - 3, kx - tx0 - 3, 6, 3, 0.45f + 0.35f * hv + 0.3f * mc);
+                FillRR(tx0 + 3, ty - 3, kx - tx0 - 3, 6, 3, Cc(255, 255, 255, 0.97f));
+            }
+            if (it.def != INT_MIN) { float dx = x0 + (it.def - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn); Circle(dx, ty, 1.5f, Cc(255, 255, 255, 0.5f)); }
+            if (lens) PostLensAdd(tx0, tyy, tw, th, th / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the tube is a lens too
+            else StrokeRR(tx0, tyy, tw, th, th / 2, Cc(255, 255, 255, 0.14f), 1.f);
+            float st = std::min(0.45f, fabsf(it.kv) * 0.35f);                    // liquid stretch with speed
+            float kw = (30.f + 5.f * hv + 24.f * m) * (1.f + st), kh = (20.f + 2.f * hv + 12.f * m) * (1.f - st * 0.3f);
+            kw = std::max(10.f, kw); kh = std::max(8.f, kh);
+            FillRR(kx - kw / 2 - 1, ty - kh / 2 + 3.f, kw + 2, kh + 1, kh / 2, Cc(0, 0, 0, 0.25f));
+            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, (1.f - mc) * 0.86f);
+            if (lens) PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, tint, gCtlRefr);
+            else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
+                if (mc < 0.999f) FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, tint.a * gA));
             } else Circle(kx, ty, 7.f, Cc(255, 255, 255));
         } else {
         FillRR(x0, ty - 1, x1 - x0, 2, 1, Cc(44, 44, 44));
@@ -3968,9 +3979,14 @@ static void DrawItem(Item& it, int idx) {
             float bw = std::max(54.f, TextW(vt, 11.5f, 1, 0) + 22), bh = 22, bx = kx - bw / 2, by = ty - 40 - e * 6;
             float sA = gA; gA *= e;
             GlowRR(bx, by, bw, bh, 7, 0.7f);
+            if (GlassPanel(bx, by - 2, bw, bh + 2, (bh + 2) / 2, false, gCtlRefr)) {   // glass bubble
+                FillRR(bx, by - 2, bw, bh + 2, (bh + 2) / 2, Cc(0, 0, 0, 0.22f));
+                Txt(vt, bx, by - 1, bw, bh, 11.5f, 1, Cc(255, 255, 255), 1);
+            } else {
             FillRR(bx, by, bw, bh, 7, Cc(255, 255, 255));
             if (gTri) { XF tx(D2D1::Matrix3x2F::Translation(kx, by + bh - 0.5f)); C->rt->FillGeometry(gTri, B(Cc(255, 255, 255))); }
             Txt(vt, bx, by, bw, bh, 11.5f, 1, Cc(0, 0, 0), 1);
+            }
             gA = sA;
         }
         gA = saveA;
@@ -3978,14 +3994,17 @@ static void DrawItem(Item& it, int idx) {
     }
     case T_TOGGLE: {
         { size_t nl = it.text.find(L'\n');
-          if (nl == std::wstring::npos) Txt(it.text, r.x, r.y, r.w - 56, r.h, 13, 0, Mix(185, 255, hv));
+          if (nl == std::wstring::npos) Txt(it.text, r.x, r.y, r.w - 56, r.h, 13, 0, GlassOn() ? Mix(225, 255, hv) : Mix(185, 255, hv));
           else { Txt(it.text.substr(0, nl), r.x, r.y + 1, r.w - 56, 20, 13, 0, Mix(205, 255, hv)); Txt(it.text.substr(nl + 1), r.x, r.y + 20, r.w - 56, 17, 10.5f, 0, Cc(118, 118, 118)); } }
         float sw = 40, sh = 20, sx = r.x + r.w - sw, sy = r.y + (r.h - sh) / 2, on = Clamp01(it.sp.x);
         if (GlassUI()) {
             // liquid glass switch: glass track that fills white, and a knob that turns into clear glass while it slides
             float sw2 = 46, sh2 = 24; sx = r.x + r.w - sw2; sy = r.y + (r.h - sh2) / 2;
-            if (!GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));
+            bool tl = PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5);
+            if (tl) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(0, 0, 0, 0.28f));
+            else if (!GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));
             if (on > 0.01f) { GlowRR(sx, sy, sw2, sh2, sh2 / 2, on * 0.7f); FillRR(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, on * 0.92f * gA)); }
+            if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the track is a lens over its own fill
             float mv = Clamp01(fabsf(it.sp.v) * 0.06f + it.prs * 0.6f), stretch = std::min(8.f, fabsf(it.sp.v) * 0.4f);
             float kw = 18.f + stretch + 6.f * mv, kh = 18.f + 2.f * mv;
             float kx = sx + 3 + on * (sw2 - 6 - kw), ky = sy + (sh2 - kh) / 2;
@@ -4033,6 +4052,7 @@ static void DrawItem(Item& it, int idx) {
             } else {
                 if (!ok) FillRR(r.x, r.y + lift, r.w, r.h, br, Cc(14, 14, 16, 0.93f));
                 if (hv > 0.02f) { GlowRR(r.x, r.y, r.w, r.h, br, hv * 0.45f); FillRR(r.x, r.y + lift, r.w, r.h, br, Cc(255, 255, 255, 0.07f * hv)); }
+                GlassShine(r.x, r.y + lift, r.w, r.h, br, hv);
                 if (bt == L"<" || bt == L">") ChevronIcon(r.x + r.w / 2, r.y + r.h / 2 + lift, bt == L"<", Mix(205, 255, hv));
                 else label(Mix(215, 255, hv), Cc(150, 150, 150));
             }
@@ -4103,6 +4123,7 @@ static void DrawItem(Item& it, int idx) {
         if (GlassUI()) {                                                // glass card (Plate made the glass), lifting with the mouse
             GlassPanel(x, y, w, h, 12, true);
             if (hv > 0.01f) FillRR(x, y, w, h, 12, Cc(255, 255, 255, 0.05f * hv));
+            GlassShine(x, y, w, h, 12, hv);
             float sel = std::max(std::max(hv, it.flash), live ? 1.f : 0.f);
             if (sel > 0.01f) StrokeRR(x, y, w, h, 12, Cc(255, 255, 255, 0.55f * sel), 1.2f);
         } else {
@@ -4586,7 +4607,7 @@ static void DrawPageContents(int page) {
         XF xf(D2D1::Matrix3x2F::Translation(0, (1.f - e) * 20.f - 2.5f * hv));
         gA = baseA * e;
         GlowRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, 0.2f * hv);
-        if (GlassPanel(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, true)) { if (hv > 0.01f) FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(255, 255, 255, 0.045f * hv)); }
+        if (GlassPanel(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, true)) { if (hv > 0.01f) FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(255, 255, 255, 0.045f * hv)); GlassShine(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, hv); }
         else FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), GCard()));
         if (GlassOn()) FillRR(cd.r.x + 14, cd.r.y + 1, cd.r.w - 28, 1, 0, Cc(255, 255, 255, 0.10f + 0.08f * hv));   // glass edge highlight
         StrokeRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Mix(34, 70, hv));
@@ -5775,6 +5796,12 @@ static void Update(float dt) {
             float tgt = (float)it.get();
             if (!it.init || gDrag == i) { it.vis = tgt; it.init = true; }
             else busy |= Approach(it.vis, tgt, dt, 16.f);
+            busy |= it.sp.Step(gDrag == i ? 1.f : 0.f, dt, 260.f, 13.f);   // knob morph: white pill <-> clear lens, with a little bounce
+            float nv = (it.vis - it.mn) / (float)std::max(1, it.mx - it.mn);
+            if (it.kp < -0.5f || dt <= 0.f) it.kp = nv;
+            float inst = (nv - it.kp) / std::max(dt, 0.001f); it.kp = nv;
+            it.kv += (inst - it.kv) * Clamp01(dt * 18.f);
+            if (fabsf(it.kv) > 0.01f) busy = true; else it.kv = 0.f;
         } else if (it.t == T_TOGGLE) {
             float tgt = it.get() ? 1.f : 0.f;
             if (!it.init) { it.sp.x = tgt; it.init = true; }
@@ -7843,7 +7870,7 @@ static void BgSync() {
 static ID2D1Bitmap1 *gGlBack = nullptr, *gGlMap = nullptr, *gGlNoise = nullptr;
 static ID2D1Effect *gGlBlur = nullptr, *gGlDisp = nullptr, *gGlSat = nullptr, *gGlGain = nullptr, *gGlArith = nullptr;
 static ID2D1BitmapBrush1* gGlNoiseBr = nullptr; static ID2D1ImageBrush* gGlBr = nullptr; static ID2D1RadialGradientBrush* gGlRim = nullptr;
-static ID2D1LinearGradientBrush *gGlSpec = nullptr, *gGlSheen = nullptr, *gGlDepth = nullptr;
+static ID2D1LinearGradientBrush *gGlSpec = nullptr, *gGlSheen = nullptr, *gGlDepth = nullptr, *gGlShine = nullptr;
 static void* gGlOwner = nullptr;
 struct GlPane { float x, y, w, h, r, k; };
 static ID2D1Bitmap1* gGlMapFull = nullptr; static bool gGlMapDirty = true;
@@ -7851,7 +7878,7 @@ static std::vector<GlPane> gGlPanes, gGlPrev; static unsigned long long gGlKey =
 static const float GL_CELL = 2.f, GL_MAXOFF = 140.f;
 static void GlFree() {
     SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlMapFull); gGlMapDirty = true; SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat); SafeRelease(gGlGain); SafeRelease(gGlArith);
-    SafeRelease(gGlNoiseBr); SafeRelease(gGlBr); SafeRelease(gGlRim); SafeRelease(gGlSpec); SafeRelease(gGlSheen); SafeRelease(gGlDepth); gGlOwner = nullptr; gGlKey = 1; gGlMW = gGlMH = 0;
+    SafeRelease(gGlNoiseBr); SafeRelease(gGlBr); SafeRelease(gGlRim); SafeRelease(gGlSpec); SafeRelease(gGlSheen); SafeRelease(gGlDepth); SafeRelease(gGlShine); gGlOwner = nullptr; gGlKey = 1; gGlMW = gGlMH = 0;
 }
 static bool GlassFx() { return BdActive(); }                            // glass panels bend the backdrop, so they need one
 static const GUID kGlBlur = { 0x1feb6d69, 0x2fe6, 0x4ac9, { 0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5 } };
@@ -7905,6 +7932,8 @@ static bool GlMake(D2D1_SIZE_U ps, float dpx) {
         if (SUCCEEDED(gDC->CreateGradientStopCollection(sh2, 2, &gs))) { gDC->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1)), gs, &gGlSheen); gs->Release(); }
         D2D1_GRADIENT_STOP dp2[2] = { { 0.f, D2D1::ColorF(0, 0, 0, 0) }, { 1.f, D2D1::ColorF(0, 0, 0, 1) } };   // thickness: a little shade at the bottom
         if (SUCCEEDED(gDC->CreateGradientStopCollection(dp2, 2, &gs))) { gDC->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 1)), gs, &gGlDepth); gs->Release(); }
+        D2D1_GRADIENT_STOP sw3[3] = { { 0.f, D2D1::ColorF(1, 1, 1, 0) }, { 0.5f, D2D1::ColorF(1, 1, 1, 0.16f) }, { 1.f, D2D1::ColorF(1, 1, 1, 0) } };   // hover light sweep
+        if (SUCCEEDED(gDC->CreateGradientStopCollection(sw3, 3, &gs))) { gDC->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(1, 0)), gs, &gGlShine); gs->Release(); }
     }
     if (!gGlBlur) return false;
     if (!gGlBack || gGlBack->GetPixelSize().width != ps.width || gGlBack->GetPixelSize().height != ps.height) {
@@ -8029,6 +8058,14 @@ static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow,
         }
     }
     return true;
+}
+// A band of light that sweeps across glass as the mouse arrives (t = hover 0..1), and back as it leaves.
+static void GlassShine(float x, float y, float w, float h, float r, float t) {
+    if (!gGlShine || t < 0.02f || t > 0.985f || !GlassUI()) return;
+    float band = std::min(110.f, w * 0.35f + 30.f), bx = x - band + (w + band * 2.f) * t;
+    gGlShine->SetStartPoint(D2D1::Point2F(bx - band * 0.5f, y)); gGlShine->SetEndPoint(D2D1::Point2F(bx + band * 0.5f, y + h * 0.35f));
+    gGlShine->SetOpacity(Clamp01(sinf(t * 3.14159f) * 1.1f * gA));
+    C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), gGlShine);
 }
 // Paints the chosen backdrop as the window background.
 static bool BdDraw() {
