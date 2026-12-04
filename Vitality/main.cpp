@@ -4382,7 +4382,6 @@ static void DrawItem(Item& it, int idx) {
             {   // no knob: just the line of light. Off = a short dim line, on = it runs the whole track and glows (it stretches as it moves)
                 float st = std::min(5.f, fabsf(it.sp.v) * 0.3f), lw = std::min(sw2 - 12.f, (sw2 - 12) * (0.28f + 0.72f * on) + st), th2 = 3.f + 0.6f * on;
                 float la = (0.30f + 0.65f * on + 0.08f * hv) * gA;
-                if (on > 0.01f) GlowRR(sx + 6, sy + sh2 / 2 - th2 / 2, lw, th2, th2 / 2, on * 0.85f);
                 FillRR(sx + 6, sy + sh2 / 2 - th2 / 2, lw, th2, th2 / 2, D2D1::ColorF(1, 1, 1, Clamp01(la)));
                 if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the clear track bends it
                 // (no outline: it read as a ring around the switch)
@@ -8851,12 +8850,18 @@ static void FontGalDraw(const Item& it) {
 // ================================================================== cursor lens
 // Liquid glass around the mouse inside Vitality, ported from OverShifted/LiquidGlass (MIT): a squircle of
 // clear glass that bends what's under it hard at the rim and adds a soft angled glow. No grain.
-// The frame is drawn offscreen, the small square under the cursor is read back and shaded on the CPU.
-static ID2D1Bitmap1 *gLensScene = nullptr, *gLensRead = nullptr, *gLensOut = nullptr; static void* gLensOwner = nullptr;
+// All on the GPU: the lens's bend (and glow) is worked out once into a high-precision map (only when its size or
+// refraction changes), and every frame the GPU bends the offscreen frame through it. No per-pixel CPU work, no read-back.
+static ID2D1Bitmap1 *gLensScene = nullptr; static void* gLensOwner = nullptr;
 static float gLensA = 0.f, gLensAV = 0.f;
-static std::vector<UINT32> gLensReg, gLensPx; static std::vector<float> gLensCh[3], gLensTmp;
 static ID2D1PathGeometry* gLensHole = nullptr;
-static void LensFree() { SafeRelease(gLensScene); SafeRelease(gLensRead); SafeRelease(gLensOut); SafeRelease(gLensHole); gLensOwner = nullptr; }
+static ID2D1Bitmap1 *gCurMap = nullptr, *gCurMapFull = nullptr; static ID2D1Effect *gCurDisp = nullptr, *gCurGain = nullptr, *gCurArith = nullptr;
+static ID2D1PathGeometry* gCurShape = nullptr; static int gCurKey[3] = { -1, -1, -1 };
+static void LensFree() {
+    SafeRelease(gLensScene); SafeRelease(gLensHole);
+    SafeRelease(gCurMap); SafeRelease(gCurMapFull); SafeRelease(gCurDisp); SafeRelease(gCurGain); SafeRelease(gCurArith); SafeRelease(gCurShape);
+    gCurKey[0] = gCurKey[1] = gCurKey[2] = -1; gLensOwner = nullptr;
+}
 static bool LensWanted() { return gLensOn && BdActive() && gUseSwap && gDC && !gTun && gMX > -100.f && IsWindowVisible(hWnd) && !IsIconic(hWnd); }
 static bool LensActive() { return gLensOn && BdActive() && gUseSwap && gDC && !gTun && gLensA > 0.004f; }
 // The window's film grain is kept out of the spot under the lens, so the lens never magnifies grain.
@@ -8917,99 +8922,51 @@ static ID2D1Image* LensBegin() {
     gSceneOn = true;
     return back;
 }
-// ---- the shader, on the CPU (same maths and default look as the original's showcase)
-struct LgParams { float power, a, b, c, d, fPower, noise, glowW, glowBias, glowE0, glowE1; };
-static void LgBoxBlur(std::vector<float>& ch, std::vector<float>& tmp, int w, int h, int r) {
-    if (r <= 0) return;
-    float inv = 1.f / (2 * r + 1);
-    for (int y = 0; y < h; y++) {
-        const float* s = &ch[(size_t)y * w]; float* d = &tmp[(size_t)y * w];
-        float acc = s[0] * (r + 1); for (int i = 1; i <= r; i++) acc += s[std::min(i, w - 1)];
-        for (int x = 0; x < w; x++) { d[x] = acc * inv; acc += s[std::min(x + r + 1, w - 1)] - s[std::max(x - r, 0)]; }
-    }
-    for (int x = 0; x < w; x++) {
-        float acc = tmp[x] * (r + 1); for (int i = 1; i <= r; i++) acc += tmp[(size_t)std::min(i, h - 1) * w + x];
-        for (int y = 0; y < h; y++) { ch[(size_t)y * w + x] = acc * inv; acc += tmp[(size_t)std::min(y + r + 1, h - 1) * w + x] - tmp[(size_t)std::max(y - r, 0) * w + x]; }
-    }
-}
+// ---- the lens shape (same maths and default look as the original's showcase)
 static float LgSdSuper(float px, float py, float n) {                  // signed distance to |x|^n + |y|^n = 1 (approx.)
     float ax = fabsf(px), ay = fabsf(py), num, den;
     if (n == 3.f) { num = ax * ax * ax + ay * ay * ay - 1.f; den = 3.f * sqrtf(ax * ax * ax * ax + ay * ay * ay * ay) + 0.00001f; }
     else { num = powf(ax, n) + powf(ay, n) - 1.f; den = n * sqrtf(powf(ax, 2.f * n - 2.f) + powf(ay, 2.f * n - 2.f)) + 0.00001f; }
     return num / den;
 }
-static void LgRender(int rw, int rh, float lcx, float lcy, float hs, float sigma, const LgParams& P, int sx0, int sy0, int ow, int oh, float ox0, float oy0) {
-    size_t n = (size_t)rw * rh;
-    gLensTmp.resize(n);
-    for (int k = 0; k < 3; k++) { gLensCh[k].resize(n); for (size_t i = 0; i < n; i++) gLensCh[k][i] = ((gLensReg[i] >> (k * 8)) & 255) / 255.f; }
-    if (sigma > 0.3f) {                                                 // three box passes ~ a gaussian blur
-        int r = std::max(1, (int)((sqrtf(12.f * sigma * sigma / 3.f + 1.f) - 1.f) / 2.f + 0.5f));
-        for (int k = 0; k < 3; k++) for (int p = 0; p < 3; p++) LgBoxBlur(gLensCh[k], gLensTmp, rw, rh, r);
-    }
-    gLensPx.assign((size_t)ow * oh, 0u);
-    // How much the glass shrinks the view, by distance from the rim: f(x) = 1 - b (ce)^(-dx-a), raised to the
-    // refraction power. Kept in a table so the per-pixel work is just a lookup.
-    static float lut[1025]; static float lutKey[6] = { -1.f, 0, 0, 0, 0, 0 };
-    const float LUT_MAX = 1.5f;
-    if (lutKey[0] != P.fPower || lutKey[1] != P.a || lutKey[2] != P.b || lutKey[3] != P.c || lutKey[4] != P.d) {
-        const float lnCE = logf(P.c * 2.718281828459045f);
-        for (int k = 0; k <= 1024; k++) {
-            float dist = k * LUT_MAX / 1024.f, f = 1.f - P.b * expf((-P.d * dist - P.a) * lnCE);
-            lut[k] = powf(std::max(1e-4f, f), P.fPower);
-        }
-        lutKey[0] = P.fPower; lutKey[1] = P.a; lutKey[2] = P.b; lutKey[3] = P.c; lutKey[4] = P.d;
-    }
-    auto shrink = [&](float dist) {
-        if (dist >= LUT_MAX) return lut[1024];
-        float u = dist * (1024.f / LUT_MAX); int k = (int)u; float t = u - k;
-        return lut[k] + (lut[k + 1] - lut[k]) * t;
-    };
-    auto mapTo = [&](float X, float Y, float& sx, float& sy) {          // where this spot of the glass looks
-        float px = (X - lcx) / hs, py = (Y - lcy) / hs;
-        float s = shrink(std::max(0.f, -LgSdSuper(px, py, P.power)));
-        sx = lcx + px * s * hs - 0.5f; sy = lcy + py * s * hs - 0.5f;
-    };
-    auto fetch = [&](float sx, float sy, float* acc) {                  // bilinear read of the scene
-        int x0 = (int)floorf(sx), y0 = (int)floorf(sy); float fx = sx - x0, fy = sy - y0;
-        int xa = std::max(0, std::min(rw - 1, x0)), xb = std::max(0, std::min(rw - 1, x0 + 1)), ya = std::max(0, std::min(rh - 1, y0)), yb = std::max(0, std::min(rh - 1, y0 + 1));
-        size_t i00 = (size_t)ya * rw + xa, i10 = (size_t)ya * rw + xb, i01 = (size_t)yb * rw + xa, i11 = (size_t)yb * rw + xb;
-        float w00 = (1 - fx) * (1 - fy), w10 = fx * (1 - fy), w01 = (1 - fx) * fy, w11 = fx * fy;
-        for (int k = 0; k < 3; k++) { const float* c = gLensCh[k].data(); acc[k] += c[i00] * w00 + c[i10] * w10 + c[i01] * w01 + c[i11] * w11; }
-    };
-    for (int j = 0; j < oh; j++) for (int i = 0; i < ow; i++) {
-        float X = ox0 + i + 0.5f, Y = oy0 + j + 0.5f, px = (X - lcx) / hs, py = (Y - lcy) / hs;
-        float dd = LgSdSuper(px, py, P.power);
-        float alpha = Clamp01(0.5f - dd * hs);                          // antialiased squircle edge
-        if (alpha <= 0.f) continue;
-        float dist = std::max(0.f, -dd);
-        float acc[3] = { 0.f, 0.f, 0.f };
-        float sx, sy; mapTo(X, Y, sx, sy);
-        // The rim squeezes a lot of the scene into a few pixels, mostly across the rim. One sample per pixel
-        // there sparkles like grain, so rim pixels average several samples spread across the rim (the middle
-        // stays a sharp 1:1 copy).
-        float s0 = shrink(dist);
-        if (dist < 0.4f && s0 < 0.999f) {
-            float nx = px * fabsf(px), ny = py * fabsf(py), nl = sqrtf(nx * nx + ny * ny);   // squircle normal
-            if (nl > 1e-6f) { nx /= nl; ny /= nl; } else { nx = 1.f; ny = 0.f; }
-            float ax, ay, bx, by; mapTo(X + nx, Y + ny, ax, ay); mapTo(X - ny, Y + nx, bx, by);
-            float fu = sqrtf((ax - sx) * (ax - sx) + (ay - sy) * (ay - sy)), fv = sqrtf((bx - sx) * (bx - sx) + (by - sy) * (by - sy));
-            int nu = fu > 1.15f ? std::min(12, (int)ceilf(fu * 1.5f)) : 1, nv = fv > 1.15f ? std::min(4, (int)ceilf(fv * 1.5f)) : 1;
-            if (nu * nv > 1) {
-                for (int b = 0; b < nv; b++) for (int a = 0; a < nu; a++) {
-                    float tu = (a + 0.5f) / nu - 0.5f, tv = (b + 0.5f) / nv - 0.5f, qx, qy;
-                    mapTo(X + nx * tu - ny * tv, Y + ny * tu + nx * tv, qx, qy); fetch(qx, qy, acc);
-                }
-                float inv = 1.f / (nu * nv); acc[0] *= inv; acc[1] *= inv; acc[2] *= inv;
-            } else fetch(sx, sy, acc);
-        } else fetch(sx, sy, acc);
-        float t = Clamp01((dist - P.glowE0) / (P.glowE1 - P.glowE0)), sm = t * t * (3.f - 2.f * t);
-        float mul = sinf(atan2f(-py, px) - 0.5f) * P.glowW * sm + 1.f + P.glowBias;   // texture space has y up
-        UINT32 o = (UINT32)lroundf(alpha * 255.f) << 24;
-        for (int k = 0; k < 3; k++) o |= (UINT32)lroundf(Clamp01(acc[k] * mul) * alpha * 255.f) << (k * 8);
-        gLensPx[(size_t)j * ow + i] = o;
-    }
-    (void)sx0; (void)sy0;
+static unsigned short HalfF(float f) {                                  // float -> 16-bit float (for the precise bend map)
+    unsigned int x; memcpy(&x, &f, 4);
+    unsigned int sign = (x >> 16) & 0x8000; int e = (int)((x >> 23) & 0xFF) - 127 + 15; unsigned int m = x & 0x7FFFFF;
+    if (e <= 0) return (unsigned short)sign;
+    if (e >= 31) return (unsigned short)(sign | 0x7C00);
+    return (unsigned short)(sign | (e << 10) | ((m + 0x1000) >> 13));
 }
+// The bend map for a lens of half-size hs (DIPs): red/green = where each spot looks (offset / (2*hs) + 0.5),
+// blue = the angled rim glow (0.5 = none). 16-bit float so the bend is smooth, not stepped.
+static ID2D1Bitmap1* CurMapMake(float hsDip, float k, float fPower, float dpx, bool& half) {
+    int pw = std::max(4, (int)ceilf(2.f * hsDip * k)), ph = pw;
+    const float A = 0.7f, Bc = 2.3f, C5 = 5.2f, D = 6.9f, lnCE = logf(C5 * 2.718281828459045f), glowW = 0.3f, e0 = 0.06f;
+    std::vector<float> R((size_t)pw * ph), G(R.size()), Bl(R.size());
+    for (int j = 0; j < ph; j++) for (int i = 0; i < pw; i++) {
+        float X = ((i + 0.5f) / pw * 2.f - 1.f), Y = ((j + 0.5f) / ph * 2.f - 1.f);   // -1..1 across the lens
+        float dd = LgSdSuper(X, Y, 3.f), r = 0.5f, g = 0.5f, b = 0.5f;
+        if (dd < 0.02f) {
+            float dist = std::max(0.f, -dd), f = 1.f - Bc * expf((-D * dist - A) * lnCE), s = powf(std::max(1e-4f, f), fPower);
+            r = 0.5f + X * (s - 1.f) * 0.5f; g = 0.5f + Y * (s - 1.f) * 0.5f;                // offset = rel * (s - 1), scaled by 1/(2*hs)
+            float t = Clamp01((dist - e0) / (0.f - e0)), sm = t * t * (3.f - 2.f * t);
+            b = 0.5f + 0.5f * sinf(atan2f(-Y, X) - 0.5f) * glowW / 0.3f * sm;  // the same side lit as the original (its texture y is up)
+        }
+        size_t q = (size_t)j * pw + i; R[q] = r; G[q] = g; Bl[q] = b;
+    }
+    ID2D1Bitmap1* bm = nullptr;
+    std::vector<unsigned short> hp((size_t)pw * ph * 4);
+    for (size_t q = 0; q < R.size(); q++) { hp[q * 4] = HalfF(R[q]); hp[q * 4 + 1] = HalfF(G[q]); hp[q * 4 + 2] = HalfF(Bl[q]); hp[q * 4 + 3] = HalfF(1.f); }
+    if (SUCCEEDED(gDC->CreateBitmap(D2D1::SizeU(pw, ph), hp.data(), (UINT32)pw * 8, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &bm)) && bm) { half = true; return bm; }
+    std::vector<UINT32> px(R.size());                                   // (no float bitmaps: 8-bit, a little coarser)
+    for (size_t q = 0; q < R.size(); q++) {
+        auto c8 = [](float v) { return (UINT32)std::max(0L, std::min(255L, lroundf(v * 255.f))); };
+        px[q] = 0xFF000000u | (c8(R[q]) << 16) | (c8(G[q]) << 8) | c8(Bl[q]);
+    }
+    half = false;
+    gDC->CreateBitmap(D2D1::SizeU(pw, ph), px.data(), (UINT32)pw * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), dpx, dpx), &bm);
+    return bm;
+}
+
 
 // ================================================================== glass controls that bend the UI under them
 // Slider and switch knobs and the sidebar pill are true lenses, like the cursor lens: the frame is drawn
@@ -9122,46 +9079,65 @@ static void PostDraw(ID2D1Image* back) {
 }
 static void LensEnd(ID2D1Image* back) {
     if (!back) { gPost.clear(); return; }
-    gDC->SetTarget(back); back->Release();
+    gDC->SetTarget(back);
+    struct RelAtEnd { ID2D1Image* p; ~RelAtEnd() { if (p) p->Release(); } } relBack = { back };   // kept alive until the lenses are done drawing onto it
     gDC->SetTransform(D2D1::Matrix3x2F::Identity());
     gDC->DrawImage(gLensScene, D2D1::Point2F(0, 0), D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_COMPOSITE_MODE_SOURCE_COPY);
     PostDraw(back);
     gSceneOn = false;
     if (gMX < -100.f || !LensActive()) return;
     float dpx, dpy; gDC->GetDpi(&dpx, &dpy); float k = dpx / 96.f;
-    D2D1_SIZE_U ss = gLensScene->GetPixelSize();
-    float hs = gLensSize * 0.5f * k, cx = gMX * k, cy = gMY * k;
-    float sigma = 0.f;                                                 // always clear glass
-    int m = (int)ceilf(3.f * sigma) + 2;
-    int lx0 = (int)floorf(cx - hs), ly0 = (int)floorf(cy - hs), ow = (int)ceilf(2.f * hs) + 2, oh = ow;
-    int rx0 = std::max(0, lx0 - m), ry0 = std::max(0, ly0 - m), rx1 = std::min((int)ss.width, lx0 + ow + m), ry1 = std::min((int)ss.height, ly0 + oh + m);
-    int rw = rx1 - rx0, rh = ry1 - ry0;
-    if (rw < 4 || rh < 4) return;
-    if (!gLensRead || (int)gLensRead->GetPixelSize().width < rw || (int)gLensRead->GetPixelSize().height < rh) {
-        SafeRelease(gLensRead);
-        UINT32 bw = (UINT32)std::max(rw, 256), bh = (UINT32)std::max(rh, 256);
-        gDC->CreateBitmap(D2D1::SizeU(bw, bh), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &gLensRead);
-        if (!gLensRead) return;
+    float hs = gLensSize * 0.5f;                                        // DIPs
+    if (!gCurDisp) {
+        gDC->CreateEffect(kFxDisp, &gCurDisp); gDC->CreateEffect(kFxColor, &gCurGain); gDC->CreateEffect(kFxArith, &gCurArith);
+        if (gCurDisp) { gCurDisp->SetValue(1, (UINT32)0); gCurDisp->SetValue(2, (UINT32)1); }
+        if (gCurGain && gCurArith) GainSetup(gCurGain, gCurArith, 0.3f);
     }
-    gDC->Flush();                                                      // make sure the frame is really in the offscreen copy
-    D2D1_POINT_2U dp = { 0, 0 }; D2D1_RECT_U sr = { (UINT32)rx0, (UINT32)ry0, (UINT32)rx1, (UINT32)ry1 };
-    if (FAILED(gLensRead->CopyFromBitmap(&dp, gLensScene, &sr))) return;
-    D2D1_MAPPED_RECT mr;
-    if (FAILED(gLensRead->Map(D2D1_MAP_OPTIONS_READ, &mr))) return;
-    gLensReg.resize((size_t)rw * rh);
-    for (int y = 0; y < rh; y++) memcpy(&gLensReg[(size_t)y * rw], mr.bits + (size_t)y * mr.pitch, (size_t)rw * 4);
-    gLensRead->Unmap();
-    static const LgParams P = { 3.f, 0.7f, 2.3f, 5.2f, 6.9f, 1.f, 0.f, 0.3f, 0.f, 0.06f, 0.f };    // the original's showcase settings, minus the grain
-    LgParams Q = P; Q.fPower = gLensRefr / 100.f;
-    LgRender(rw, rh, cx - rx0, cy - ry0, hs, sigma, Q, rx0, ry0, ow, oh, (float)(lx0 - rx0), (float)(ly0 - ry0));
-    if (!gLensOut || (int)gLensOut->GetPixelSize().width != ow || (int)gLensOut->GetPixelSize().height != oh) {
-        SafeRelease(gLensOut);
-        gDC->CreateBitmap(D2D1::SizeU(ow, oh), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpy), &gLensOut);
-        if (!gLensOut) return;
+    if (!gCurDisp) return;
+    bool half = true;
+    if (!gCurMap || gCurKey[0] != gLensSize || gCurKey[1] != gLensRefr || gCurKey[2] != (int)lroundf(k * 100)) {   // only when size / refraction / DPI change
+        SafeRelease(gCurMap); gCurMap = CurMapMake(hs, k, gLensRefr / 100.f, dpx, half);
+        gCurKey[0] = gLensSize; gCurKey[1] = gLensRefr; gCurKey[2] = (int)lroundf(k * 100);
+        SafeRelease(gCurShape);
     }
-    gLensOut->CopyFromMemory(nullptr, gLensPx.data(), (UINT32)ow * 4);
-    gDC->DrawBitmap(gLensOut, D2D1::RectF(lx0 / k, ly0 / k, (lx0 + ow) / k, (ly0 + oh) / k), Clamp01(gLensA), D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    if (!gCurMap) return;
+    if (!gCurShape && gD2D && SUCCEEDED(gD2D->CreatePathGeometry(&gCurShape))) {   // the squircle outline, unit size (scaled when drawn)
+        ID2D1GeometrySink* sk = nullptr;
+        if (SUCCEEDED(gCurShape->Open(&sk))) {
+            const int N = 128;
+            for (int i = 0; i < N; i++) {
+                float a = i * 6.2831853f / N, c = cosf(a), sn = sinf(a);
+                D2D1_POINT_2F pt = D2D1::Point2F((c < 0 ? -1.f : 1.f) * powf(fabsf(c), 2.f / 3.f), (sn < 0 ? -1.f : 1.f) * powf(fabsf(sn), 2.f / 3.f));
+                if (i == 0) sk->BeginFigure(pt, D2D1_FIGURE_BEGIN_FILLED); else sk->AddLine(pt);
+            }
+            sk->EndFigure(D2D1_FIGURE_END_CLOSED); sk->Close(); sk->Release();
+        } else SafeRelease(gCurShape);
+    }
+    if (!gCurShape) return;
+    D2D1_SIZE_U ps = gLensScene->GetPixelSize();                        // a full-size map (gray = no bend), the lens's map placed under the mouse
+    if (!gCurMapFull || gCurMapFull->GetPixelSize().width != ps.width || gCurMapFull->GetPixelSize().height != ps.height) {
+        SafeRelease(gCurMapFull);
+        DXGI_FORMAT ff = half ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
+        if (FAILED(gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(ff, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gCurMapFull)))
+            gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gCurMapFull);
+        if (!gCurMapFull) return;
+    }
+    float cx = gMX, cy = gMY;
+    gDC->SetTarget(gCurMapFull);
+    gDC->SetTransform(D2D1::Matrix3x2F::Identity());
+    gDC->Clear(D2D1::ColorF(0.5f, 0.5f, 0.5f, 1.f));
+    gDC->DrawBitmap(gCurMap, D2D1::RectF(cx - hs, cy - hs, cx + hs, cy + hs), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    gDC->SetTarget(back);
+    gCurDisp->SetInput(0, gLensScene); gCurDisp->SetInput(1, gCurMapFull); gCurDisp->SetValue(0, 2.f * hs * k);   // offsets are in pixels
+    ID2D1Image* out = nullptr;
+    if (gCurGain && gCurArith) { gCurGain->SetInput(0, gCurMapFull); gCurArith->SetInputEffect(0, gCurDisp); gCurArith->SetInputEffect(1, gCurGain); gCurArith->GetOutput(&out); }
+    else gCurDisp->GetOutput(&out);
+    if (!out) return;
+    D2D1::Matrix3x2F mt = D2D1::Matrix3x2F::Scale(hs, hs) * D2D1::Matrix3x2F::Translation(cx, cy);
+    gDC->PushLayer(D2D1::LayerParameters1(D2D1::RectF(cx - hs - 2, cy - hs - 2, cx + hs + 2, cy + hs + 2), gCurShape, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, mt, Clamp01(gLensA)), nullptr);
+    gDC->DrawImage(out);
+    gDC->PopLayer();
+    out->Release();
 }
 static void ApplyBackdrop() {
     if (!hWnd) return;
