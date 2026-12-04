@@ -15,9 +15,6 @@ By **slep** · built with **Claude** by Anthropic
 - **Animated backdrops gallery** to put behind the glass.
 - **Your own pictures and videos:** add as many as you like (pick several at once, or drop them on the window). Each gets its own tile, and you remove one with the x or a right-click.
 
-### Cursor lens
-- **Now runs entirely on the GPU:** smoother, and much lighter on your CPU.
-
 ### Text
 - **Pick any font** installed on your PC from a live font gallery in Settings > Appearance.
 - **Text size** slider from 80% to 135%.
