@@ -3832,7 +3832,7 @@ static void BuildUI() {
             it.click = [i]() { if (gSetTab != i) { gSetTab = i; gTabClock = 0.f; if (gCap >= 0) { gCap = -1; RegAll(); } } Kick(); };
             IT.push_back(it);
         }
-        BT(PG_SC, SPX + SPW - 30 - 130, SPY + SPH - 52, 130, 30, L"DONE", CloseSettings, 1);
+        BT(PG_SC, SPX + SPW - 30 - 110, SPY + 22, 110, 30, L"DONE", CloseSettings, 1);   // up in the header, clear of every tab's rows
         // keybinds
         for (int i = 0; i < NB; i++) {
             Item it = MK(T_KEY, PG_S0, SPX + 30 + (i / 6) * 420.f, SPY + 112 + (i % 6) * 38.f, 380, 34); it.arg = i;
@@ -4237,13 +4237,11 @@ static void DrawItem(Item& it, int idx) {
             bool lens = PostLensOK(setItem);
             float m = it.sp.x, mc = Clamp01(m);
             float tx0 = x0 - 7, tw = x1 - x0 + 14, th = 12.f, tyy = ty - th / 2;
-            FillRR(tx0, tyy, tw, th, th / 2, Cc(0, 0, 0, 0.16f));                   // inside of the tube: clear, a little smoky
-            FillRR(tx0, tyy, tw, th, th / 2, Cc(255, 255, 255, 0.05f));
-            if (kx > x0) {                                                        // the liquid: frosted light with a bright core
-                float lw = kx - tx0 - 3;
-                GlowRR(tx0 + 3, ty - 3, lw, 6, 3, 0.4f + 0.35f * hv + 0.3f * mc);
-                FillRR(tx0 + 3, ty - 3.5f, lw, 7, 3.5f, Cc(255, 255, 255, 0.50f));
-                FillRR(tx0 + 4, ty - 2.5f, std::max(0.f, lw - 2), 2.2f, 1.1f, Cc(255, 255, 255, 0.85f));
+            if (!lens) FillRR(tx0, tyy, tw, th, th / 2, Cc(0, 0, 0, 0.18f));      // (clear tube when it's a real lens)
+            if (kx > x0) {                                                        // the liquid: a crisp line of light inside the clear tube
+                float lw = kx - tx0 - 4;
+                GlowRR(tx0 + 4, ty - 1.5f, lw, 3, 1.5f, 0.45f + 0.35f * hv + 0.3f * mc);
+                FillRR(tx0 + 4, ty - 1.5f, lw, 3, 1.5f, Cc(255, 255, 255, 0.95f));
             }
             if (it.def != INT_MIN) { float dx = x0 + (it.def - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn); Circle(dx, ty, 1.5f, Cc(255, 255, 255, 0.5f)); }
             if (lens) PostLensAdd(tx0, tyy, tw, th, th / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the tube is a lens too
@@ -4251,11 +4249,10 @@ static void DrawItem(Item& it, int idx) {
             float st = std::min(0.45f, fabsf(it.kv) * 0.35f);                    // liquid stretch with speed
             float kw = (30.f + 5.f * hv + 24.f * m) * (1.f + st), kh = (20.f + 2.f * hv + 12.f * m) * (1.f - st * 0.3f);
             kw = std::max(10.f, kw); kh = std::max(8.f, kh);
-            FillRR(kx - kw / 2 - 1, ty - kh / 2 + 3.f, kw + 2, kh + 1, kh / 2, Cc(0, 0, 0, 0.25f));
-            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.06f + (1.f - mc) * 0.16f + 0.06f * hv);   // a clear glass bead, frosting a touch at rest
+            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.f);                      // perfectly clear, like the cursor lens
             if (lens) PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, tint, gCtlRefr);
             else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
-                if (mc < 0.999f) FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (tint.a + 0.2f) * gA));
+                StrokeRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, Cc(255, 255, 255, 0.35f), 1.f);
             } else Circle(kx, ty, 7.f, Cc(255, 255, 255));
         } else {
         FillRR(x0, ty - 1, x1 - x0, 2, 1, Cc(44, 44, 44));
@@ -4289,28 +4286,22 @@ static void DrawItem(Item& it, int idx) {
           else { Txt(it.text.substr(0, nl), r.x, r.y + 1, r.w - 56, 20, 13, 0, Mix(205, 255, hv)); Txt(it.text.substr(nl + 1), r.x, r.y + 20, r.w - 56, 17, 10.5f, 0, Cc(118, 118, 118)); } }
         float sw = 40, sh = 20, sx = r.x + r.w - sw, sy = r.y + (r.h - sh) / 2, on = Clamp01(it.sp.x);
         if (GlassUI()) {
-            // liquid glass switch: glass track that fills white, and a knob that turns into clear glass while it slides
+            // liquid glass switch, exactly like the cursor lens: a clear bending track, a line of light when on, a clear bead knob
             float sw2 = 46, sh2 = 24; sx = r.x + r.w - sw2; sy = r.y + (r.h - sh2) / 2;
             bool tl = PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5);
-            if (tl) { FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(0, 0, 0, 0.16f)); FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(255, 255, 255, 0.05f)); }
-            else if (!GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));
-            if (on > 0.01f) {                                               // on: the track fills with frosted light
-                GlowRR(sx, sy, sw2, sh2, sh2 / 2, on * 0.6f);
-                FillRR(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, on * (tl ? 0.46f : 0.62f) * gA));
-                FillRR(sx + 5, sy + sh2 / 2 - 1.2f, (sw2 - 10) * on, 2.4f, 1.2f, D2D1::ColorF(1, 1, 1, on * 0.5f * gA));
+            if (!tl && !GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));   // (a real lens track stays clear)
+            if (on > 0.01f) {                                               // on: a line of light runs through the clear track
+                float lw = (sw2 - 12) * on;
+                GlowRR(sx + 6, sy + sh2 / 2 - 1.5f, lw, 3, 1.5f, on * 0.8f);
+                FillRR(sx + 6, sy + sh2 / 2 - 1.5f, lw, 3, 1.5f, D2D1::ColorF(1, 1, 1, on * 0.95f * gA));
             }
             if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the track is a lens over its own fill
             float mv = Clamp01(fabsf(it.sp.v) * 0.06f + it.prs * 0.6f), stretch = std::min(8.f, fabsf(it.sp.v) * 0.4f);
             float kw = 18.f + stretch + 6.f * mv, kh = 18.f + 2.f * mv;
             float kx = sx + 3 + on * (sw2 - 6 - kw), ky = sy + (sh2 - kh) / 2;
-            FillRR(kx - 0.5f, ky + 2.f, kw + 1, kh, kh / 2, Cc(0, 0, 0, 0.25f));
-            if (PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5)) {
-                float kc = 1.f - mv * 0.85f;
-                PostLensAdd(kx, ky, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, kc * (on > 0.5f ? 0.16f : 0.30f) + 0.05f * hv), gCtlRefr);   // a clear glass bead
-            } else if (GlassPanel(kx, ky, kw, kh, kh / 2, false, gCtlRefr)) {
-                float kc = 1.f - mv * 0.85f;                            // knob: dark on a white track, white on a glass one
-                FillRR(kx, ky, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, kc * (on > 0.5f ? 0.30f : 0.45f) * gA));
-            } else FillRR(kx, ky, kw, kh, kh / 2, Mix(150, 0, on));
+            if (tl) PostLensAdd(kx, ky, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // knob: a perfectly clear bead, like the cursor lens
+            else if (GlassPanel(kx, ky, kw, kh, kh / 2, false, gCtlRefr)) StrokeRR(kx, ky, kw, kh, kh / 2, Cc(255, 255, 255, 0.35f), 1.f);
+            else FillRR(kx, ky, kw, kh, kh / 2, Mix(150, 0, on));
             break;
         }
         Plate(sx, sy, sw, sh, sh / 2);
@@ -5832,7 +5823,7 @@ static void RenderMain() {
             if (!GlassPanel(SPX, SPY, SPW, SPH, 16, true)) FillRR(SPX, SPY, SPW, SPH, 16, Cc(9, 9, 9, GlassOn() ? 0.55f + 0.4f * GBg() : 1.f));
             StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
             Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
-            Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
+            Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 30 - 110 - 16 - 400, SPY + 22, 400, 30, 11, 0, Cc(110, 110, 110), 2);
             DivLine(SPX + 30, SPY + 98, SPW - 60, 1);
             float ux = gTabSp.x;
             GlowRR(ux + 20, SPY + 96, 70, 3, 1.5f, 0.8f);
@@ -8933,17 +8924,7 @@ static void PostDraw(ID2D1Image* back) {
         gDC->PushLayer(D2D1::LayerParameters1(D2D1::RectF(l.x - 1, l.y - 1, l.x + l.w + 1, l.y + l.h + 1), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), l.a), nullptr);
         gDC->DrawImage(out);
         if (l.tint.a > 0.002f) { ID2D1SolidColorBrush* tb = nullptr; gDC->CreateSolidColorBrush(l.tint, &tb); if (tb) { gDC->FillRoundedRectangle(rr, tb); tb->Release(); } }
-        if (gGlSheen) {                                                 // glass catches light: a sheen across the top, a glow along the bottom
-            float in = std::min(l.w, l.h) * 0.16f, shh = l.h * 0.46f, sr = std::max(0.f, std::min(l.r - in * 0.5f, shh));
-            gGlSheen->SetStartPoint(D2D1::Point2F(0, l.y + 1.f)); gGlSheen->SetEndPoint(D2D1::Point2F(0, l.y + 1.f + shh)); gGlSheen->SetOpacity(0.34f);
-            gDC->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l.x + in, l.y + 1.f, l.x + l.w - in, l.y + 1.f + shh), sr, sr), gGlSheen);
-            gGlSheen->SetStartPoint(D2D1::Point2F(0, l.y + l.h)); gGlSheen->SetEndPoint(D2D1::Point2F(0, l.y + l.h * 0.58f)); gGlSheen->SetOpacity(0.13f);
-            gDC->FillRoundedRectangle(rr, gGlSheen);
-        }
-        if (gGlSpec) {                                                  // the same bright edge as the glass panels
-            gGlSpec->SetStartPoint(D2D1::Point2F(l.x, l.y)); gGlSpec->SetEndPoint(D2D1::Point2F(l.x + std::min(l.w, l.h * 2.5f + 40.f), l.y + l.h)); gGlSpec->SetOpacity(1.f);
-            gDC->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l.x + 0.6f, l.y + 0.6f, l.x + l.w - 0.6f, l.y + l.h - 0.6f), std::max(0.f, l.r - 0.6f), std::max(0.f, l.r - 0.6f)), gGlSpec, 1.2f);
-        }
+        // nothing else on top: like the cursor lens, the glass is only the bend and its angled glow (from the map)
         gDC->PopLayer();
         g->Release();
     }
