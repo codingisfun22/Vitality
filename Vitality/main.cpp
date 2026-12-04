@@ -829,14 +829,14 @@ static bool CrashDirInit() {                                            // %LOCA
     wcscpy(gCrashDir, d.c_str());
     return true;
 }
-static void CrashPrune() {                                              // keep the newest 10 reports
+static void CrashPrune() {                                              // keep the newest 5 reports
     std::vector<std::wstring> names; WIN32_FIND_DATAW fd;
     HANDLE f = FindFirstFileW((std::wstring(gCrashDir) + L"\\crash-*").c_str(), &fd);
     if (f == INVALID_HANDLE_VALUE) return;
     do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName); } while (FindNextFileW(f, &fd));
     FindClose(f);
     std::sort(names.begin(), names.end());                              // names carry the date, oldest first
-    size_t keep = 20;                                                   // 10 reports = 10 .txt + 10 .dmp
+    size_t keep = 10;                                                   // 5 reports = 5 .txt + 5 .dmp (dumps hold the heap, so they are big)
     for (size_t i = 0; i + keep < names.size(); i++) DeleteFileW((std::wstring(gCrashDir) + L"\\" + names[i]).c_str());
 }
 static void CrashPut(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
@@ -889,7 +889,7 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
         HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f != INVALID_HANDLE_VALUE) {
             MINIDUMP_EXCEPTION_INFORMATION mi; mi.ThreadId = GetCurrentThreadId(); mi.ExceptionPointers = ep; mi.ClientPointers = FALSE;
-            pMiniDump(GetCurrentProcess(), GetCurrentProcessId(), f, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory), &mi, nullptr, nullptr);
+            pMiniDump(GetCurrentProcess(), GetCurrentProcessId(), f, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithPrivateReadWriteMemory | MiniDumpWithDataSegs | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpIgnoreInaccessibleMemory), &mi, nullptr, nullptr);
             CloseHandle(f);
         }
     }
@@ -1338,6 +1338,12 @@ static float LG[NG], LM[NM], LNV[4]; static float LMag = 0.f; static bool gLiveI
 
 // ================================================================== Direct2D / DirectWrite
 static ID2D1PathGeometry* gTri = nullptr;
+// Cached Direct2D resources remember which render target made them. A pointer alone is not enough:
+// when a target is released and a new one is made, Windows often hands back the same address, and the
+// old resources would then be used on a target that doesn't own them (a random crash inside Direct2D).
+// Every release bumps this generation, so the remembered token never matches a new target.
+static unsigned gRtGen = 1;
+static void* RtTok(const void* rt) { return rt ? (void*)((uintptr_t)rt ^ ((uintptr_t)(gRtGen & 0x7FFF) << 48)) : nullptr; }
 static ID2D1Factory* gD2D = nullptr; static IDWriteFactory* gDW = nullptr; static ID2D1StrokeStyle* gRound = nullptr;
 struct Ctx { ID2D1RenderTarget* rt = nullptr; ID2D1SolidColorBrush* br = nullptr; ID2D1RadialGradientBrush* rad = nullptr; ID2D1LinearGradientBrush* lin = nullptr; };
 static Ctx* C = nullptr; static Ctx gMainCtx; static ID2D1HwndRenderTarget* gHwndRT = nullptr;
@@ -2336,7 +2342,7 @@ static void XhDrawParts(float cx, float cy, const Xh& x, float k, bool crisp, fl
 struct XCanvas {
     int cap = 0; HDC mem = nullptr; HBITMAP bmp = nullptr, old = nullptr; ID2D1DCRenderTarget* rt = nullptr; Ctx ctx; UINT32* bits = nullptr;
     void Free() {
-        ReleaseCtx(ctx); SafeRelease(rt);
+        ReleaseCtx(ctx); if (rt) gRtGen++; SafeRelease(rt);
         if (mem) { SelectObject(mem, old); if (bmp) DeleteObject(bmp); DeleteDC(mem); }
         mem = nullptr; bmp = nullptr; bits = nullptr; cap = 0;
     }
@@ -2436,7 +2442,7 @@ static void XBlit(int key, const Xh& x, float k, bool crisp, float spread, bool 
     ID2D1RenderTarget* rt = C->rt;
     if (gXBm.size() > 400) { for (auto& e : gXBm) SafeRelease(e.second.bmp); gXBm.clear(); }
     XBm& b = gXBm[key];
-    if (b.rt != (void*)rt) { SafeRelease(b.bmp); b.rt = rt; b.hash = 0; }
+    if (b.rt != RtTok(rt)) { SafeRelease(b.bmp); b.rt = RtTok(rt); b.hash = 0; }
     unsigned long long h = XHash(x, k, crisp, spread, fire);
     if (!b.bmp || b.hash != h) {
         int n = XhRender(x, k, crisp, gTime, spread, fire, (float)x.v[XK_SPREAD] * k);
@@ -2738,6 +2744,23 @@ static void StartUpdateCheck(bool manual) {
     gUpdThread = CreateThread(nullptr, 0, UpdThread, manual ? (LPVOID)1 : nullptr, 0, nullptr);
     if (!gUpdThread) gUpdState = prev == 4 ? 3 : prev;
     Kick();
+}
+// Opens a new GitHub issue with the version and Windows build already filled in.
+static void OpenBugReport() {
+    std::wstring body = L"**What happened?**\n\n\n**What were you doing when it happened?**\n\n\n"
+                        L"**If Vitality closed by itself:** attach the newest .txt from Settings > General > CRASH REPORTS.\n\n---\n";
+    body += std::wstring(L"Vitality ") + APP_VER + (gChannel == CH_STEAM ? L" (Steam)" : gChannel == CH_STORE ? L" (Microsoft Store)" : L"") + L"  |  ";
+    for (const char* c = gCrashOs; *c; c++) body += (wchar_t)*c;
+    auto enc = [](const std::wstring& t) {                              // URL-encode (the text is plain ASCII)
+        std::wstring o; wchar_t h[8];
+        for (wchar_t ch : t) {
+            if ((ch >= L'a' && ch <= L'z') || (ch >= L'A' && ch <= L'Z') || (ch >= L'0' && ch <= L'9') || ch == L'-' || ch == L'_' || ch == L'.' || ch == L'~') o += ch;
+            else { swprintf(h, 8, L"%%%02X", (unsigned)(ch & 0xFF)); o += h; }
+        }
+        return o;
+    };
+    std::wstring url = L"https://github.com/codingisfun22/Vitality/issues/new?labels=bug&body=" + enc(body);
+    ShellExecuteW(nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 static void OpenUpdatePage() { ShellExecuteW(nullptr, L"open", L"https://github.com/codingisfun22/Vitality/releases/latest", nullptr, nullptr, SW_SHOWNORMAL); }
 static void TrayBalloon(const std::wstring& title, const std::wstring& text) {
@@ -3610,6 +3633,13 @@ static void BuildUI() {
         IT.back().r.h = 40; IT.back().shown = []() { return SelfUpdates(); };
         LB(PG_S3, lx, SPY + 184, cw, 44, L"", 2, []() { return gChannel == CH_STEAM ? std::wstring(L"Updates arrive automatically through Steam.") : std::wstring(L"Updates arrive automatically through the Microsoft Store."); });
         IT.back().r.h = 40; IT.back().shown = []() { return !SelfUpdates(); };
+        LB(PG_S3, rx, SPY + 114, cw, 32, L"Found a problem?", 5);
+        LB(PG_S3, rx, SPY + 150, cw, 44, L"Something broken, looking wrong or crashing? Report it on GitHub and it gets fixed.", 2);
+        IT.back().r.h = 40;
+        BT(PG_S3, rx, SPY + 204, 180, 30, L"REPORT A BUG", OpenBugReport, 1);
+        BT(PG_S3, rx + 192, SPY + 204, cw - 192, 30, L"CRASH REPORTS", OpenCrashFolder);
+        LB(PG_S3, rx, SPY + 246, cw, 44, L"If Vitality closed by itself, attach the newest file from CRASH REPORTS. It shows exactly where it broke.", 2);
+        IT.back().r.h = 40;
         // glass tab
         TG(PG_S4, lx, SPY + 114, cw, L"Glass mode\nSee-through window, solid controls", false, []() { return gGlass ? 1 : 0; },
            [](int v) { gGlass = v != 0; if (gGlass && gGlassBlur == 0) gGlassBlur = 3; ApplyBackdrop(); SaveIni(); Kick(); if (gGlass && !gCompActive) ShowToast(L"GLASS", L"Needs Windows 8 or newer", -1.f); });
@@ -3887,7 +3917,7 @@ static void Spotlight(float x, float y, float w, float h, float r) {
 static ID2D1Bitmap* gGrainBmp = nullptr; static ID2D1BitmapBrush* gGrainBr = nullptr; static void* gGrainRT = nullptr;
 static void DrawGrain(float w, float h, float op) {
     ID2D1RenderTarget* rt = C->rt;
-    if (gGrainRT != (void*)rt) { SafeRelease(gGrainBr); SafeRelease(gGrainBmp); gGrainRT = rt; }
+    if (gGrainRT != RtTok(rt)) { SafeRelease(gGrainBr); SafeRelease(gGrainBmp); gGrainRT = RtTok(rt); }
     if (!gGrainBmp) {
         std::vector<UINT32> px(160 * 160); unsigned sd = 12345u;
         for (auto& p : px) { sd = sd * 1664525u + 1013904223u; UINT32 a = (sd >> 18) & 63, c = (sd >> 30) ? a : 0; p = (a << 24) | (c << 16) | (c << 8) | c; }
@@ -4773,9 +4803,9 @@ static void FloatCard(RF r, float e, float rad) {
 // ---- best colors tuner: test patterns and overlay
 static ID2D1BitmapBrush* gTunStripe[4] = {}; static void* gTunStripeOwner = nullptr; static float gTunStripeS = 0.f;
 static ID2D1Brush* TunStripes(int ch) {                                // 1-pixel alternating lines in real device pixels (gamma test)
-    if (gTunStripeOwner != (void*)C->rt || gTunStripeS != gS) {
+    if (gTunStripeOwner != RtTok(C->rt) || gTunStripeS != gS) {
         for (auto& b : gTunStripe) SafeRelease(b);
-        gTunStripeOwner = C->rt; gTunStripeS = gS;
+        gTunStripeOwner = RtTok(C->rt); gTunStripeS = gS;
         for (int c = 0; c < 4; c++) {
             UINT32 on = c == 0 ? 0xFFFFFFFFu : (c == 1 ? 0xFFFF0000u : (c == 2 ? 0xFF00FF00u : 0xFF0000FFu)), px[2] = { on, 0xFF000000u };
             ID2D1Bitmap* bm = nullptr;
@@ -5109,6 +5139,7 @@ static std::wstring ItemTip(const Item& it) {
             { L"Screen matching (from Match screens)", L"Turns the Match screens corrections on or off." },
             { L"Auto-switch profile by window title", L"Switch profiles automatically when a matching game or app is in front." },
             { L"UNLOCK FULL GAMMA", L"Removes Windows' limit on how far gamma can go. Needs a restart." },
+            { L"REPORT A BUG", L"Opens a new GitHub issue with your Vitality version and Windows build filled in." },
             { L"CRASH REPORTS", L"Opens the folder where Vitality saves a report if it ever crashes. Send one with a bug report." },
             { L"START WITH WINDOWS...", L"Opens Windows' Startup apps page, where you can turn Vitality on." },
             { L"RESET KEYBINDS", L"All shortcuts back to default." },
@@ -5409,7 +5440,7 @@ static void RenderMain() {
     if (gUseSwap) {
         HRESULT pr = hr == D2DERR_RECREATE_TARGET ? hr : gSwap->Present(1, 0);
         if (hr == D2DERR_RECREATE_TARGET || pr == DXGI_ERROR_DEVICE_REMOVED || pr == DXGI_ERROR_DEVICE_RESET) gUseSwap = false;
-    } else if (hr == D2DERR_RECREATE_TARGET) { ReleaseCtx(gMainCtx); SafeRelease(gHwndRT); GrainReset(); }
+    } else if (hr == D2DERR_RECREATE_TARGET) { ReleaseCtx(gMainCtx); SafeRelease(gHwndRT); gRtGen++; GrainReset(); }
 }
 
 // ================================================================== live state (smooth screen transitions)
@@ -5778,7 +5809,7 @@ struct Layer {
     HWND h = nullptr; float lw = 0, lh = 0, s = 0; int pw = 0, ph = 0;
     HDC mem = nullptr; HBITMAP bmp = nullptr, old = nullptr; ID2D1DCRenderTarget* dcrt = nullptr; Ctx ctx; void* bits = nullptr;
     void Free() {
-        ReleaseCtx(ctx); SafeRelease(dcrt);
+        ReleaseCtx(ctx); if (dcrt) gRtGen++; SafeRelease(dcrt);
         if (mem) { SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem); mem = nullptr; bmp = nullptr; }
     }
     void Ensure(float scale) {
@@ -6333,12 +6364,12 @@ static bool ZoomUpdate(float dt) {
     if (!LZ.Begin()) return true;
     D2D1_ROUNDED_RECT shape = D2D1::RoundedRect(Rc(14, 14, lw, lh), rr, rr);
     if (ok) {
-        if (!gZBmp || gZBmpRT != (void*)LZ.dcrt || gZBmpW != sw || gZBmpH != sh) {
+        if (!gZBmp || gZBmpRT != RtTok(LZ.dcrt) || gZBmpW != sw || gZBmpH != sh) {
             SafeRelease(gZBrush); SafeRelease(gZBmp);
             D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.f, 96.f);
             if (SUCCEEDED(LZ.dcrt->CreateBitmap(D2D1::SizeU(sw, sh), bp, &gZBmp)))
                 LZ.dcrt->CreateBitmapBrush(gZBmp, D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR), &gZBrush);
-            gZBmpRT = LZ.dcrt; gZBmpW = sw; gZBmpH = sh;
+            gZBmpRT = RtTok(LZ.dcrt); gZBmpW = sw; gZBmpH = sh;
         }
         if (gZBmp && gZBrush) {
             gZBmp->CopyFromMemory(nullptr, gZC.px.data(), (UINT32)sw * 4);
@@ -6665,7 +6696,7 @@ static HICON MakeIcon(int sz) {
         if (sz >= 28) MarkIcon(s * 0.15f, s * 0.15f, s * 0.7f, false, true);
         else MarkIcon(s * 0.08f, s * 0.08f, s * 0.84f, false, false);
         rt->EndDraw();
-        C = sv; gA = sA; ReleaseCtx(cx); rt->Release();
+        C = sv; gA = sA; ReleaseCtx(cx); rt->Release(); gRtGen++;
     }
     DWORD* px = (DWORD*)bits;                                   // icons want straight alpha
     for (int i = 0; i < sz * sz; i++) {
@@ -6697,7 +6728,7 @@ static float FitScale(HMONITOR hm) {
 static void ReleaseSwap() {
     ReleaseCtx(gMainCtx);
     if (gDC) gDC->SetTarget(nullptr);
-    SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev);
+    SafeRelease(gTarget); SafeRelease(gDC); SafeRelease(gD2DDev); gRtGen++;
     if (gSwapWait) { CloseHandle(gSwapWait); gSwapWait = nullptr; }
     BdFree(); LensFree(); GlFree(); GrainReset();
     SafeRelease(gDcVis); SafeRelease(gDcTgt); SafeRelease(gDcDev); gCompActive = false;
@@ -6836,7 +6867,7 @@ static unsigned LqMix(unsigned a, unsigned b, float t) {
 static float LqHash(int i, int s) { unsigned h = (unsigned)i * 374761393u + (unsigned)s * 668265263u; h = (h ^ (h >> 13)) * 1274126177u; return ((h ^ (h >> 16)) & 0xFFFFFF) / 16777216.f; }
 static bool BdReady() {
     if (!gUseSwap || !gDC) return false;
-    if (gBdOwner != (void*)gDC) { BdFree(); gBdOwner = gDC; }
+    if (gBdOwner != RtTok(gDC)) { BdFree(); gBdOwner = RtTok(gDC); }
     return true;
 }
 static ID2D1SolidColorBrush* BgS(unsigned c, float a) {
@@ -7772,9 +7803,9 @@ static void GlLook(float& sigma, unsigned& tint, float& tintA, float& grain) {
     }
 }
 static bool GlMake(D2D1_SIZE_U ps, float dpx) {
-    if (gGlOwner != (void*)gDC) {
-        GlFree(); gGlOwner = gDC;
-        if (FAILED(gDC->CreateEffect(kGlBlur, &gGlBlur))) { GlFree(); gGlOwner = gDC; return false; }
+    if (gGlOwner != RtTok(gDC)) {
+        GlFree(); gGlOwner = RtTok(gDC);
+        if (FAILED(gDC->CreateEffect(kGlBlur, &gGlBlur))) { GlFree(); gGlOwner = RtTok(gDC); return false; }
         gGlBlur->SetValue(2, (UINT32)1);                                 // hard edges: no dark halo at the window edge
         if (SUCCEEDED(gDC->CreateEffect(kGlColor, &gGlSat))) {          // glass makes colours a touch richer and brighter
             float s2 = 1.18f, lr = 0.2126f, lg = 0.7152f, lb = 0.0722f, b0 = 0.025f;
@@ -8059,7 +8090,7 @@ static bool LensUpdate(float dt) {
 }
 static ID2D1Image* LensBegin() {
     if (!LensActive()) return nullptr;
-    if (gLensOwner != (void*)gDC) { LensFree(); gLensOwner = gDC; }
+    if (gLensOwner != RtTok(gDC)) { LensFree(); gLensOwner = RtTok(gDC); }
     ID2D1Image* back = nullptr; gDC->GetTarget(&back);
     ID2D1Bitmap1* tb = nullptr; D2D1_SIZE_U ps = { 0, 0 };
     if (back && SUCCEEDED(back->QueryInterface(__uuidof(ID2D1Bitmap1), (void**)&tb))) { ps = tb->GetPixelSize(); tb->Release(); }

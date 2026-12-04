@@ -26,6 +26,7 @@ Vitality is a small, single-file Windows app (C++, Direct2D) that controls the s
 - **Zoom lens.** A click-through magnifier on a hotkey: GPU Lanczos upscaling with contrast-adaptive sharpening, round or rectangular, from 40 px up to 1200 px, fixed in the middle or following your mouse. Borderless and windowed games.
 - **Exact values and max ranges.** Right-click any slider to type a number. Turn on Max ranges to unlock every slider past the safe limits.
 - **Safe exit.** Closing, signing out or shutting down restores your screens. A tiny watchdog also restores gamma and vibrance if Vitality crashes or is ended from Task Manager.
+- **Report a bug.** Settings > About > REPORT A BUG opens a GitHub issue with your version and Windows build filled in.
 - **Crash reports.** If Vitality ever crashes, a short report and a minidump are saved to `%LOCALAPPDATA%\Vitality\crashes` (Settings > General > CRASH REPORTS), the screens are restored and you can restart it in one click.
 - **Update checker.** Tells you when a new release is out (header button, tray notification, Settings > About).
 - **Compact mode.** Every page in a small window: an icon tab bar, tabs that slide, and each tab scrolls on its own.
