@@ -1006,7 +1006,18 @@ static LONG CALLBACK WatchVeh(EXCEPTION_POINTERS* ep) {
     ep->ContextRecord->Dr6 = 0;
     ULONG_PTR now = *(volatile ULONG_PTR*)gWatchAddr;
     if (now != gWatchVal) {
-        if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(ep->ContextRecord, "caught by the data breakpoint", now);
+        LONG hit = InterlockedIncrement(&gWatchHits);
+        if (hit <= 3) WatchReport(ep->ContextRecord, "caught by the data breakpoint", now);
+        if (hit == 1 && gCrashDir[0]) {                                 // the exact moment, for a closer look: a small dump and the two DLLs involved
+            SYSTEMTIME st; GetLocalTime(&st); wchar_t pth[MAX_PATH + 80];
+            swprintf(pth, MAX_PATH + 80, L"%ls\\watch-%04u%02u%02u-%02u%02u%02u.dmp", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+            CrashDump(pth, ep, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithUnloadedModules | MiniDumpIgnoreInaccessibleMemory));
+            const wchar_t* dl[2] = { L"DWrite.dll", L"d2d1.dll" };
+            for (auto nm : dl) {
+                HMODULE m = GetModuleHandleW(nm); wchar_t src[MAX_PATH] = {};
+                if (m && GetModuleFileNameW(m, src, MAX_PATH)) { swprintf(pth, MAX_PATH + 80, L"%ls\\%ls", gCrashDir, nm); CopyFileW(src, pth, TRUE); }
+            }
+        }
         *(volatile ULONG_PTR*)gWatchAddr = gWatchVal;                    // repair (this write trips the breakpoint again, harmlessly)
     }
     return EXCEPTION_CONTINUE_EXECUTION;
@@ -1225,6 +1236,17 @@ static int gGlassLook = 1, gGlassRefr = 100, gCtlRefr = 100; static bool gBgAnim
 static int gGlassAmt = 60, gGlassBlur = 3, gGlassFrost = 25, gGlassGrain = 20, gGlassPanel = 45, gGlassTint = (int)0x40202030u;   // blur: 0 off, 2 acrylic, 3 liquid
 static bool gLensOn = true, gLensDown = false; static int gLensSize = 120, gLensBlur = 100, gLensRefr = 100;
 static int gBgSel = 1; static std::wstring gBgFile, gBgSelName; static bool gBgNeedLoad;
+static std::vector<std::wstring> gBgFiles; static const int BG_CUSTOM = 10000;   // your own backdrops (gallery ids BG_CUSTOM + i)
+static std::wstring BgFilesJoin() { std::wstring o; for (auto& f : gBgFiles) { if (!o.empty()) o += L'|'; o += f; } return o; }
+static void BgFilesSplit(const std::wstring& v) {
+    gBgFiles.clear(); size_t a = 0;
+    while (a <= v.size()) { size_t b = v.find(L'|', a); if (b == std::wstring::npos) b = v.size(); if (b > a) gBgFiles.push_back(v.substr(a, b - a)); a = b + 1; }
+}
+static void BgListAdd(const std::wstring& p) {                          // newest first, no repeats, at most 48
+    for (size_t i = 0; i < gBgFiles.size(); i++) if (_wcsicmp(gBgFiles[i].c_str(), p.c_str()) == 0) { gBgFiles.erase(gBgFiles.begin() + i); break; }
+    gBgFiles.insert(gBgFiles.begin(), p);
+    if (gBgFiles.size() > 48) gBgFiles.resize(48);
+}
 static int gBgCat = 0, gBgHover = -1; static float gBgScr = 0.f, gBgScrT = 0.f;
 static std::wstring BgName(int id); static int BgFind(const std::wstring& n); static int NBg();
 enum { BC_ALL, BC_GRADIENT, BC_SCENERY, BC_SPACE, BC_ABSTRACT, BC_NEON, BC_MOTION, NBC, BC_PATTERN = BC_ABSTRACT };
@@ -1262,7 +1284,7 @@ static void WriteIniNow() {
     WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"UpdSkip", gUpdSkip); WS(L"App", L"Font", gFontPick); WI(L"App", L"TextSize", gTextPct); WS(L"App", L"HzSeen", gHzSeen);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
     WI(L"App", L"Glass", gGlass); WI(L"App", L"GlassAmt", gGlassAmt); WI(L"App", L"GlassBlurMode", gGlassBlur); WI(L"App", L"GlassFrost", gGlassFrost);
-    WI(L"App", L"GlassGrain", gGlassGrain); WI(L"App", L"GlassPanel", gGlassPanel); WI(L"App", L"GlassTint", gGlassTint); WI(L"App", L"GlassEdge", gGlassEdge); WI(L"App", L"GlassLook", gGlassLook); WI(L"App", L"GlassRefr", gGlassRefr); WI(L"App", L"ControlRefr", gCtlRefr); WI(L"App", L"BackdropAnim", gBgAnim); WS(L"App", L"Backdrop", BgName(gBgSel)); WS(L"App", L"BackdropFile", gBgFile);
+    WI(L"App", L"GlassGrain", gGlassGrain); WI(L"App", L"GlassPanel", gGlassPanel); WI(L"App", L"GlassTint", gGlassTint); WI(L"App", L"GlassEdge", gGlassEdge); WI(L"App", L"GlassLook", gGlassLook); WI(L"App", L"GlassRefr", gGlassRefr); WI(L"App", L"ControlRefr", gCtlRefr); WI(L"App", L"BackdropAnim", gBgAnim); WS(L"App", L"Backdrop", BgName(gBgSel)); WS(L"App", L"BackdropFile", gBgFile); WS(L"App", L"BackdropFiles", BgFilesJoin());
     WI(L"Crosshair", L"On", gXOn); WI(L"Crosshair", L"Cursor", gXCursor); WI(L"Crosshair", L"Ads", gXAds); WI(L"Crosshair", L"Rec", gXRec); WI(L"Crosshair", L"Focus", gXHideFocus);
     WI(L"Crosshair", L"GameWin", gXGameWin); WI(L"Crosshair", L"Crisp", gXCrisp); WI(L"Crosshair", L"Cat", gXCat); WI(L"Crosshair", L"Tab", gXTab);
     WI(L"Crosshair", L"Bg", gXBg); WI(L"Crosshair", L"Zoom", gXZoom); WI(L"Crosshair", L"SelMine", gXSelMine); WI(L"Crosshair", L"SelPre", gXSelPre);
@@ -1341,6 +1363,8 @@ static void LoadIni() {
         gGlassAmt = std::max(0, std::min(100, RI(L"App", L"GlassAmt", 60)));
         gBgSelName = RS(L"App", L"Backdrop"); gBgFile = RS(L"App", L"BackdropFile");
         if (gBgFile.empty()) gBgFile = RS(L"App", L"LiqFile");
+        BgFilesSplit(RS(L"App", L"BackdropFiles"));
+        if (gBgFiles.empty() && !gBgFile.empty()) gBgFiles.push_back(gBgFile);
         gBgSel = gBgSelName.empty() ? 1 : BgFind(gBgSelName);
         gBgNeedLoad = !gBgFile.empty();
         gGlassFrost = std::max(0, std::min(100, RI(L"App", L"GlassFrost", 25))); gGlassGrain = std::max(0, std::min(100, RI(L"App", L"GlassGrain", 20)));
@@ -1486,7 +1510,7 @@ static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow, int refr = -1); static void GlFree(); static bool GlassFx();
 static bool PostLensOK(bool settingsItem); static void PostLensAdd(float x, float y, float w, float h, float r, D2D1_COLOR_F tint, int refr); static void DrawTooltip();
 static void GlassShine(float x, float y, float w, float h, float r, float t);
-struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void FontGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile();
+struct Item; static void DrawTunPad(const Item& it, float hv); static void BgGalDraw(const Item& it); static void FontGalDraw(const Item& it); static void BgPickFile(); static void BgClearFile(); static void BgCustomRemove(int i);
 static bool BgSetFile(const std::wstring& p, bool quiet); static bool BgIsMedia(const std::wstring& p); static int gBgKind = 0;   // 0 none, 1 picture, 2 video
 static ID2D1Device* gD2DDev = nullptr; static ID2D1DeviceContext* gDC = nullptr; static ID2D1Bitmap1* gTarget = nullptr; static bool gUseSwap = false;
 static float gA = 1.f;
@@ -1587,7 +1611,9 @@ static IDWriteTextFormat* Fmt(float px, int style) {     // 0 regular, 1 semibol
 }
 // Old text layouts are let go only between frames, never in the middle of one, so nothing Direct2D is
 // still holding from this frame's text can disappear under it.
+static bool gFontPrevFull = false; static void FontPrevTrim();
 static void LayTrim() {
+    FontPrevTrim();
     if (gTextReset) {                                                   // new font or size: drop every text object and start over
         gTextReset = false;
         for (auto& kv : gLay) SafeRelease(kv.second); gLay.clear();
@@ -1667,7 +1693,7 @@ static IDWriteTextLayout* Lay(const std::wstring& t, float px, int style, float 
         float fs = f->GetFontSize(), minFs = fs * 0.70f;
         for (int pass = 0; pass < 4; pass++) {
             DWRITE_TEXT_METRICS m; if (FAILED(l->GetMetrics(&m))) break;
-            float over = mode == 1 ? m.height / std::max(1.f, h) : m.widthIncludingTrailingWhitespace / std::max(1.f, w);
+            float over = mode == 1 ? m.height / std::max(1.f, h) : std::max(m.widthIncludingTrailingWhitespace / std::max(1.f, w), m.height / std::max(1.f, h * 1.3f));
             if (over <= 1.01f || fs <= minFs + 0.01f) break;
             fs = std::max(minFs, fs * (mode == 1 ? std::max(0.85f, 1.f / sqrtf(over)) : std::min(0.97f, 1.f / over)));
             l->SetFontSize(fs, all);
@@ -1711,6 +1737,9 @@ static void Tracked(const std::wstring& t, float x, float y, float px, int style
 }
 static void TrackedC(const std::wstring& t, float x, float y, float w, float h, float px, int style, const D2D1_COLOR_F& c, float sp) {
     float tw = TextW(t, px, style, sp) - sp;
+    if (tw > w - 2.f && tw > 1.f) {                                     // fit: shrink (to 70%) instead of spilling out of its space
+        float k = std::max(0.7f, (w - 2.f) / tw); px *= k; sp *= k; tw = TextW(t, px, style, sp) - sp;
+    }
     Tracked(t, x + (w - tw) / 2.f, y + (h - px * 1.4f) / 2.f, px, style, c, sp);
 }
 static void TrackedGlow(const std::wstring& t, float x, float y, float px, int style, float k, float sp) {
@@ -3980,9 +4009,12 @@ static void BuildUI() {
             }
         }
         { Item it = MK(T_BGGAL, PG_S5, SPX + 30, SPY + 146, SPW - 60, 250); IT.push_back(it); }
-        BT(PG_S5, SPX + 30, SPY + 408, 230, 30, L"UPLOAD PICTURE OR VIDEO", []() { BgPickFile(); }, 1);
-        BT(PG_S5, SPX + 268, SPY + 408, 90, 30, L"REMOVE", []() { BgClearFile(); });
-        IT.back().shown = []() { return gBgKind != 0; };
+        BT(PG_S5, SPX + 30, SPY + 408, 230, 30, L"ADD PICTURES OR VIDEOS", []() { BgPickFile(); }, 1);
+        BT(PG_S5, SPX + 268, SPY + 408, 90, 30, L"REMOVE", []() {           // takes the one in use off your list
+            for (size_t i = 0; i < gBgFiles.size(); i++) if (_wcsicmp(gBgFiles[i].c_str(), gBgFile.c_str()) == 0) { BgCustomRemove((int)i); return; }
+            BgClearFile();
+        });
+        IT.back().shown = []() { return gBgKind != 0 && gBgSel == 0; };
         TG(PG_S5, SPX + 372, SPY + 406, 300, L"Animated backdrop", false, []() { return gBgAnim ? 1 : 0; }, [](int v) { gBgAnim = v != 0; SaveIni(); Kick(); });
     }
     // ---------- compact mode: header, tab bar, home tab
@@ -4275,9 +4307,12 @@ static void DrawItem(Item& it, int idx) {
             if (lens) PostLensAdd(tx0, tyy, tw, th, th / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the tube is a lens too
             else StrokeRR(tx0, tyy, tw, th, th / 2, Cc(255, 255, 255, 0.14f), 1.f);
             float st = std::min(0.45f, fabsf(it.kv) * 0.35f);                    // liquid stretch with speed
-            float kw = (30.f + 5.f * hv + 24.f * m) * (1.f + st), kh = (20.f + 2.f * hv + 12.f * m) * (1.f - st * 0.3f);
+            float kw = (30.f + 4.f * hv + 10.f * m) * (1.f + st), kh = (20.f + 2.f * hv + 6.f * m) * (1.f - st * 0.3f);
             kw = std::max(10.f, kw); kh = std::max(8.f, kh);
-            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.f);                      // perfectly clear, like the cursor lens
+            // clear like the cursor lens at rest; while you hold or drag it, a little frost and a sharp marker at the
+            // exact value (the middle of the lens doesn't bend, so the marker stays crisp) make it easy to follow
+            FillRR(kx - 1.f, ty - kh * 0.30f, 2.f, kh * 0.60f, 1.f, Cc(255, 255, 255, 0.45f + 0.5f * mc));
+            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.16f * mc + 0.03f * hv);
             if (lens) PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, tint, gCtlRefr);
             else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
                 StrokeRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, Cc(255, 255, 255, 0.35f), 1.f);
@@ -4314,22 +4349,18 @@ static void DrawItem(Item& it, int idx) {
           else { Txt(it.text.substr(0, nl), r.x, r.y + 1, r.w - 56, 20, 13, 0, Mix(205, 255, hv)); Txt(it.text.substr(nl + 1), r.x, r.y + 20, r.w - 56, 17, 10.5f, 0, Cc(118, 118, 118)); } }
         float sw = 40, sh = 20, sx = r.x + r.w - sw, sy = r.y + (r.h - sh) / 2, on = Clamp01(it.sp.x);
         if (GlassUI()) {
-            // liquid glass switch, exactly like the cursor lens: a clear bending track, a line of light when on, a clear bead knob
+            // liquid glass switch, exactly like the cursor lens: a clear bending track with a line of light that shows on / off
             float sw2 = 46, sh2 = 24; sx = r.x + r.w - sw2; sy = r.y + (r.h - sh2) / 2;
             bool tl = PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5);
             if (!tl && !GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));   // (a real lens track stays clear)
-            if (on > 0.01f) {                                               // on: a line of light runs through the clear track
-                float lw = (sw2 - 12) * on;
-                GlowRR(sx + 6, sy + sh2 / 2 - 1.5f, lw, 3, 1.5f, on * 0.8f);
-                FillRR(sx + 6, sy + sh2 / 2 - 1.5f, lw, 3, 1.5f, D2D1::ColorF(1, 1, 1, on * 0.95f * gA));
+            {   // no knob: just the line of light. Off = a short dim line, on = it runs the whole track and glows (it stretches as it moves)
+                float st = std::min(5.f, fabsf(it.sp.v) * 0.3f), lw = std::min(sw2 - 12.f, (sw2 - 12) * (0.28f + 0.72f * on) + st), th2 = 3.f + 0.6f * on;
+                float la = (0.30f + 0.65f * on + 0.08f * hv) * gA;
+                if (on > 0.01f) GlowRR(sx + 6, sy + sh2 / 2 - th2 / 2, lw, th2, th2 / 2, on * 0.85f);
+                FillRR(sx + 6, sy + sh2 / 2 - th2 / 2, lw, th2, th2 / 2, D2D1::ColorF(1, 1, 1, Clamp01(la)));
+                if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the clear track bends it
+                else StrokeRR(sx, sy, sw2, sh2, sh2 / 2, Cc(255, 255, 255, 0.25f + 0.2f * hv), 1.f);
             }
-            if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the track is a lens over its own fill
-            float mv = Clamp01(fabsf(it.sp.v) * 0.06f + it.prs * 0.6f), stretch = std::min(8.f, fabsf(it.sp.v) * 0.4f);
-            float kw = 18.f + stretch + 6.f * mv, kh = 18.f + 2.f * mv;
-            float kx = sx + 3 + on * (sw2 - 6 - kw), ky = sy + (sh2 - kh) / 2;
-            if (tl) PostLensAdd(kx, ky, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // knob: a perfectly clear bead, like the cursor lens
-            else if (GlassPanel(kx, ky, kw, kh, kh / 2, false, gCtlRefr)) StrokeRR(kx, ky, kw, kh, kh / 2, Cc(255, 255, 255, 0.35f), 1.f);
-            else FillRR(kx, ky, kw, kh, kh / 2, Mix(150, 0, on));
             break;
         }
         Plate(sx, sy, sw, sh, sh / 2);
@@ -5592,7 +5623,9 @@ static std::wstring ItemTip(const Item& it) {
     case T_LOOK: case T_LOOKCHIP: return it.arg >= 0 && it.arg < NLOOKS ? std::wstring(LOOKS[it.arg].desc) + L". Click to apply." : std::wstring(L"Back to neutral.");
     case T_MONCHIP: case T_MON: return L"Click to include or skip this screen.";
     case T_FONTGAL: return gFontHover < 0 ? std::wstring() : (gFontHover == 0 ? std::wstring(L"Automatic: Segoe UI Variable, the Windows 11 font.") : gFonts[gFontHover - 1] + L": click to use it everywhere in Vitality.");
-    case T_BGGAL: return gBgHover < 0 ? std::wstring() : (gBgHover == 0 ? std::wstring(L"Your own picture or video. Click to pick one, or drop it on the window.") : BgName(gBgHover) + L": click to make it your window background.");
+    case T_BGGAL: return gBgHover < 0 ? std::wstring() : gBgHover == 0 ? std::wstring(L"Add your own pictures or videos (pick several at once, or drop them on the window).")
+                       : gBgHover >= BG_CUSTOM ? std::wstring(L"Yours: click to use it. The x (or a right-click) takes it off the list.")
+                       : BgName(gBgHover) + L": click to make it your window background.";
     case T_TAB: return L"";
     default: break;
     }
@@ -8208,7 +8241,7 @@ static bool BgSetFile(const std::wstring& p, bool quiet) {
         }
     }
     if (!ok) { if (!quiet) ShowToast(L"BACKDROP", L"Can't open that file", -1.f); return false; }
-    gBgFile = p; gBgSel = 0;
+    gBgFile = p; gBgSel = 0; BgListAdd(p);
     if (!quiet) {
         gGlass = true; gGlassBlur = 3; ApplyBackdrop();
         size_t s = p.find_last_of(L"\\/"); ShowToast(vid ? L"LIVE BACKDROP" : L"BACKDROP", s == std::wstring::npos ? p : p.substr(s + 1), -1.f);
@@ -8221,13 +8254,26 @@ static void BgClearFile() {
     if (gBgSel == 0) gBgSel = 1;
     SaveIni(); Kick();
 }
-static void BgPickFile() {
-    wchar_t file[MAX_PATH] = {};
+static void BgPickFile() {                                              // pick one or many: they all join your backdrops, the first one is used
+    static wchar_t buf[32768]; buf[0] = 0;
     OPENFILENAMEW of; memset(&of, 0, sizeof of); of.lStructSize = sizeof of; of.hwndOwner = hWnd;
     of.lpstrFilter = L"Pictures and videos\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic;*.heif;*.avif;*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.mpg;*.mpeg\0"
                      L"Videos\0*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm;*.mpg;*.mpeg\0Pictures\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.heic;*.heif;*.avif\0All files\0*.*\0";
-    of.lpstrFile = file; of.nMaxFile = MAX_PATH; of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    if (GetOpenFileNameW(&of)) BgSetFile(file, false);
+    of.lpstrFile = buf; of.nMaxFile = 32768; of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&of)) return;
+    std::vector<std::wstring> files; std::wstring dir = buf; const wchar_t* q = buf + dir.size() + 1;
+    if (!*q) files.push_back(dir);                                      // just one file: the whole path
+    else for (; *q; q += wcslen(q) + 1) files.push_back(dir + L"\\" + q);
+    for (size_t i = files.size(); i-- > 1;) if (BgIsMedia(files[i])) BgListAdd(files[i]);
+    if (!files.empty()) BgSetFile(files[0], false);
+    if (files.size() > 1) ShowToast(L"BACKDROPS", std::to_wstring(files.size()) + L" added", -1.f);
+}
+static void BgCustomRemove(int i) {
+    if (i < 0 || i >= (int)gBgFiles.size()) return;
+    std::wstring p = gBgFiles[i];
+    if (gBgSel == 0 && _wcsicmp(p.c_str(), gBgFile.c_str()) == 0) BgClearFile();
+    gBgFiles.erase(gBgFiles.begin() + i);
+    SaveIni(); Kick();
 }
 // Gets the newest picture/video frame onto the GPU.
 static void BgSync() {
@@ -8492,8 +8538,9 @@ static bool BdDraw() {
 }
 // ---- the gallery: a scrolling grid of live thumbnails
 static const int BGCOLS = 7;
-static std::vector<int> BgVisible() {
+static std::vector<int> BgVisible() {                                   // the add tile, then your own backdrops, then the built-in ones
     std::vector<int> v; v.push_back(0);
+    if (gBgCat == 0) for (int i = 0; i < (int)gBgFiles.size(); i++) v.push_back(BG_CUSTOM + i);
     for (int i = 1; i < NBg(); i++) if (gBgCat == 0 || BGS[i].cat == gBgCat) v.push_back(i);
     return v;
 }
@@ -8512,9 +8559,23 @@ static int BgGalAt(const RF& r, float x, float y) {
     std::vector<int> v = BgVisible(); int k = row * BGCOLS + col;
     return k >= 0 && k < (int)v.size() ? v[k] : -1;
 }
+static bool BgGalOnRemove(const RF& r, float x, float y) {             // over the little x of one of your tiles?
+    float tw, th, step; BgGalGeom(r, tw, th, step);
+    float lx = x - r.x, ly = y - r.y + gBgScr; if (lx < 0 || ly < 0) return false;
+    int col = (int)(lx / (tw + 10.f)), row = (int)(ly / step);
+    float cx = col * (tw + 10.f) + tw - 12, cy = row * step + 12;
+    return (lx - cx) * (lx - cx) + (ly - cy) * (ly - cy) < 100.f;
+}
 static void BgPick(int id) {
     if (id < 0) return;
-    if (id == 0 && gBgKind == 0) { BgPickFile(); return; }
+    if (id == 0) { BgPickFile(); return; }
+    if (id >= BG_CUSTOM) {                                              // one of yours
+        int i = id - BG_CUSTOM; if (i >= (int)gBgFiles.size()) return;
+        std::wstring p = gBgFiles[i];
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) { ShowToast(L"BACKDROP", L"That file is gone, removed it", -1.f); BgCustomRemove(i); return; }
+        if (!(gBgSel == 0 && _wcsicmp(p.c_str(), gBgFile.c_str()) == 0 && gBgKind != 0)) BgSetFile(p, false);
+        return;
+    }
     gBgSel = id;
     if (!(gGlass && gGlassBlur == 3)) { gGlass = true; gGlassBlur = 3; ApplyBackdrop(); }
     SaveIni(); Kick();
@@ -8523,7 +8584,41 @@ static void BgPick(int id) {
 // Now each tile is painted once into a small picture (rounded corners and shade baked in), a few per
 // frame, and only the tile under the mouse plays live.
 static std::unordered_map<int, ID2D1Bitmap1*> gThumb; static void* gThumbOwner = nullptr; static float gThumbW = 0, gThumbH = 0;
-static void BgThumbFree() { for (auto& kv : gThumb) SafeRelease(kv.second); gThumb.clear(); }
+static std::unordered_map<std::wstring, ID2D1Bitmap1*> gCThumb;      // your pictures, made small once (videos show a play tile)
+static void BgThumbFree() { for (auto& kv : gThumb) SafeRelease(kv.second); gThumb.clear(); for (auto& kv : gCThumb) SafeRelease(kv.second); gCThumb.clear(); }
+// Decodes a picture straight to tile size (cover crop), with the rounded corners and the bottom shade baked in.
+static bool BgThumbDecode(const std::wstring& p, UINT pw, UINT ph, float rad, float shade, std::vector<UINT32>& out) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    IWICImagingFactory* f = nullptr; IWICBitmapDecoder* dec = nullptr; IWICBitmapFrameDecode* fr = nullptr; IWICBitmapScaler* scl = nullptr; IWICFormatConverter* cv = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void**)&f)) &&
+        SUCCEEDED(f->CreateDecoderFromFilename(p.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) && SUCCEEDED(dec->GetFrame(0, &fr))) {
+        UINT w = 0, h = 0; fr->GetSize(&w, &h);
+        if (w && h) {
+            float k = std::max(pw / (float)w, ph / (float)h);
+            UINT sw = std::max(pw, (UINT)ceilf(w * k)), sh = std::max(ph, (UINT)ceilf(h * k));
+            if (SUCCEEDED(f->CreateBitmapScaler(&scl)) && SUCCEEDED(scl->Initialize(fr, sw, sh, WICBitmapInterpolationModeFant)) &&
+                SUCCEEDED(f->CreateFormatConverter(&cv)) && SUCCEEDED(cv->Initialize(scl, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.f, WICBitmapPaletteTypeMedianCut))) {
+                out.assign((size_t)pw * ph, 0);
+                WICRect rc = { (INT)((sw - pw) / 2), (INT)((sh - ph) / 2), (INT)pw, (INT)ph };
+                ok = SUCCEEDED(cv->CopyPixels(&rc, pw * 4, (UINT)(out.size() * 4), (BYTE*)out.data()));
+            }
+        }
+    }
+    SafeRelease(cv); SafeRelease(scl); SafeRelease(fr); SafeRelease(dec); SafeRelease(f);
+    if (!ok) return false;
+    for (UINT y = 0; y < ph; y++) for (UINT x = 0; x < pw; x++) {
+        float X = x + 0.5f - pw * 0.5f, Y = y + 0.5f - ph * 0.5f;
+        float qx = fabsf(X) - (pw * 0.5f - rad), qy = fabsf(Y) - (ph * 0.5f - rad);
+        float ox = std::max(qx, 0.f), oy = std::max(qy, 0.f), d = sqrtf(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.f) - rad;
+        float a = Clamp01(0.5f - d);                                    // rounded corners (anti-aliased)
+        float t = shade > 0.f ? Clamp01((y - (ph - shade)) / shade) : 0.f, m = a * (1.f - 0.65f * t);
+        UINT32 c = out[(size_t)y * pw + x];
+        UINT32 r = (UINT32)(((c >> 16) & 255) * m), g = (UINT32)(((c >> 8) & 255) * m), b = (UINT32)((c & 255) * m), al = (UINT32)(255.f * a + 0.5f);
+        out[(size_t)y * pw + x] = (al << 24) | (r << 16) | (g << 8) | b;
+    }
+    return true;
+}
 static void BgThumbFreeFwd() { BgThumbFree(); }
 static void BgThumbPrep() {
     if (!gSettings || SetPg(gSetTab) != PG_S5 || !BdReady() || !gDC) return;
@@ -8539,7 +8634,18 @@ static void BgThumbPrep() {
     D2D1::Matrix3x2F keep; gDC->GetTransform(&keep);
     for (int row = r0; row <= r1 && made < 6; row++) for (int col = 0; col < BGCOLS && made < 6; col++) {
         int kk = row * BGCOLS + col; if (kk >= (int)v.size()) break;
-        int id = v[kk]; if (id == 0 || gThumb.count(id)) continue;
+        int id = v[kk];
+        if (id >= BG_CUSTOM) {                                          // one of your pictures: decode it small, once
+            int ci = id - BG_CUSTOM; if (ci >= (int)gBgFiles.size()) continue;
+            const std::wstring& fp = gBgFiles[ci];
+            if (gCThumb.count(fp) || BgIsVideo(fp)) continue;
+            std::vector<UINT32> px; ID2D1Bitmap1* cb = nullptr;
+            if (BgThumbDecode(fp, pw, ph, 9.f * k, 24.f * k, px))
+                gDC->CreateBitmap(D2D1::SizeU(pw, ph), px.data(), pw * 4, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &cb);
+            gCThumb[fp] = cb; made += 3;                                // (a decode is heavier than a painted tile)
+            continue;
+        }
+        if (id == 0 || gThumb.count(id)) continue;
         ID2D1Bitmap1* b = nullptr;
         if (FAILED(gDC->CreateBitmap(D2D1::SizeU(pw, ph), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &b)) || !b) continue;
         if (!cur) gDC->GetTarget(&cur);
@@ -8562,7 +8668,51 @@ static void BgThumbPrep() {
     if (gThumb.size() > 320) BgThumbFree();
     if (made) Kick();                                                   // keep going until every visible tile is ready
 }
+static void BgTileDraw(int id, float x, float y, float w, float h, float hv, bool sel);
+static void BgCustomTileDraw(int id, float x, float y, float w, float h, float hv, bool sel) {
+    int ci = id - BG_CUSTOM; if (ci < 0 || ci >= (int)gBgFiles.size()) return;
+    const std::wstring& fp = gBgFiles[ci];
+    if (sel) GlowRR(x, y, w, h, 9, 0.9f);
+    bool vid = BgIsVideo(fp), cur = gBgSel == 0 && gBgKind != 0 && _wcsicmp(fp.c_str(), gBgFile.c_str()) == 0;
+    auto th = gCThumb.find(fp);
+    if (cur && gBgBmp && BdReady()) {                                   // the one in use: live (a video plays here too)
+        ID2D1Factory* f = nullptr; gDC->GetFactory(&f); ID2D1RoundedRectangleGeometry* g = nullptr;
+        if (f && SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(Rc(x, y, w, h), 9, 9), &g))) {
+            gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), gA), nullptr);
+            D2D1_SIZE_F bs = gBgBmp->GetSize(); float k = std::max(w / std::max(1.f, bs.width), h / std::max(1.f, bs.height));
+            float sw = w / k, sh = h / k; D2D1_RECT_F src = D2D1::RectF((bs.width - sw) / 2, (bs.height - sh) / 2, (bs.width + sw) / 2, (bs.height + sh) / 2);
+            gDC->DrawBitmap(gBgBmp, Rc(x, y, w, h), 1.f, D2D1_INTERPOLATION_MODE_LINEAR, &src);
+            gDC->PopLayer(); g->Release();
+        }
+        SafeRelease(f);
+    } else if (!vid && th != gCThumb.end() && th->second) {
+        gDC->DrawBitmap(th->second, Rc(x, y, w, h), gA, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {                                                            // a video (or a picture still loading): a quiet tile with a play mark
+        FillRR(x, y, w, h, 9, Cc(18, 18, 24));
+        if (vid) {
+            float cx = x + w / 2, cy = y + h / 2 - 6, r = std::min(w, h) * 0.16f;
+            StrokeRR(cx - r, cy - r, 2 * r, 2 * r, r, Cc(255, 255, 255, 0.7f), 1.4f);
+            D2D1_POINT_2F a = D2D1::Point2F(cx - r * 0.3f, cy - r * 0.42f), b = D2D1::Point2F(cx + r * 0.45f, cy), c = D2D1::Point2F(cx - r * 0.3f, cy + r * 0.42f);
+            C->rt->DrawLine(a, b, B(Cc(255, 255, 255, 0.85f)), 1.6f, gRound); C->rt->DrawLine(b, c, B(Cc(255, 255, 255, 0.85f)), 1.6f, gRound); C->rt->DrawLine(c, a, B(Cc(255, 255, 255, 0.85f)), 1.6f, gRound);
+        }
+    }
+    size_t sl = fp.find_last_of(L"\\/"), dt = fp.find_last_of(L'.');
+    std::wstring nm = fp.substr(sl == std::wstring::npos ? 0 : sl + 1); if (dt != std::wstring::npos && dt > sl + 1) nm = nm.substr(0, nm.size() - (fp.size() - dt));
+    for (auto& ch : nm) ch = (wchar_t)towupper(ch);
+    if (nm.size() > 22) nm = nm.substr(0, 21) + L"..";
+    TrackedC(nm, x + 4, y + h - 17, w - 8, 15, 7.5f, 1, Cc(255, 255, 255, 0.95f), 0.8f);
+    StrokeRR(x, y, w, h, 9, sel ? Cc(255, 255, 255) : Cc(255, 255, 255, 0.12f + 0.45f * hv), sel ? 2.f : 1.f);
+    if (hv > 0.5f) {                                                    // remove: the little x in the corner
+        D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
+        float mx = (gMX - T._31) / std::max(0.01f, T._11), my = (gMY - T._32) / std::max(0.01f, T._22);
+        float cx = x + w - 12, cy = y + 12; bool on = (mx - cx) * (mx - cx) + (my - cy) * (my - cy) < 100.f;
+        FillRR(cx - 8, cy - 8, 16, 16, 8, on ? Cc(230, 60, 60, 0.95f) : Cc(0, 0, 0, 0.6f));
+        C->rt->DrawLine(D2D1::Point2F(cx - 3.2f, cy - 3.2f), D2D1::Point2F(cx + 3.2f, cy + 3.2f), B(Cc(255, 255, 255)), 1.5f, gRound);
+        C->rt->DrawLine(D2D1::Point2F(cx + 3.2f, cy - 3.2f), D2D1::Point2F(cx - 3.2f, cy + 3.2f), B(Cc(255, 255, 255)), 1.5f, gRound);
+    }
+}
 static void BgTileDraw(int id, float x, float y, float w, float h, float hv, bool sel) {
+    if (id >= BG_CUSTOM) { BgCustomTileDraw(id, x, y, w, h, hv, sel); return; }
     if (sel) GlowRR(x, y, w, h, 9, 0.9f);
     auto th = gThumb.find(id);
     bool live = id == 0 || (hv > 0.5f && gAnim && gBgAnim);
@@ -8576,7 +8726,7 @@ static void BgTileDraw(int id, float x, float y, float w, float h, float hv, boo
         if (f && SUCCEEDED(f->CreateRoundedRectangleGeometry(D2D1::RoundedRect(Rc(x, y, w, h), 9, 9), &g))) {
             gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), gA), nullptr);
             float sA = gA; gA = 1.f;
-            if (id == 0 && !gBgBmp) {
+            if (id == 0) {
                 gDC->FillRectangle(Rc(x, y, w, h), BgS(0x101014u, 1.f));
                 for (int q = 0; q < 2; q++) gDC->FillRectangle(q ? Rc(x + w / 2 - 1, y + h / 2 - 15, 2, 20) : Rc(x + w / 2 - 10, y + h / 2 - 6, 20, 2), BgS(0xFFFFFFu, 0.85f));
             } else BgPaint(id, x, y, w, h, (gAnim && gBgAnim) ? gTime : 3.f);
@@ -8591,7 +8741,7 @@ static void BgTileDraw(int id, float x, float y, float w, float h, float hv, boo
     } else FillRR(x, y, w, h, 9, Cc(20, 20, 22));
     (void)th;
     std::wstring nm = BgName(id);
-    if (id == 0) nm = gBgKind == 2 ? L"YOUR VIDEO" : (gBgKind == 1 ? L"YOUR PICTURE" : L"UPLOAD YOURS");
+    if (id == 0) nm = L"ADD YOURS";
     TrackedC(nm, x, y + h - 17, w, 15, 7.5f, 1, Cc(255, 255, 255, 0.95f), 0.8f);
     StrokeRR(x, y, w, h, 9, sel ? Cc(255, 255, 255) : Cc(255, 255, 255, 0.12f + 0.45f * hv), sel ? 2.f : 1.f);
 }
@@ -8608,7 +8758,9 @@ static void BgGalDraw(const Item& it) {
         int k = row * BGCOLS + col; if (k >= (int)v.size()) break;
         int id = v[k]; float x = r.x + col * (tw + 10.f), y = r.y + row * step - gBgScr;
         bool hv = id == gBgHover;
-        BgTileDraw(id, x, y - (hv ? 2.f : 0.f), tw, th, hv ? 1.f : 0.f, id == gBgSel && (id != 0 || gBgKind != 0));
+        bool sel = id >= BG_CUSTOM ? (gBgSel == 0 && gBgKind != 0 && id - BG_CUSTOM < (int)gBgFiles.size() && _wcsicmp(gBgFiles[id - BG_CUSTOM].c_str(), gBgFile.c_str()) == 0)
+                                   : (id != 0 && id == gBgSel);
+        BgTileDraw(id, x, y - (hv ? 2.f : 0.f), tw, th, hv ? 1.f : 0.f, sel);
     }
     C->rt->PopAxisAlignedClip();
     float mxs = BgGalMax(r);
@@ -8621,6 +8773,7 @@ static void BgGalDraw(const Item& it) {
 // ================================================================== font gallery
 // Each font is shown in itself. Tiles are made from a small cache of per-font text, so the list scrolls smoothly.
 static std::unordered_map<std::wstring, IDWriteTextLayout*> gFontPrev;
+static void FontPrevTrim() { if (gFontPrevFull || gTextReset) { gFontPrevFull = false; for (auto& kv : gFontPrev) SafeRelease(kv.second); gFontPrev.clear(); } }
 static const float FG_H = 38.f, FG_GAP = 8.f;
 static int FontGalCount() { return (int)gFonts.size() + 1; }
 static float FontGalMax(const RF& r) { int rows = (FontGalCount() + 1) / 2; return std::max(0.f, rows * (FG_H + FG_GAP) - FG_GAP - r.h); }
@@ -8634,7 +8787,7 @@ static int FontGalAt(const RF& r, float x, float y) {
 static IDWriteTextLayout* FontPrev(const std::wstring& fam, float w) {
     std::wstring key = fam + L"|" + std::to_wstring((int)w);
     auto it = gFontPrev.find(key); if (it != gFontPrev.end()) return it->second;
-    if (gFontPrev.size() > 700) { for (auto& kv : gFontPrev) SafeRelease(kv.second); gFontPrev.clear(); }
+    if (gFontPrev.size() > 700) gFontPrevFull = true;                  // let go between frames (LayTrim), never mid-frame
     IDWriteTextFormat* f = nullptr; IDWriteTextLayout* l = nullptr;
     if (gDW && SUCCEEDED(gDW->CreateTextFormat(fam.c_str(), nullptr, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 15.f, L"en-us", &f)) && f) {
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -9203,7 +9356,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Kick(); return 0;
         }
         if (it.t == T_CPICK) { gCPItem = i; gCPDrag = true; CPPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
-        if (it.t == T_BGGAL) { BgPick(BgGalAt(it.r, x, y)); Kick(); return 0; }
+        if (it.t == T_BGGAL) {
+            int id = BgGalAt(it.r, x, y);
+            if (id >= BG_CUSTOM && BgGalOnRemove(it.r, x, y)) BgCustomRemove(id - BG_CUSTOM); else BgPick(id);
+            Kick(); return 0;
+        }
         if (it.t == T_FONTGAL) {                                        // drag to scroll (or grab the rail); a tap picks the font
             float lx = x - (it.page < NPAGES ? gParOX : 0.f), ly = y - (it.page < NPAGES ? gParOY : 0.f);
             gFontDrag = i; gFontDragX0 = lx; gFontDragY0 = ly; gFontDragS0 = gFontScrT; gFontMoved = 0.f;
@@ -9241,6 +9398,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int i = HitTest(x, y);
         if (gNumIdx >= 0) NumApply(true);
         if (i >= 0 && IT[i].t == T_SLIDER) { Unfocus(); NumOpen(i); }
+        if (i >= 0 && IT[i].t == T_BGGAL) { int id = BgGalAt(IT[i].r, x, y); if (id >= BG_CUSTOM) BgCustomRemove(id - BG_CUSTOM); }   // right-click takes one of yours off the list
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
@@ -9464,7 +9622,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         break;
     case WM_DROPFILES: {
         HDROP hd = (HDROP)w; UINT n = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
-        for (UINT i = 0; i < n && i < 16; i++) { wchar_t f[MAX_PATH] = {}; if (DragQueryFileW(hd, i, f, MAX_PATH)) { if (BgIsMedia(f)) BgSetFile(f, false); else ImportFile(f); } }
+        std::vector<std::wstring> media;
+        for (UINT i = 0; i < n && i < 64; i++) { wchar_t f[MAX_PATH] = {}; if (DragQueryFileW(hd, i, f, MAX_PATH)) { if (BgIsMedia(f)) media.push_back(f); else if (i < 16) ImportFile(f); } }
+        for (size_t i = media.size(); i-- > 1;) BgListAdd(media[i]);   // several pictures or videos: they all join your backdrops
+        if (!media.empty()) BgSetFile(media[0], false);
+        if (media.size() > 1) ShowToast(L"BACKDROPS", std::to_wstring(media.size()) + L" added", -1.f);
         DragFinish(hd);
         ShowMain();
         return 0;
@@ -9686,7 +9848,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         if (shc) pGetDpiForMonitor = (PFN_GDFM)GetProcAddress(shc, "GetDpiForMonitor");
     }
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D)) ||
-        FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gDW))) {
+        // Our own (isolated) DirectWrite factory, not Windows' shared one: the memory watch caught DirectWrite
+        // unlocking a lock at the shared factory's address while Direct2D drew text (the cause of the crashes).
+        (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory), (IUnknown**)&gDW)) &&
+         FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gDW)))) {
         MessageBoxW(nullptr, L"Direct2D is not available on this PC.", L"Vitality", MB_ICONERROR); return 1;
     }
     if (SUCCEEDED(gD2D->CreatePathGeometry(&gTri))) {
