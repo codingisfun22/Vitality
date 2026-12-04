@@ -966,7 +966,9 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
 // breakpoint on that value names whoever writes it (call stack in the crashes folder), and the value is
 // put back right away so Vitality keeps running. A per-frame check catches writes the breakpoint can't see.
 static volatile ULONG_PTR gWatchAddr = 0; static ULONG_PTR gWatchVal = 0; static volatile LONG gWatchHits = 0;
+static volatile ULONG_PTR gWatchAddr2 = 0; static ULONG_PTR gWatchVal2 = 0;   // a second spot: Windows' shared DirectWrite factory (Direct2D uses it)
 static std::vector<DWORD> gWatchTids; static DWORD gWatchScan = 0;
+static ULONG_PTR gWatchWas = 0;                                         // the value the report compares against (either watched spot)
 static void WatchReport(CONTEXT* ctxIn, const char* how, ULONG_PTR seen) {
     if (!gCrashDir[0]) return;
     SYSTEMTIME st; GetLocalTime(&st);
@@ -974,7 +976,7 @@ static void WatchReport(CONTEXT* ctxIn, const char* how, ULONG_PTR seen) {
     swprintf(path, MAX_PATH + 80, L"%ls\\watch-%04u%02u%02u-%02u%02u%02u.txt", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     static char txt[16384]; static char where[512]; size_t n = 0; const size_t cap = sizeof txt;
     CrashPut(txt, cap, n, "Vitality memory watch\r\n%04u-%02u-%02u %02u:%02u:%02u   %s\r\n\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, gCrashOs);
-    CrashPut(txt, cap, n, "The watched DirectWrite value changed: 0x%llx -> 0x%llx (%s). It was put back.\r\n", (unsigned long long)gWatchVal, (unsigned long long)seen, how);
+    CrashPut(txt, cap, n, "The watched DirectWrite value changed: 0x%llx -> 0x%llx (%s). It was put back.\r\n", (unsigned long long)gWatchWas, (unsigned long long)seen, how);
     DWORD tid = GetCurrentThreadId();
     CrashPut(txt, cap, n, "Thread: %s (id %lu)\r\n", tid == gMainTid ? "main (window)" : tid == gWorkerTid ? "worker (screen color)" : tid == (DWORD)gVidTid ? "video backdrop" : "other", (unsigned long)tid);
     { static char state[1024]; state[0] = 0; CrashState(state, sizeof state); CrashPut(txt, cap, n, "State:  %s\r\n", state); }
@@ -1002,12 +1004,18 @@ static void WatchReport(CONTEXT* ctxIn, const char* how, ULONG_PTR seen) {
     if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
 }
 static LONG CALLBACK WatchVeh(EXCEPTION_POINTERS* ep) {
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !gWatchAddr || !(ep->ContextRecord->Dr6 & 1)) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD64 d6 = ep->ContextRecord->Dr6;
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !gWatchAddr || !(d6 & 3)) return EXCEPTION_CONTINUE_SEARCH;
     ep->ContextRecord->Dr6 = 0;
-    ULONG_PTR now = *(volatile ULONG_PTR*)gWatchAddr;
-    if (now != gWatchVal) {
+    volatile ULONG_PTR* spot[2] = { (volatile ULONG_PTR*)gWatchAddr, (volatile ULONG_PTR*)gWatchAddr2 };
+    ULONG_PTR good[2] = { gWatchVal, gWatchVal2 };
+    for (int q = 0; q < 2; q++) {
+        if (!spot[q] || !(d6 & (1ull << q))) continue;
+        ULONG_PTR now = *spot[q];
+        if (now == good[q]) continue;
         LONG hit = InterlockedIncrement(&gWatchHits);
-        if (hit <= 3) WatchReport(ep->ContextRecord, "caught by the data breakpoint", now);
+        gWatchWas = good[q];
+        if (hit <= 3) WatchReport(ep->ContextRecord, q ? "caught by the data breakpoint (Windows' shared DirectWrite factory)" : "caught by the data breakpoint", now);
         if (hit == 1 && gCrashDir[0]) {                                 // the exact moment, for a closer look: a small dump and the two DLLs involved
             SYSTEMTIME st; GetLocalTime(&st); wchar_t pth[MAX_PATH + 80];
             swprintf(pth, MAX_PATH + 80, L"%ls\\watch-%04u%02u%02u-%02u%02u%02u.dmp", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
@@ -1018,15 +1026,19 @@ static LONG CALLBACK WatchVeh(EXCEPTION_POINTERS* ep) {
                 if (m && GetModuleFileNameW(m, src, MAX_PATH)) { swprintf(pth, MAX_PATH + 80, L"%ls\\%ls", gCrashDir, nm); CopyFileW(src, pth, TRUE); }
             }
         }
-        *(volatile ULONG_PTR*)gWatchAddr = gWatchVal;                    // repair (this write trips the breakpoint again, harmlessly)
+        // Running under Visual Studio: stop RIGHT HERE. The call stack under this frame is whoever just damaged the value
+        // (with Microsoft's symbols on, the Windows functions show by name). Press Continue afterwards: it gets repaired.
+        if (IsDebuggerPresent()) __debugbreak();
+        *spot[q] = good[q];                                             // repair (this write trips the breakpoint again, harmlessly)
     }
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 static bool WatchSetThread(HANDLE th) {
     CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     if (!GetThreadContext(th, &c)) return false;
-    c.Dr0 = gWatchAddr;                                                 // break on any 8-byte write to that address
+    c.Dr0 = gWatchAddr;                                                 // break on any 8-byte write to either address
     c.Dr7 = (c.Dr7 & ~((DWORD64)0x3 | ((DWORD64)0xF << 16))) | 1 | ((DWORD64)1 << 16) | ((DWORD64)2 << 18);
+    if (gWatchAddr2) { c.Dr1 = gWatchAddr2; c.Dr7 = (c.Dr7 & ~((DWORD64)0xC | ((DWORD64)0xF << 20))) | 4 | ((DWORD64)1 << 20) | ((DWORD64)2 << 22); }
     c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
     return SetThreadContext(th, &c) != 0;
 }
@@ -1051,9 +1063,10 @@ static DWORD WINAPI WatchArmMain(LPVOID p) {                           // a thre
     if (SuspendThread(th) != (DWORD)-1) { WatchSetThread(th); ResumeThread(th); }
     return 0;
 }
-static void WatchArm(void* obj) {
-    if (!obj || IsDebuggerPresent()) return;                            // a debugger uses these registers itself
+static void WatchArm(void* obj, void* obj2 = nullptr) {               // (also under Visual Studio: it only uses these registers for data breakpoints you set)
+    if (!obj) return;
     gWatchAddr = (ULONG_PTR)obj + 8; gWatchVal = *(ULONG_PTR*)gWatchAddr;
+    if (obj2 && obj2 != obj) { gWatchAddr2 = (ULONG_PTR)obj2 + 8; gWatchVal2 = *(ULONG_PTR*)gWatchAddr2; }
     AddVectoredExceptionHandler(1, WatchVeh);
     HANDLE me = nullptr;
     if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, 0)) {
@@ -1068,8 +1081,17 @@ static void WatchTick() {                                               // once 
     if (!gWatchAddr) return;
     ULONG_PTR now = *(volatile ULONG_PTR*)gWatchAddr;
     if (now != gWatchVal) {
+        gWatchWas = gWatchVal;
         if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(nullptr, "found by the per-frame check", now);
         *(volatile ULONG_PTR*)gWatchAddr = gWatchVal;
+    }
+    if (gWatchAddr2) {
+        ULONG_PTR n2 = *(volatile ULONG_PTR*)gWatchAddr2;
+        if (n2 != gWatchVal2) {
+            gWatchWas = gWatchVal2;
+            if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(nullptr, "found by the per-frame check (Windows' shared DirectWrite factory)", n2);
+            *(volatile ULONG_PTR*)gWatchAddr2 = gWatchVal2;
+        }
     }
     DWORD t = GetTickCount();
     if (t - gWatchScan > 3000) { gWatchScan = t; WatchScanThreads(); }
@@ -9166,6 +9188,7 @@ static void ApplyBackdrop() {
         if (!swca(hWnd, &d) && on) { a.state = 3; swca(hWnd, &d); }   // older Windows 10: plain blur
     }
 }
+static int gGfxD2D = 0, gGfxD3D = 0;                                    // graphics debug mode: did each checker really turn on? (0 off, 1 on, -1 missing)
 static bool GfxDebug() {
 #ifdef _DEBUG
     return true;
@@ -9182,6 +9205,7 @@ static bool CreateSwapChainRT() {
     HRESULT hr = E_FAIL;
     if (GfxDebug()) {                                                   // Direct3D's debug layer (Windows "Graphics Tools" optional feature)
         hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl | D3D11_CREATE_DEVICE_DEBUG, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
+        gGfxD3D = SUCCEEDED(hr) ? 1 : -1;
         if (SUCCEEDED(hr)) {
             ID3D11InfoQueue* iq = nullptr;
             if (SUCCEEDED(gD3D->QueryInterface(__uuidof(ID3D11InfoQueue), (void**)&iq)) && iq) {
@@ -9859,7 +9883,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     // Graphics debug mode (Debug builds, or --gfxdebug): Direct2D and Direct3D check every call and, under the Visual Studio
     // debugger, stop right on the line that misuses them (instead of crashing later somewhere inside Windows).
     D2D1_FACTORY_OPTIONS fo; fo.debugLevel = GfxDebug() ? D2D1_DEBUG_LEVEL_INFORMATION : D2D1_DEBUG_LEVEL_NONE;
-    if (fo.debugLevel != D2D1_DEBUG_LEVEL_NONE && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), &fo, (void**)&gD2D))) gD2D = nullptr;   // (needs the Windows SDK's debug layer)
+    if (fo.debugLevel != D2D1_DEBUG_LEVEL_NONE) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), &fo, (void**)&gD2D))) { gD2D = nullptr; gGfxD2D = -1; }   // (needs the Windows SDK's debug layer)
+        else gGfxD2D = 1;
+    }
     if ((!gD2D && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D))) ||
         // Our own (isolated) DirectWrite factory, not Windows' shared one: the memory watch caught DirectWrite
         // unlocking a lock at the shared factory's address while Direct2D drew text (the cause of the crashes).
@@ -9877,7 +9904,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     }
     gD2D->QueryInterface(__uuidof(ID2D1Factory1), (void**)&gD2D1);
     gD2D->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &gRound);
-    WatchArm(gDW);                                                     // diagnostics for the DirectWrite crash (see "memory watch")
+    {   // diagnostics for the DirectWrite crash (see "memory watch"): our own factory, and Windows' shared one that Direct2D uses
+        static IDWriteFactory* shared = nullptr;                        // (kept for the whole run so the watched object stays alive)
+        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&shared);
+        WatchArm(gDW, shared);
+    }
 
     for (int i = 0; i < NB; i++) { DEF_MOD[i] = BINDS[i].mod; DEF_VK[i] = BINDS[i].vk; }
     CalResetAll();
@@ -9964,6 +9995,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         DeleteFileW((std::wstring(exe) + L".old").c_str());
         if (wcsstr(GetCommandLineW(), L"--updated")) { gUpdState = 1; ShowToast(L"UPDATED", std::wstring(L"You're on ") + APP_VER, -1.f); }
+        if (GfxDebug()) {                                               // say plainly whether the checkers are on (pop-up + Visual Studio's Output window)
+            auto st = [](int v) { return v == 1 ? L"ON" : v == -1 ? L"MISSING" : L"OFF"; };
+            std::wstring m = std::wstring(L"Direct2D check ") + st(gGfxD2D) + L"  |  Direct3D check " + st(gGfxD3D);
+            ShowToast(L"GRAPHICS DEBUG", m, -1.f);
+            OutputDebugStringW((L"\n===== Vitality graphics debug: " + m + L" =====\n").c_str());
+        }
     }
     MSG msg;
     bool wantFrame = true;
