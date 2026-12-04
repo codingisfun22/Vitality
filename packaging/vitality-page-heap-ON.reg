@@ -1,0 +1,7 @@
+Windows Registry Editor Version 5.00
+
+; Full page heap for VibrancePro.exe: any bad memory write stops right on the line that did it.
+; Makes Vitality use more memory and run a bit slower. Undo with vitality-page-heap-OFF.reg
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\VibrancePro.exe]
+"GlobalFlag"="0x02000000"
+"PageHeapFlags"="0x3"

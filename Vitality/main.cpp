@@ -1577,8 +1577,10 @@ static void FillRR(float x, float y, float w, float h, float r, const D2D1_COLOR
     if (r <= 0.01f) C->rt->FillRectangle(Rc(x, y, w, h), B(c));
     else C->rt->FillRoundedRectangle(D2D1::RoundedRect(Rc(x, y, w, h), r, r), B(c));
 }
+static bool GlassOn(); static bool gStrokeForce = false;
 static void StrokeRR(float x, float y, float w, float h, float r, const D2D1_COLOR_F& c, float pw = 1.f) {
     if (c.a <= 0.002f) return;
+    if (GlassOn() && !gStrokeForce && C && C->rt == (ID2D1RenderTarget*)gDC) return;   // glass has no outlines: like the cursor lens, only the bend shows its edge
     C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1.f, h - 1.f), r, r), B(c), pw);
 }
 static void GlowRR(float x, float y, float w, float h, float r, float k) {
@@ -8494,16 +8496,8 @@ static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow,
             gGlDepth->SetStartPoint(D2D1::Point2F(0, y + h - dh)); gGlDepth->SetEndPoint(D2D1::Point2F(0, y + h)); gGlDepth->SetOpacity(Clamp01(0.16f * gA));
             C->rt->FillRoundedRectangle(shape, gGlDepth);
         }
-        if (gGlSpec) {                                                   // specular rim, like the lens glow
-            gGlSpec->SetStartPoint(D2D1::Point2F(x, y)); gGlSpec->SetEndPoint(D2D1::Point2F(x + std::min(w, h * 2.5f + 40.f), y + h)); gGlSpec->SetOpacity(Clamp01(gA));
-            float rw = h < 40 ? 1.1f : 1.5f;
-            C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + rw / 2, y + rw / 2, w - rw, h - rw), std::max(0.f, r - rw / 2), std::max(0.f, r - rw / 2)), gGlSpec, rw);
-        }
-        if (gGlRim && gMX > -100) {                                       // the edge catches the light where the mouse is
-            D2D1_POINT_2F m = inv.TransformPoint(D2D1::Point2F(gMX, gMY));
-            gGlRim->SetCenter(m); gGlRim->SetRadiusX(220.f); gGlRim->SetRadiusY(220.f); gGlRim->SetOpacity(Clamp01(0.6f * gA));
-            C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1.f, h - 1.f), r, r), gGlRim, 1.3f);
-        }
+        // (no drawn rim lines any more: like the cursor lens, the glass's edge is only its bend)
+        (void)inv;
     }
     return true;
 }

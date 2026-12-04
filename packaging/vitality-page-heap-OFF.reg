@@ -1,0 +1,6 @@
+Windows Registry Editor Version 5.00
+
+; Turns full page heap for VibrancePro.exe back off.
+[HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\VibrancePro.exe]
+"GlobalFlag"=-
+"PageHeapFlags"=-
