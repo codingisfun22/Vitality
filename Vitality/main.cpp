@@ -4426,7 +4426,8 @@ static void DrawItem(Item& it, int idx) {
     case T_CTAB: {
         static const int ic[9] = { IC_HOME, IC_SCREENS, IC_DISPLAY, IC_COLOR, IC_LOOKS, IC_PROFILES, IC_ZOOM, IC_RES, IC_XHAIR };
         float d = fabsf(gCPillSp.x - (14 + CSLOT[it.arg] * CTW)) / CTW, sel = Clamp01(1.f - d);
-        D2D1_COLOR_F c = sel > 0.5f ? Cc(0, 0, 0) : Mix(110, 245, hv);
+        bool glassPill = GlassUI() && PostLensOK(false);
+        D2D1_COLOR_F c = sel > 0.5f ? (glassPill ? Cc(255, 255, 255) : Cc(0, 0, 0)) : Mix(110, 245, hv);
         DrawIcon(ic[it.arg], r.x + r.w / 2, r.y + r.h / 2 - 2.f * hv * (1.f - sel), 16.f + 1.5f * hv, c, 1.5f);
         break;
     }
@@ -5364,7 +5365,7 @@ static void DrawCompact() {
         XF par(D2D1::Matrix3x2F::Translation(gParOX, gParOY));
         DrawPageContents(PG_COMPACT);
     }
-    for (int i = 0; i < 6; i++) {                                    // soft fade under the tab bar and above the footer
+    if (!GlassOn()) for (int i = 0; i < 6; i++) {                    // soft fade under the tab bar and above the footer (glass stays seamless)
         FillRR(0, CTOP + i * 3.f, CW, 3, 0, Cc(0, 0, 0, (0.5f - i * 0.08f) * GBg()));
         FillRR(0, CH - 59 - i * 3.f, CW, 3, 0, Cc(0, 0, 0, (0.5f - i * 0.08f) * GBg()));
     }
@@ -5379,11 +5380,17 @@ static void DrawCompact() {
     DivLine(0, CTOP - 1, CW, 1);
     HeaderSweep(CW, 55);
     DrawLogo(16, 14);
-    FillRR(12, 60, CW - 24, 42, 13, Cc(255, 255, 255, 0.035f));
+    bool cglass = GlassUI() && GlassPanel(12, 60, CW - 24, 42, 15, true, gCtlRefr);   // the tab bar is a glass capsule
+    if (!cglass) FillRR(12, 60, CW - 24, 42, 13, Cc(255, 255, 255, 0.035f));
     {   // sliding tab pill
         float px = gCPillSp.x, stretch = std::min(10.f, fabsf(gCPillSp.v) * 0.012f);
-        GlowRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, 0.7f);
-        FillRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, Cc(255, 255, 255));
+        if (cglass && PostLensOK(false)) {                              // a drop of glass sliding over the icons (it bends them)
+            GlowRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 12, 0.35f);
+            PostLensAdd(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 12, D2D1::ColorF(1, 1, 1, 0.14f), gCtlRefr);
+        } else {
+            GlowRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, 0.7f);
+            FillRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, Cc(255, 255, 255));
+        }
     }
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_COMPACT && IT[i].r.y < CTOP) DrawItem(IT[i], i);
     ChromePane(0, CH - 56, CW, 56, Cc(4, 4, 4, GBg()));
@@ -5410,6 +5417,10 @@ static void RenderMain() {
     } else rt->Clear(D2D1::ColorF(0, 0, 0, 1.f));
     gA = 1.f;
     bool liq = BdDraw();                                               // backdrop: a live wallpaper behind the panels
+    if (GlassOn() && gGlassLook == 3) {                                 // tinted glass tints the whole sheet (sidebar, top bar), not only the cards
+        unsigned tc = (unsigned)gGlassTint; float ta = (tc >> 24) / 255.f;
+        rt->FillRectangle(D2D1::RectF(0, 0, LWd(), LHt()), B(D2D1::ColorF(((tc >> 16) & 255) / 255.f, ((tc >> 8) & 255) / 255.f, (tc & 255) / 255.f, 0.10f + 0.35f * ta)));
+    }
     BgThumbPrep();                                                      // gallery pictures, made here while no layers are open
     if (GlassOn()) {                                                    // frost haze + film grain
         if (gGlassFrost > 0 && !liq) rt->FillRectangle(D2D1::RectF(0, 0, LWd(), LHt()), B(D2D1::ColorF(1, 1, 1, gGlassFrost / 100.f * 0.26f)));
