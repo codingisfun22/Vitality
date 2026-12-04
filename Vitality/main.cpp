@@ -1662,6 +1662,17 @@ static IDWriteTextLayout* Lay(const std::wstring& t, float px, int style, float 
             DWRITE_TEXT_RANGE r = { 0, (UINT32)t.size() }; l1->SetCharacterSpacing(0.f, sp, 0.f, r); l1->Release();
         }
     }
+    if (w < 1500.f) {                                                   // fit: text too big for its space shrinks (to 70%) instead of spilling or cutting off
+        DWRITE_TEXT_RANGE all = { 0, (UINT32)t.size() };                // (any font, any text size; widths of 1600 are measurements and stay exact)
+        float fs = f->GetFontSize(), minFs = fs * 0.70f;
+        for (int pass = 0; pass < 4; pass++) {
+            DWRITE_TEXT_METRICS m; if (FAILED(l->GetMetrics(&m))) break;
+            float over = mode == 1 ? m.height / std::max(1.f, h) : m.widthIncludingTrailingWhitespace / std::max(1.f, w);
+            if (over <= 1.01f || fs <= minFs + 0.01f) break;
+            fs = std::max(minFs, fs * (mode == 1 ? std::max(0.85f, 1.f / sqrtf(over)) : std::min(0.97f, 1.f / over)));
+            l->SetFontSize(fs, all);
+        }
+    }
     gLay[key] = l;
     return l;
 }
@@ -3897,8 +3908,8 @@ static void BuildUI() {
         SL(PG_S2, rx, SPY + 134, cw, L"Glow intensity", 0, 100, 70, false, []() { return gGlow; }, [](int v) { gGlow = v; }, [](int v) { return F(L"%d%%", v); });
         TG(PG_S2, rx, SPY + 184, cw, L"Change pop-ups (OSD)", false, []() { return gToasts ? 1 : 0; }, [](int v) { gToasts = v != 0; });
         LB(PG_S2, rx, SPY + 226, cw, 22, L"Text", 1);
-        { Item it = MK(T_FONTGAL, PG_S2, rx, SPY + 252, cw, 150); IT.push_back(it); }
-        SL(PG_S2, rx, SPY + 410, cw, L"Text size", 80, 135, 100, false, []() { return gTextPct; }, [](int v) { if (v != gTextPct) { gTextPct = v; gTextReset = true; SaveIni(); Kick(); } }, [](int v) { return F(L"%d%%", v); });
+        { Item it = MK(T_FONTGAL, PG_S2, rx, SPY + 252, cw, 126); IT.push_back(it); }
+        SL(PG_S2, rx, SPY + 388, cw, L"Text size", 80, 135, 100, false, []() { return gTextPct; }, [](int v) { if (v != gTextPct) { gTextPct = v; gTextReset = true; SaveIni(); Kick(); } }, [](int v) { return F(L"%d%%", v); });
         // about: version and updates
         LB(PG_S3, lx, SPY + 114, cw, 32, L"", 5, []() { return std::wstring(L"Vitality ") + APP_VER; });
         LB(PG_S3, lx, SPY + 150, cw, 18, L"by slep  \u00B7  made with Claude  \u00B7  MIT license", 2);
@@ -3944,12 +3955,12 @@ static void BuildUI() {
         }
         auto pct = [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); };
         auto bdOn = []() { return gGlassBlur == 3; };
-        SL(PG_S4, lx, SPY + 200, cw, L"Panel refraction", 0, 500, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, pct, bdOn);
-        SL(PG_S4, lx, SPY + 244, cw, L"Control refraction", 0, 500, 100, false, []() { return gCtlRefr; }, [](int v) { gCtlRefr = v; SaveIni(); Kick(); }, pct, bdOn);
-        SL(PG_S4, lx, SPY + 288, cw, L"Frost (blur)", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
-        SL(PG_S4, lx, SPY + 332, cw, L"Panels see-through", 0, 100, 45, false, []() { return gGlassPanel; }, [](int v) { gGlassPanel = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
-        SL(PG_S4, lx, SPY + 376, cw, L"See-through", 0, 100, 60, false, []() { return gGlassAmt; }, [](int v) { gGlassAmt = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
-        BT(PG_S4, lx, SPY + 422, cw, 30, L"CHOOSE BACKDROP", []() { gSetTab = 5; gTabClock = 0.f; Kick(); }, 1);
+        SL(PG_S4, lx, SPY + 198, cw, L"Panel refraction", 0, 500, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, pct, bdOn);
+        SL(PG_S4, lx, SPY + 241, cw, L"Control refraction", 0, 500, 100, false, []() { return gCtlRefr; }, [](int v) { gCtlRefr = v; SaveIni(); Kick(); }, pct, bdOn);
+        SL(PG_S4, lx, SPY + 284, cw, L"Frost (blur)", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
+        SL(PG_S4, lx, SPY + 327, cw, L"Panels see-through", 0, 100, 45, false, []() { return gGlassPanel; }, [](int v) { gGlassPanel = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
+        SL(PG_S4, lx, SPY + 370, cw, L"See-through", 0, 100, 60, false, []() { return gGlassAmt; }, [](int v) { gGlassAmt = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
+        BT(PG_S4, lx, SPY + 418, cw, 28, L"CHOOSE BACKDROP", []() { gSetTab = 5; gTabClock = 0.f; Kick(); }, 1);
         IT.back().shown = []() { return gGlassBlur == 3; };
         SL(PG_S4, rx, SPY + 108, cw, L"Grain", 0, 100, 20, false, []() { return gGlassGrain; }, [](int v) { gGlassGrain = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
         { Item it = MK(T_XSWR, PG_S4, rx, SPY + 156, cw, 40); it.arg = 1000; it.text = L"Tint\nColor and strength of the glass"; it.click = []() { CPOpen(1000); }; IT.push_back(it); }
