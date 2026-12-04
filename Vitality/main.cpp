@@ -1218,7 +1218,7 @@ static void LoadIni() {
         gBgNeedLoad = !gBgFile.empty();
         gGlassFrost = std::max(0, std::min(100, RI(L"App", L"GlassFrost", 25))); gGlassGrain = std::max(0, std::min(100, RI(L"App", L"GlassGrain", 20)));
         gGlassPanel = std::max(0, std::min(100, RI(L"App", L"GlassPanel", 45))); gGlassTint = RI(L"App", L"GlassTint", (int)0x40202030u); gGlassEdge = RI(L"App", L"GlassEdge", 1) != 0;
-        gGlassLook = std::max(0, std::min(3, RI(L"App", L"GlassLook", 1))); gGlassRefr = std::max(0, std::min(300, RI(L"App", L"GlassRefr", 100))); gBgAnim = RI(L"App", L"BackdropAnim", 1) != 0;
+        gGlassLook = std::max(0, std::min(3, RI(L"App", L"GlassLook", 1))); gGlassRefr = std::max(0, std::min(500, RI(L"App", L"GlassRefr", 100))); gBgAnim = RI(L"App", L"BackdropAnim", 1) != 0;
         gXOn = RI(L"Crosshair", L"On", 0) != 0; gXCursor = RI(L"Crosshair", L"Cursor", 0) != 0; gXAds = RI(L"Crosshair", L"Ads", 0) != 0; gXRec = RI(L"Crosshair", L"Rec", 0) != 0;
         gXHideFocus = RI(L"Crosshair", L"Focus", 0) != 0; gXGameWin = RI(L"Crosshair", L"GameWin", 0) != 0; gXCrisp = RI(L"Crosshair", L"Crisp", 1) != 0;
         gXCat = std::max(0, std::min(8, RI(L"Crosshair", L"Cat", 0))); gXTab = std::max(0, std::min(10, RI(L"Crosshair", L"Tab", 0)));
@@ -1262,7 +1262,7 @@ static void LoadIni() {
         for (int k = 0; k < NTU; k++)
             gTune[i][k] = std::max(TUMIN[k], std::min(TUMAX[k], RI(L"Tune", (std::wstring(L"D") + std::to_wstring(MON[i].num) + L"_" + std::to_wstring(k)).c_str(), TUDEF[k])));
     gTuneOn = RI(L"App", L"TuneOn", 1) != 0;
-    gLensOn = RI(L"App", L"Lens", 1) != 0; gLensSize = std::max(50, std::min(320, RI(L"App", L"LensSize2", RI(L"App", L"LensSize", 120) < 50 ? 120 : RI(L"App", L"LensSize", 120)))); gLensBlur = std::max(0, std::min(250, RI(L"App", L"LensBlur", 100))); gLensRefr = std::max(0, std::min(300, RI(L"App", L"LensRefr", 100)));
+    gLensOn = RI(L"App", L"Lens", 1) != 0; gLensSize = std::max(50, std::min(320, RI(L"App", L"LensSize2", RI(L"App", L"LensSize", 120) < 50 ? 120 : RI(L"App", L"LensSize", 120)))); gLensBlur = std::max(0, std::min(250, RI(L"App", L"LensBlur", 100))); gLensRefr = std::max(0, std::min(500, RI(L"App", L"LensRefr", 100)));
     for (int i = 0; i < NB; i++) {
         BINDS[i].mod = (UINT)RI(L"Keys", K(L"M", i).c_str(), (int)DEF_MOD[i]);
         BINDS[i].vk  = (UINT)RI(L"Keys", K(L"V", i).c_str(), (int)DEF_VK[i]);
@@ -3616,7 +3616,7 @@ static void BuildUI() {
         TG(PG_S2, rx, SPY + 254, cw, L"Cursor lens\nLiquid glass around your mouse (needs Backdrop)", false, []() { return gLensOn ? 1 : 0; }, [](int v) { gLensOn = v != 0; SaveIni(); Kick(); });
         IT.back().r.h = 40;
         SL(PG_S2, rx, SPY + 300, cw, L"Lens size", 50, 320, 120, false, []() { return gLensSize; }, [](int v) { gLensSize = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d", v); }, []() { return gLensOn && gGlass && gGlassBlur == 3; });
-        SL(PG_S2, rx, SPY + 346, cw, L"Lens refraction", 0, 300, 100, false, []() { return gLensRefr; }, [](int v) { gLensRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gLensOn && gGlass && gGlassBlur == 3; });
+        SL(PG_S2, rx, SPY + 346, cw, L"Lens refraction", 0, 500, 100, false, []() { return gLensRefr; }, [](int v) { gLensRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gLensOn && gGlass && gGlassBlur == 3; });
         // about: version and updates
         LB(PG_S3, lx, SPY + 114, cw, 32, L"", 5, []() { return std::wstring(L"Vitality ") + APP_VER; });
         LB(PG_S3, lx, SPY + 150, cw, 18, L"by slep  \u00B7  made with Claude  \u00B7  MIT license", 2);
@@ -3687,7 +3687,7 @@ static void BuildUI() {
         { Item it = MK(T_XSWR, PG_S4, rx, SPY + 228, cw, 40); it.arg = 1000; it.text = L"Tint\nColor and strength of the glass"; it.click = []() { CPOpen(1000); }; IT.push_back(it); }
         TG(PG_S4, rx, SPY + 276, cw, L"Edge light\nA light that travels around the window", false, []() { return gGlassEdge ? 1 : 0; }, [](int v) { gGlassEdge = v != 0; SaveIni(); Kick(); });
         IT.back().r.h = 40;
-        SL(PG_S4, rx, SPY + 324, cw, L"Glass refraction", 0, 300, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gGlass; });
+        SL(PG_S4, rx, SPY + 324, cw, L"Glass refraction", 0, 500, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); }, []() { return gGlass; });
         LB(PG_S4, rx, SPY + 372, cw, 30, L"", 2, []() { return gGlass && gGlassBlur != 3 ? std::wstring(L"Glass bends the backdrop: pick BACKDROP above for the full effect.") : std::wstring(L""); });
     }
     // ---------- compact mode: header, tab bar, home tab
@@ -7784,7 +7784,7 @@ static void* gGlOwner = nullptr;
 struct GlPane { float x, y, w, h, r; };
 static ID2D1Bitmap1* gGlMapFull = nullptr; static bool gGlMapDirty = true;
 static std::vector<GlPane> gGlPanes, gGlPrev; static unsigned long long gGlKey = 1; static int gGlMW = 0, gGlMH = 0; static std::vector<UINT32> gGlMapPx;
-static const float GL_CELL = 2.f, GL_MAXOFF = 90.f;
+static const float GL_CELL = 2.f, GL_MAXOFF = 140.f;
 static void GlFree() {
     SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlMapFull); gGlMapDirty = true; SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat);
     SafeRelease(gGlNoiseBr); SafeRelease(gGlBr); SafeRelease(gGlRim); gGlOwner = nullptr; gGlKey = 1; gGlMW = gGlMH = 0;
@@ -7849,7 +7849,7 @@ static void GlBuildMap(float ww, float wh) {
     gGlMapPx.assign((size_t)mw * mh, 0xFF808080u);
     const float A = 0.7f, Bc = 2.3f, D = 6.9f, lnCE = logf(5.2f * 2.718281828459045f), fp = gGlassRefr / 100.f;
     for (auto& p : gGlPrev) {
-        float Rn = std::max(30.f, std::min(110.f, std::min(p.w, p.h) * 0.5f)), band = Rn * 0.32f;
+        float Rn = std::max(30.f, std::min(110.f, std::min(p.w, p.h) * 0.5f)), band = Rn * std::min(0.6f, 0.32f + 0.07f * std::max(0.f, fp - 1.f));   // stronger glass bends a wider rim
         int i0 = std::max(0, (int)floorf(p.x / GL_CELL)), i1 = std::min(mw - 1, (int)ceilf((p.x + p.w) / GL_CELL));
         int j0 = std::max(0, (int)floorf(p.y / GL_CELL)), j1 = std::min(mh - 1, (int)ceilf((p.y + p.h) / GL_CELL));
         float cx = p.x + p.w / 2, cy = p.y + p.h / 2, r = std::min(p.r, std::min(p.w, p.h) / 2), hx = p.w / 2 - r, hy = p.h / 2 - r;
