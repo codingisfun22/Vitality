@@ -1210,7 +1210,8 @@ static void LoadIni() {
     gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0; gResRaw = RI(L"App", L"ResRaw", 0) != 0;
     {
         XhInitPresets();
-        gGlass = true; gGlassBlur = 3;                                  // liquid glass over a backdrop is the only look now
+        gGlass = true;                                                  // glass is the only look; the window behind it can still be see-through
+        { int bm = RI(L"App", L"GlassBlurMode", 3); gGlassBlur = bm == 0 ? 0 : (bm == 2 ? 2 : 3); }
         gGlassAmt = std::max(0, std::min(100, RI(L"App", L"GlassAmt", 60)));
         gBgSelName = RS(L"App", L"Backdrop"); gBgFile = RS(L"App", L"BackdropFile");
         if (gBgFile.empty()) gBgFile = RS(L"App", L"LiqFile");
@@ -3644,17 +3645,29 @@ static void BuildUI() {
             static const wchar_t* gl[4] = { L"CLEAR", L"REGULAR", L"THICK", L"TINTED" };
             float bw = (cw - 18) / 4;
             for (int k = 0; k < 4; k++) {
-                BT(PG_S4, lx + k * (bw + 6), SPY + 134, bw, 28, gl[k], [k]() { gGlassLook = k; SaveIni(); Kick(); }, 2);
+                BT(PG_S4, lx + k * (bw + 6), SPY + 132, bw, 26, gl[k], [k]() { gGlassLook = k; SaveIni(); Kick(); }, 2);
                 IT.back().get = [k]() { return gGlassLook == k ? 1 : 0; };
             }
         }
+        {   // what shows behind the glass: a backdrop (full liquid glass), or your desktop
+            static const wchar_t* bn[3] = { L"BACKDROP", L"BLURRED", L"SEE-THROUGH" };
+            static const int md[3] = { 3, 2, 0 };
+            float bw = (cw - 12) / 3;
+            for (int k = 0; k < 3; k++) {
+                int mode = md[k];
+                BT(PG_S4, lx + k * (bw + 6), SPY + 164, bw, 26, bn[k], [mode]() { gGlassBlur = mode; ApplyBackdrop(); SaveIni(); Kick(); }, 2);
+                IT.back().get = [mode]() { return gGlassBlur == mode ? 1 : 0; };
+            }
+        }
         auto pct = [](int v) { return v == 0 ? std::wstring(L"Flat") : F(L"%d%%", v); };
-        SL(PG_S4, lx, SPY + 174, cw, L"Panel refraction", 0, 500, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, pct);
-        SL(PG_S4, lx, SPY + 220, cw, L"Control refraction", 0, 500, 100, false, []() { return gCtlRefr; }, [](int v) { gCtlRefr = v; SaveIni(); Kick(); }, pct);
-        SL(PG_S4, lx, SPY + 266, cw, L"Frost (blur)", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
-        SL(PG_S4, lx, SPY + 312, cw, L"Panels see-through", 0, 100, 45, false, []() { return gGlassPanel; }, [](int v) { gGlassPanel = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
-        SL(PG_S4, lx, SPY + 358, cw, L"Backdrop brightness", 0, 100, 60, false, []() { return gGlassAmt; }, [](int v) { gGlassAmt = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
-        BT(PG_S4, lx, SPY + 410, cw, 32, L"CHOOSE BACKDROP", []() { gSetTab = 5; gTabClock = 0.f; Kick(); }, 1);
+        auto bdOn = []() { return gGlassBlur == 3; };
+        SL(PG_S4, lx, SPY + 200, cw, L"Panel refraction", 0, 500, 100, false, []() { return gGlassRefr; }, [](int v) { gGlassRefr = v; SaveIni(); Kick(); }, pct, bdOn);
+        SL(PG_S4, lx, SPY + 244, cw, L"Control refraction", 0, 500, 100, false, []() { return gCtlRefr; }, [](int v) { gCtlRefr = v; SaveIni(); Kick(); }, pct, bdOn);
+        SL(PG_S4, lx, SPY + 288, cw, L"Frost (blur)", 0, 100, 25, false, []() { return gGlassFrost; }, [](int v) { gGlassFrost = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
+        SL(PG_S4, lx, SPY + 332, cw, L"Panels see-through", 0, 100, 45, false, []() { return gGlassPanel; }, [](int v) { gGlassPanel = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
+        SL(PG_S4, lx, SPY + 376, cw, L"See-through", 0, 100, 60, false, []() { return gGlassAmt; }, [](int v) { gGlassAmt = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
+        BT(PG_S4, lx, SPY + 422, cw, 30, L"CHOOSE BACKDROP", []() { gSetTab = 5; gTabClock = 0.f; Kick(); }, 1);
+        IT.back().shown = []() { return gGlassBlur == 3; };
         SL(PG_S4, rx, SPY + 108, cw, L"Grain", 0, 100, 20, false, []() { return gGlassGrain; }, [](int v) { gGlassGrain = v; SaveIni(); Kick(); }, [](int v) { return F(L"%d%%", v); });
         { Item it = MK(T_XSWR, PG_S4, rx, SPY + 156, cw, 40); it.arg = 1000; it.text = L"Tint\nColor and strength of the glass"; it.click = []() { CPOpen(1000); }; IT.push_back(it); }
         TG(PG_S4, rx, SPY + 204, cw, L"Edge light\nA light that travels around the window", false, []() { return gGlassEdge ? 1 : 0; }, [](int v) { gGlassEdge = v != 0; SaveIni(); Kick(); });
@@ -4607,10 +4620,13 @@ static void DrawPageContents(int page) {
         XF xf(D2D1::Matrix3x2F::Translation(0, (1.f - e) * 20.f - 2.5f * hv));
         gA = baseA * e;
         GlowRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, 0.2f * hv);
-        if (GlassPanel(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, true)) { if (hv > 0.01f) FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(255, 255, 255, 0.045f * hv)); GlassShine(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, hv); }
-        else FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), GCard()));
-        if (GlassOn()) FillRR(cd.r.x + 14, cd.r.y + 1, cd.r.w - 28, 1, 0, Cc(255, 255, 255, 0.10f + 0.08f * hv));   // glass edge highlight
-        StrokeRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Mix(34, 70, hv));
+        bool gp = GlassPanel(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, true);
+        if (gp) { if (hv > 0.01f) FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(255, 255, 255, 0.045f * hv)); GlassShine(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, hv); }
+        else {                                                          // no backdrop (see-through window): tinted glass card with its own edge
+            FillRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, Cc(11 + (int)(4 * hv), 11 + (int)(4 * hv), 11 + (int)(4 * hv), GCard()));
+            if (GlassOn()) FillRR(cd.r.x + 14, cd.r.y + 1, cd.r.w - 28, 1, 0, Cc(255, 255, 255, 0.10f + 0.08f * hv));
+            StrokeRR(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14, GlassOn() ? Cc(255, 255, 255, 0.10f + 0.12f * hv) : Mix(34, 70, hv));
+        }
         Spotlight(cd.r.x, cd.r.y, cd.r.w, cd.r.h, 14);
         Tracked(cd.title, cd.r.x + 18, cd.r.y + 13, 10.5f, 1, Cc(125, 125, 125), 2.2f);
         if (cd.title == L"RESPONSE CURVE") DrawCurveGraph(cd.r.x + 18, cd.r.y + 40, cd.r.w - 36, cd.r.h - 56);
@@ -5174,7 +5190,7 @@ static std::wstring ItemTip(const Item& it) {
             { L"NATIVE RESOLUTION", L"Back to your screen's real resolution." }, { L"MAX REFRESH RATE", L"Use the highest refresh rate your screen supports." },
             // glass
             { L"Glass mode", L"Makes the Vitality window see-through. Buttons stay solid so they're easy to read." },
-            { L"See-through", L"How much you can see through the window background." }, { L"Panels see-through", L"How much you can see through the cards and panels." },
+            { L"See-through", L"How much shows through the window: your desktop, or how bright the backdrop is." }, { L"Panels see-through", L"How much you can see through the cards and panels." },
             { L"Frost", L"A milky haze over the glass." }, { L"Grain", L"Fine texture, like real frosted glass." },
             { L"Edge light", L"A soft light that travels around the window edge." },
             { L"CHOOSE BACKDROP", L"Pick your window background: hundreds of live backdrops, or your own picture or video." },
@@ -5195,7 +5211,7 @@ static std::wstring ItemTip(const Item& it) {
             { L"TINTED", L"Frosted glass in your Tint color." }, { L"Frost (blur)", L"How blurry the glass is." },
             { L"Panel refraction", L"How hard the edges of cards and panels bend the backdrop behind them." },
             { L"Control refraction", L"How hard buttons, sliders, switches and the sidebar pill bend the backdrop." },
-            { L"Backdrop brightness", L"How bright the backdrop shows behind the glass." }, { L"Cursor spotlight", L"Cards light up softly where your mouse is." },
+            { L"BLURRED", L"Your desktop shows behind the glass, blurred by Windows." }, { L"SEE-THROUGH", L"Your desktop shows clearly behind the glass." }, { L"Cursor spotlight", L"Cards light up softly where your mouse is." },
             { L"Parallax depth", L"Cards shift slightly with your mouse for a 3D feel." }, { L"Glow intensity", L"How strong the glows around buttons and sliders are." },
             { L"Transition speed", L"How fast screen colors fade when you switch profiles." },
             { L"Smooth screen transitions", L"Fade between profiles instead of switching instantly." },
