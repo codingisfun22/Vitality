@@ -1455,13 +1455,15 @@ static IDWriteTextFormat* Fmt(float px, int style) {     // 0 regular, 1 semibol
     IDWriteInlineObject* e = nullptr; if (f) gDW->CreateEllipsisTrimmingSign(f, &e); gEll[f] = e;
     return f;
 }
+// Old text layouts are let go only between frames, never in the middle of one, so nothing Direct2D is
+// still holding from this frame's text can disappear under it.
+static void LayTrim() { if (gLay.size() > 1500) { for (auto& kv : gLayOld) SafeRelease(kv.second); gLayOld.clear(); gLayOld.swap(gLay); } }
 static IDWriteTextLayout* Lay(const std::wstring& t, float px, int style, float w, float h, int align, int mode, float sp) {
     wchar_t kb[96]; swprintf(kb, 96, L"\x01%d|%d|%d|%d|%d|%d|%d", (int)(px * 10), style, (int)w, (int)h, align, mode, (int)(sp * 10));
     std::wstring key = t + kb;
     auto it = gLay.find(key); if (it != gLay.end()) return it->second;
     auto io = gLayOld.find(key);
     if (io != gLayOld.end()) { IDWriteTextLayout* l = io->second; gLayOld.erase(io); gLay[key] = l; return l; }
-    if (gLay.size() > 1500) { for (auto& kv : gLayOld) SafeRelease(kv.second); gLayOld.swap(gLay); gLay.clear(); }
     IDWriteTextFormat* f = Fmt(px, style);
     IDWriteTextLayout* l = nullptr;
     if (!f || FAILED(gDW->CreateTextLayout(t.c_str(), (UINT32)t.size(), f, std::max(1.f, w), std::max(1.f, h), &l))) return nullptr;
@@ -5406,7 +5408,7 @@ static void RenderMain() {
     if (!rt) return;
     C = &gMainCtx;
     gGlFrame = false;
-    BgCacheTrim();
+    BgCacheTrim(); LayTrim();
     rt->BeginDraw();
     ID2D1Image* lensBack = gUseSwap ? LensBegin() : nullptr;          // cursor lens: draw the frame offscreen first
     LensHoleBuild();
@@ -9226,7 +9228,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         HMODULE shc = LoadLibraryW(L"shcore.dll");
         if (shc) pGetDpiForMonitor = (PFN_GDFM)GetProcAddress(shc, "GetDpiForMonitor");
     }
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D)) ||
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D)) ||
         FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&gDW))) {
         MessageBoxW(nullptr, L"Direct2D is not available on this PC.", L"Vitality", MB_ICONERROR); return 1;
     }
