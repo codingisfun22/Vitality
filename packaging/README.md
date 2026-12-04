@@ -19,11 +19,12 @@ The app itself is ready for both stores (version 1.2.0 and later):
 
 ## Microsoft Store
 
-1. Sign up at Partner Center as an individual developer (free) and reserve the name "Vitality".
-2. Package the Release `Vitality.exe` as MSIX: use `msix/AppxManifest.xml` (fill in Identity Name and Publisher from Partner Center > Product identity) with logos in `Assets\`, then `makeappx pack /d <folder> /p Vitality.msix`. The MSIX Packaging Tool or a Visual Studio "Windows Application Packaging Project" also work.
-3. The manifest declares `runFullTrust` (a normal desktop app). Explain it in the submission notes: Vitality changes display color through NVAPI/ADL, the display gamma table and the Windows Magnification color effect, and puts everything back when it closes.
-4. The Store signs the package. Run the Windows App Certification Kit on the .msix before submitting.
-5. Age rating questionnaire, privacy policy URL (Vitality collects nothing; the only network request is the GitHub version check, which is off in the Store build).
+Everything is in `store/`:
+1. Sign up free at https://storedeveloper.microsoft.com (Individual developer) and reserve the app name.
+2. Put the Release build in `store/` as `Vitality.exe`.
+3. `make-screenshots.bat` runs `Vitality.exe --storeshots`: it opens the best pages over animated backdrops and saves 1920x1080 PNGs (with and without a headline) to "Vitality Store Screenshots" on the Desktop, then closes without changing any settings.
+4. `pack.bat` asks for the three values from Partner Center > Product identity and builds `Vitality.msix` with the logos in `Assets\`.
+5. Notes for certification (runFullTrust): Vitality changes display color through NVAPI/ADL, the display gamma table and the Windows Magnification color effect, and puts everything back when it closes. Privacy policy: PRIVACY.md.
 
 ## Direct download (GitHub)
 

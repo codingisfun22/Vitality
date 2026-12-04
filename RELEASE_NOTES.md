@@ -1,3 +1,14 @@
+# Vitality 1.3.2
+
+By **slep** · built with **Claude** by Anthropic
+
+## Changes in 1.3.2
+- **A friendly tip the first time you open Vitality.**
+- **Lighter on your PC:** the temporary crash-hunting tools are gone, and crash reports stay small (no more huge files).
+- **Ready for the Microsoft Store.**
+
+---
+
 # Vitality 1.3.1
 
 By **slep** · built with **Claude** by Anthropic

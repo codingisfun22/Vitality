@@ -18,7 +18,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <dbghelp.h>
-#include <tlhelp32.h>
+
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <d2d1.h>
@@ -830,7 +830,7 @@ static bool CrashDirInit() {                                            // %LOCA
     wcscpy(gCrashDir, d.c_str());
     return true;
 }
-static void CrashPrune() {                                              // keep the newest 5 reports (and only 2 of the big dumps)
+static void CrashPrune() {                                              // keep the newest 5 reports
     auto prune = [](const wchar_t* pat, size_t keep, bool skipFull) {
         std::vector<std::wstring> names; WIN32_FIND_DATAW fd;
         HANDLE f = FindFirstFileW((std::wstring(gCrashDir) + L"\\" + pat).c_str(), &fd);
@@ -845,7 +845,8 @@ static void CrashPrune() {                                              // keep 
         std::sort(names.begin(), names.end());                          // names carry the date, oldest first
         for (size_t i = 0; i + keep < names.size(); i++) DeleteFileW((std::wstring(gCrashDir) + L"\\" + names[i]).c_str());
     };
-    prune(L"crash-*.txt", 5, false); prune(L"crash-*.dmp", 5, true); prune(L"crash-*-full.dmp", 2, false); prune(L"watch-*.txt", 5, false);
+    prune(L"crash-*.txt", 5, false); prune(L"crash-*.dmp", 5, true);
+    prune(L"crash-*-full.dmp", 0, false); prune(L"watch-*", 0, false); prune(L"*.dll", 0, false);   // left over from the crash hunt: cleared
 }
 static void CrashPut(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
     if (n + 1 >= cap) return;
@@ -946,156 +947,17 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
             CrashPut(txt, cap, n, "  %2d  %s\r\n", i, where);
         }
     } else CrashPut(txt, cap, n, "  (dbghelp.dll not available)\r\n");
-    CrashPut(txt, cap, n, "\r\nIf you report this, send this file and the .dmp next to it (the -full.dmp too if it isn't too big).\r\n");
+    CrashPut(txt, cap, n, "\r\nIf you report this, send this file and the .dmp next to it.\r\n");
     swprintf(path, MAX_PATH + 80, L"%ls.txt", base);
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
     // 2) a small dump: every thread's stack and the modules (a few MB, written in about a second)
     swprintf(path, MAX_PATH + 80, L"%ls.dmp", base);
     CrashDump(path, ep, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpIgnoreInaccessibleMemory));
-    // 3) the big one with the heap, for hunting memory damage
-    swprintf(path, MAX_PATH + 80, L"%ls-full.dmp", base);
-    CrashDump(path, ep, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithPrivateReadWriteMemory | MiniDumpWithDataSegs | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpIgnoreInaccessibleMemory));
     gCrashDone = 1;
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
-// ================================================================== memory watch (diagnostics)
-// Three crash dumps showed the same damage: one value inside Windows' DirectWrite factory (the pointer
-// to its second method table) was off by exactly one, and the next text draw crashed. A hardware data
-// breakpoint on that value names whoever writes it (call stack in the crashes folder), and the value is
-// put back right away so Vitality keeps running. A per-frame check catches writes the breakpoint can't see.
-static volatile ULONG_PTR gWatchAddr = 0; static ULONG_PTR gWatchVal = 0; static volatile LONG gWatchHits = 0;
-static volatile ULONG_PTR gWatchAddr2 = 0; static ULONG_PTR gWatchVal2 = 0;   // a second spot: Windows' shared DirectWrite factory (Direct2D uses it)
-static std::vector<DWORD> gWatchTids; static DWORD gWatchScan = 0;
-static ULONG_PTR gWatchWas = 0;                                         // the value the report compares against (either watched spot)
-static void WatchReport(CONTEXT* ctxIn, const char* how, ULONG_PTR seen) {
-    if (!gCrashDir[0]) return;
-    SYSTEMTIME st; GetLocalTime(&st);
-    wchar_t path[MAX_PATH + 80];
-    swprintf(path, MAX_PATH + 80, L"%ls\\watch-%04u%02u%02u-%02u%02u%02u.txt", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    static char txt[16384]; static char where[512]; size_t n = 0; const size_t cap = sizeof txt;
-    CrashPut(txt, cap, n, "Vitality memory watch\r\n%04u-%02u-%02u %02u:%02u:%02u   %s\r\n\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, gCrashOs);
-    CrashPut(txt, cap, n, "The watched DirectWrite value changed: 0x%llx -> 0x%llx (%s). It was put back.\r\n", (unsigned long long)gWatchWas, (unsigned long long)seen, how);
-    DWORD tid = GetCurrentThreadId();
-    CrashPut(txt, cap, n, "Thread: %s (id %lu)\r\n", tid == gMainTid ? "main (window)" : tid == gWorkerTid ? "worker (screen color)" : tid == (DWORD)gVidTid ? "video backdrop" : "other", (unsigned long)tid);
-    { static char state[1024]; state[0] = 0; CrashState(state, sizeof state); CrashPut(txt, cap, n, "State:  %s\r\n", state); }
-    if (ctxIn && pStackWalk && pSymFta && pSymMb) {
-        if (pSymOpt) pSymOpt(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_FAIL_CRITICAL_ERRORS | SYMOPT_NO_PROMPTS);
-        static bool symOn = false; if (!symOn && pSymInit) { pSymInit(GetCurrentProcess(), nullptr, TRUE); symOn = true; }
-        static CONTEXT ctx; ctx = *ctxIn;
-        STACKFRAME64 sf; memset(&sf, 0, sizeof sf); DWORD mach;
-#if defined(_M_X64) || defined(__x86_64__)
-        mach = IMAGE_FILE_MACHINE_AMD64; sf.AddrPC.Offset = ctx.Rip; sf.AddrFrame.Offset = ctx.Rbp; sf.AddrStack.Offset = ctx.Rsp;
-#elif defined(_M_ARM64) || defined(__aarch64__)
-        mach = IMAGE_FILE_MACHINE_ARM64; sf.AddrPC.Offset = ctx.Pc; sf.AddrFrame.Offset = ctx.Fp; sf.AddrStack.Offset = ctx.Sp;
-#else
-        mach = IMAGE_FILE_MACHINE_I386; sf.AddrPC.Offset = ctx.Eip; sf.AddrFrame.Offset = ctx.Ebp; sf.AddrStack.Offset = ctx.Esp;
-#endif
-        sf.AddrPC.Mode = sf.AddrFrame.Mode = sf.AddrStack.Mode = AddrModeFlat;
-        CrashPut(txt, cap, n, "\r\nWho wrote it (the instruction just before the first line):\r\n");
-        for (int i = 0; i < 40; i++) {
-            if (!pStackWalk(mach, GetCurrentProcess(), GetCurrentThread(), &sf, &ctx, nullptr, pSymFta, pSymMb, nullptr) || !sf.AddrPC.Offset) break;
-            CrashWhere(sf.AddrPC.Offset, where, sizeof where);
-            CrashPut(txt, cap, n, "  %2d  %s\r\n", i, where);
-        }
-    } else CrashPut(txt, cap, n, "\r\nNo call stack: the change happened outside any watched thread (or by the GPU driver).\r\n");
-    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
-}
-static LONG CALLBACK WatchVeh(EXCEPTION_POINTERS* ep) {
-    DWORD64 d6 = ep->ContextRecord->Dr6;
-    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP || !gWatchAddr || !(d6 & 3)) return EXCEPTION_CONTINUE_SEARCH;
-    ep->ContextRecord->Dr6 = 0;
-    volatile ULONG_PTR* spot[2] = { (volatile ULONG_PTR*)gWatchAddr, (volatile ULONG_PTR*)gWatchAddr2 };
-    ULONG_PTR good[2] = { gWatchVal, gWatchVal2 };
-    for (int q = 0; q < 2; q++) {
-        if (!spot[q] || !(d6 & (1ull << q))) continue;
-        ULONG_PTR now = *spot[q];
-        if (now == good[q]) continue;
-        LONG hit = InterlockedIncrement(&gWatchHits);
-        gWatchWas = good[q];
-        if (hit <= 3) WatchReport(ep->ContextRecord, q ? "caught by the data breakpoint (Windows' shared DirectWrite factory)" : "caught by the data breakpoint", now);
-        if (hit == 1 && gCrashDir[0]) {                                 // the exact moment, for a closer look: a small dump and the two DLLs involved
-            SYSTEMTIME st; GetLocalTime(&st); wchar_t pth[MAX_PATH + 80];
-            swprintf(pth, MAX_PATH + 80, L"%ls\\watch-%04u%02u%02u-%02u%02u%02u.dmp", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-            CrashDump(pth, ep, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithUnloadedModules | MiniDumpIgnoreInaccessibleMemory));
-            const wchar_t* dl[2] = { L"DWrite.dll", L"d2d1.dll" };
-            for (auto nm : dl) {
-                HMODULE m = GetModuleHandleW(nm); wchar_t src[MAX_PATH] = {};
-                if (m && GetModuleFileNameW(m, src, MAX_PATH)) { swprintf(pth, MAX_PATH + 80, L"%ls\\%ls", gCrashDir, nm); CopyFileW(src, pth, TRUE); }
-            }
-        }
-        // Running under Visual Studio: stop RIGHT HERE. The call stack under this frame is whoever just damaged the value
-        // (with Microsoft's symbols on, the Windows functions show by name). Press Continue afterwards: it gets repaired.
-        if (IsDebuggerPresent()) __debugbreak();
-        *spot[q] = good[q];                                             // repair (this write trips the breakpoint again, harmlessly)
-    }
-    return EXCEPTION_CONTINUE_EXECUTION;
-}
-static bool WatchSetThread(HANDLE th) {
-    CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    if (!GetThreadContext(th, &c)) return false;
-    c.Dr0 = gWatchAddr;                                                 // break on any 8-byte write to either address
-    c.Dr7 = (c.Dr7 & ~((DWORD64)0x3 | ((DWORD64)0xF << 16))) | 1 | ((DWORD64)1 << 16) | ((DWORD64)2 << 18);
-    if (gWatchAddr2) { c.Dr1 = gWatchAddr2; c.Dr7 = (c.Dr7 & ~((DWORD64)0xC | ((DWORD64)0xF << 20))) | 4 | ((DWORD64)1 << 20) | ((DWORD64)2 << 22); }
-    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-    return SetThreadContext(th, &c) != 0;
-}
-static void WatchScanThreads() {                                        // arm every thread of ours that isn't armed yet (new threads too)
-    if (!gWatchAddr) return;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (snap == INVALID_HANDLE_VALUE) return;
-    THREADENTRY32 te; te.dwSize = sizeof te; DWORD me = GetCurrentProcessId(), self = GetCurrentThreadId();
-    if (Thread32First(snap, &te)) do {
-        if (te.th32OwnerProcessID != me || te.th32ThreadID == self) continue;
-        if (std::find(gWatchTids.begin(), gWatchTids.end(), te.th32ThreadID) != gWatchTids.end()) continue;
-        HANDLE th = OpenThread(THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID);
-        if (!th) continue;
-        if (SuspendThread(th) != (DWORD)-1) { if (WatchSetThread(th)) gWatchTids.push_back(te.th32ThreadID); ResumeThread(th); }
-        CloseHandle(th);
-    } while (Thread32Next(snap, &te));
-    CloseHandle(snap);
-    if (gWatchTids.size() > 4000) gWatchTids.erase(gWatchTids.begin(), gWatchTids.begin() + 2000);
-}
-static DWORD WINAPI WatchArmMain(LPVOID p) {                           // a thread can't set its own debug registers: a helper does it for the window thread
-    HANDLE th = (HANDLE)p;
-    if (SuspendThread(th) != (DWORD)-1) { WatchSetThread(th); ResumeThread(th); }
-    return 0;
-}
-static void WatchArm(void* obj, void* obj2 = nullptr) {               // (also under Visual Studio: it only uses these registers for data breakpoints you set)
-    if (!obj) return;
-    gWatchAddr = (ULONG_PTR)obj + 8; gWatchVal = *(ULONG_PTR*)gWatchAddr;
-    if (obj2 && obj2 != obj) { gWatchAddr2 = (ULONG_PTR)obj2 + 8; gWatchVal2 = *(ULONG_PTR*)gWatchAddr2; }
-    AddVectoredExceptionHandler(1, WatchVeh);
-    HANDLE me = nullptr;
-    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &me, THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_SUSPEND_RESUME, FALSE, 0)) {
-        HANDLE h = CreateThread(nullptr, 0, WatchArmMain, me, 0, nullptr);
-        if (h) { WaitForSingleObject(h, 2000); CloseHandle(h); }
-        CloseHandle(me);
-    }
-    gWatchTids.push_back(GetCurrentThreadId());
-    WatchScanThreads();
-}
-static void WatchTick() {                                               // once a frame: check (and repair) the value; arm new threads now and then
-    if (!gWatchAddr) return;
-    ULONG_PTR now = *(volatile ULONG_PTR*)gWatchAddr;
-    if (now != gWatchVal) {
-        gWatchWas = gWatchVal;
-        if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(nullptr, "found by the per-frame check", now);
-        *(volatile ULONG_PTR*)gWatchAddr = gWatchVal;
-    }
-    if (gWatchAddr2) {
-        ULONG_PTR n2 = *(volatile ULONG_PTR*)gWatchAddr2;
-        if (n2 != gWatchVal2) {
-            gWatchWas = gWatchVal2;
-            if (InterlockedIncrement(&gWatchHits) <= 3) WatchReport(nullptr, "found by the per-frame check (Windows' shared DirectWrite factory)", n2);
-            *(volatile ULONG_PTR*)gWatchAddr2 = gWatchVal2;
-        }
-    }
-    DWORD t = GetTickCount();
-    if (t - gWatchScan > 3000) { gWatchScan = t; WatchScanThreads(); }
-}
 static void CrashTerminate() { RaiseException(0xE0000BAD, EXCEPTION_NONCONTINUABLE, 0, nullptr); }
 static void CrashThreadInit() {                                         // per thread: room to report a stack overflow, and catch std::terminate
     ULONG g = 64 * 1024; SetThreadStackGuarantee(&g);
@@ -1213,7 +1075,7 @@ static std::wstring BindText(const Bind& b) {
 }
 
 // ================================================================== INI + startup
-static const wchar_t* APP_VER = L"1.3.1";
+static const wchar_t* APP_VER = L"1.3.2";
 // Where this copy came from. Steam and the Microsoft Store update the app themselves, so the
 // GitHub update check is off there; the Store build also can't use the Run key or HKLM.
 enum { CH_DIRECT, CH_STEAM, CH_STORE };
@@ -1251,7 +1113,7 @@ static int  gUpdState = 0;                     // 0 not checked, 1 up to date, 2
 static std::wstring gUpdTag, gUpdSeen, gHzSeen; static bool gUpdAuto = true; static int gUpdLast = 0; static HANDLE gUpdThread = nullptr;
 static std::wstring gUpdUrl, gUpdSkip;                // the new version's Vitality.exe download, and a version the user chose to skip
 static bool gUpdAsk = false; static volatile LONG gUpdDl = 0; static volatile float gUpdProg = 0.f; static std::wstring gUpdErr;   // gUpdDl: 0 idle, 1 downloading, 2 done, 3 failed
-static std::wstring gFontPick; static int gTextPct = 100;   // chosen font ("" = automatic) and text size in percent
+static std::wstring gFontPick; static int gTextPct = 100; static bool gWelcomed = false;   // gWelcomed: the first-run tip was shown   // chosen font ("" = automatic) and text size in percent
 static bool gResStretch = false, gResRaw = false;
 static bool gComp = false, gCompActive = false, gGlass = true, gGlassEdge = true;
 static int gGlassLook = 1, gGlassRefr = 100, gCtlRefr = 100; static bool gBgAnim = true;
@@ -1291,7 +1153,9 @@ static int  RI(const wchar_t* sec, const wchar_t* key, int def) {
 static std::wstring RS(const wchar_t* sec, const wchar_t* key) { wchar_t b[1024] = {}; GetPrivateProfileStringW(sec, key, L"", b, 1024, gIni.c_str()); return b; }
 static std::wstring K(const wchar_t* p, int i) { return std::wstring(p) + std::to_wstring(i); }
 
+static bool gShotMode = false;                                          // --storeshots: makes the Store screenshots, changes nothing
 static void WriteIniNow() {
+    if (gShotMode) return;                                              // (screenshot mode never touches your settings)
     gIniBuf.clear(); gIniSec.clear();
     WI(L"App", L"Count", (int)P.size()); WI(L"App", L"Current", cur);
     WI(L"App", L"Auto", gAuto); WI(L"App", L"Keep", gKeep); WI(L"App", L"Enabled", gEnabled);
@@ -1303,7 +1167,7 @@ static void WriteIniNow() {
     WI(L"App", L"ZoomOn", gZoomOn); WI(L"App", L"ZoomHold", gZoomHold); WI(L"App", L"ZoomSmooth", gZoomSmooth); WI(L"App", L"ZoomCircle", gZoomCircle);
     WI(L"App", L"ZoomKey", gZoomKey); WI(L"App", L"ZoomLvl", gZoomLvl); WI(L"App", L"ZoomW", gZoomW); WI(L"App", L"ZoomH", gZoomH);
     WI(L"App", L"ZoomBorder", gZoomBorder); WI(L"App", L"ZoomOffY", gZoomOffY); WI(L"App", L"ZoomFollow", gZoomFollow);
-    WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"UpdSkip", gUpdSkip); WS(L"App", L"Font", gFontPick); WI(L"App", L"TextSize", gTextPct); WS(L"App", L"HzSeen", gHzSeen);
+    WI(L"App", L"UpdAuto", gUpdAuto); WI(L"App", L"UpdLast", gUpdLast); WS(L"App", L"UpdSeen", gUpdSeen); WS(L"App", L"UpdSkip", gUpdSkip); WS(L"App", L"Font", gFontPick); WI(L"App", L"TextSize", gTextPct); WS(L"App", L"HzSeen", gHzSeen); WI(L"App", L"Welcomed", gWelcomed);
     WI(L"App", L"ResStretch", gResStretch); WI(L"App", L"Guard", gGuardOn); WI(L"App", L"ResRaw", gResRaw);
     WI(L"App", L"Glass", gGlass); WI(L"App", L"GlassAmt", gGlassAmt); WI(L"App", L"GlassBlurMode", gGlassBlur); WI(L"App", L"GlassFrost", gGlassFrost);
     WI(L"App", L"GlassGrain", gGlassGrain); WI(L"App", L"GlassPanel", gGlassPanel); WI(L"App", L"GlassTint", gGlassTint); WI(L"App", L"GlassEdge", gGlassEdge); WI(L"App", L"GlassLook", gGlassLook); WI(L"App", L"GlassRefr", gGlassRefr); WI(L"App", L"ControlRefr", gCtlRefr); WI(L"App", L"BackdropAnim", gBgAnim); WS(L"App", L"Backdrop", BgName(gBgSel)); WS(L"App", L"BackdropFile", gBgFile); WS(L"App", L"BackdropFiles", BgFilesJoin());
@@ -1376,7 +1240,7 @@ static void LoadIni() {
     gZoomLvl = std::max(12, std::min(80, RI(L"App", L"ZoomLvl", 25)));
     gZoomW = std::max(40, std::min(1200, RI(L"App", L"ZoomW", 420))); gZoomH = std::max(40, std::min(900, RI(L"App", L"ZoomH", 300)));
     gZoomBorder = std::max(0, std::min(100, RI(L"App", L"ZoomBorder", 60))); gZoomOffY = std::max(-400, std::min(400, RI(L"App", L"ZoomOffY", 0)));
-    gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gUpdSkip = RS(L"App", L"UpdSkip"); gFontPick = RS(L"App", L"Font"); gTextPct = std::max(80, std::min(135, RI(L"App", L"TextSize", 100))); gHzSeen = RS(L"App", L"HzSeen");
+    gUpdAuto = RI(L"App", L"UpdAuto", 1) != 0; gUpdLast = RI(L"App", L"UpdLast", 0); gUpdSeen = RS(L"App", L"UpdSeen"); gUpdSkip = RS(L"App", L"UpdSkip"); gFontPick = RS(L"App", L"Font"); gTextPct = std::max(80, std::min(135, RI(L"App", L"TextSize", 100))); gHzSeen = RS(L"App", L"HzSeen"); gWelcomed = RI(L"App", L"Welcomed", 0) != 0;
     gResStretch = RI(L"App", L"ResStretch", 0) != 0; gGuardOn = RI(L"App", L"Guard", 1) != 0; gResRaw = RI(L"App", L"ResRaw", 0) != 0;
     {
         XhInitPresets();
@@ -5793,12 +5657,124 @@ static void DrawCompact() {
     DrawPopups();
     DrawNumEdit();
 }
+// ================================================================== Store screenshots (--storeshots)
+// Opens the best pages one by one (each over its own animated backdrop), draws a frame into a picture instead of the
+// screen, and lays it out on a 1920x1080 canvas: one version with a headline, one clean. Saved as PNGs on the Desktop.
+static void BgPaint(int id, float x0, float y0, float w, float h, float t);
+static ID2D1LinearGradientBrush* BgLin(int n, const unsigned* c, const float* a, float x0, float y0, float x1, float y1);
+struct ShotDef { int page, setTab; const wchar_t* bg; const wchar_t* file; const wchar_t* head; const wchar_t* sub; };
+static const ShotDef SHOTS[] = {
+    { 3, -1, L"NORTHERN",   L"01-looks",      L"One click. A whole new look.",        L"Ready-made looks for every game, applied right at the driver." },
+    { 1, -1, L"GALAXY",     L"02-display",    L"Every tone, every channel.",          L"Brightness, contrast, gamma, shadows and highlights, per screen." },
+    { 0, -1, L"NIGHT RAIN", L"03-screens",    L"Vibrance that pops.",                 L"Real GPU digital vibrance for NVIDIA and AMD, on every screen." },
+    { 7, -1, L"DEEP SEA",   L"04-crosshair",  L"Your crosshair, your way.",           L"97 designs, a full editor and effects. Works over any game." },
+    { 2, -1, L"SILK",       L"05-color",      L"A full color layer.",                 L"Saturation, hue, temperature and tint on top of everything." },
+    { 0,  4, L"LAKE",       L"06-glass",      L"Liquid glass, everywhere.",           L"Real refraction you can tune, over animated backdrops." },
+    { 0,  5, L"ORBS",       L"07-backdrops",  L"Make it yours.",                      L"Animated backdrops, or your own pictures and videos." },
+};
+static const int NSHOTS = (int)(sizeof SHOTS / sizeof SHOTS[0]);
+static int gShotStep = -1; static DWORD gShotAt = 0; static int gShotSaved = 0;
+static ID2D1Bitmap1 *gShotBmp = nullptr, *gShotOut = nullptr, *gShotRead = nullptr; static std::wstring gShotDir;
+static void ShotSetup(int i) {
+    const ShotDef& d = SHOTS[i];
+    gGlass = true; gGlassBlur = 3; gLensOn = false;
+    gBgSel = BgFind(d.bg);
+    GoPage(d.page);
+    if (d.setTab >= 0) { gSettings = true; gSetTab = d.setTab; gTabClock = 0.f; gBgScr = gBgScrT = 0.f; gBgCat = 0; }
+    else gSettings = false;
+    gShotAt = GetTickCount(); Kick();
+}
+static bool ShotTick() {                                                // true when this frame is the one to keep
+    gMX = gMY = -999.f; gHot = -1; gTipIdx = -1; gNoteTarget = 0; gUpdAsk = false; gUpdState = 0; gLensOn = false;
+    DWORD now = GetTickCount();
+    if (gShotStep < 0) {
+        gShotStep = 0;
+        if (gCompact) ToggleCompact();
+        ShowMain(); ApplyBackdrop(); ShotSetup(0); gShotAt = now + 1500;   // (a little longer the first time: the window is still opening)
+        return false;
+    }
+    Kick();
+    return (int)(now - gShotAt) > 2300;                                 // let the page and its animations settle
+}
+static bool ShotPng(ID2D1Bitmap1* rd, UINT w, UINT h, const std::wstring& path) {
+    D2D1_MAPPED_RECT mr; if (FAILED(rd->Map(D2D1_MAP_OPTIONS_READ, &mr))) return false;
+    bool ok = false;
+    IWICImagingFactory* f = nullptr; IWICStream* st = nullptr; IWICBitmapEncoder* en = nullptr; IWICBitmapFrameEncode* fr = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, __uuidof(IWICImagingFactory), (void**)&f)) &&
+        SUCCEEDED(f->CreateStream(&st)) && SUCCEEDED(st->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+        SUCCEEDED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &en)) && SUCCEEDED(en->Initialize(st, WICBitmapEncoderNoCache)) &&
+        SUCCEEDED(en->CreateNewFrame(&fr, nullptr)) && SUCCEEDED(fr->Initialize(nullptr)) && SUCCEEDED(fr->SetSize(w, h))) {
+        WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA; fr->SetPixelFormat(&pf);
+        std::vector<BYTE> row((size_t)w * 4 * h);
+        for (UINT y = 0; y < h; y++) { BYTE* d = &row[(size_t)y * w * 4]; memcpy(d, mr.bits + (size_t)y * mr.pitch, (size_t)w * 4); for (UINT x = 0; x < w; x++) d[x * 4 + 3] = 255; }
+        ok = SUCCEEDED(fr->WritePixels(h, w * 4, (UINT)row.size(), row.data())) && SUCCEEDED(fr->Commit()) && SUCCEEDED(en->Commit());
+    }
+    SafeRelease(fr); SafeRelease(en); SafeRelease(st); SafeRelease(f);
+    rd->Unmap();
+    return ok;
+}
+static void ShotCompose(const ShotDef& d, bool words) {                 // the window on its backdrop, 1920 x 1080
+    const float CW = 1920.f, CH = 1080.f;
+    gDC->SetTarget(gShotOut); gDC->SetDpi(96.f, 96.f);
+    gDC->BeginDraw(); gDC->SetTransform(D2D1::Matrix3x2F::Identity()); gA = 1.f;
+    gDC->Clear(D2D1::ColorF(0, 0, 0, 1));
+    BgPaint(gBgSel, 0, 0, CW, CH, gTime);
+    { unsigned cc[2] = { 0, 0 }; float aa[2] = { words ? 0.62f : 0.25f, 0.f }; ID2D1LinearGradientBrush* sb = BgLin(2, cc, aa, 0, 0, 0, CH * 0.55f); if (sb) gDC->FillRectangle(D2D1::RectF(0, 0, CW, CH), sb); }
+    D2D1_SIZE_U ws = gShotBmp->GetPixelSize();
+    float top = words ? 210.f : 70.f, k = std::min(std::min(1600.f / ws.width, (CH - top - 70.f) / ws.height), 1.2f);
+    float dw = ws.width * k, dh = ws.height * k, x = (CW - dw) / 2, y = words ? top + (CH - top - 50.f - dh) / 2 : (CH - dh) / 2;
+    for (int i = 26; i >= 1; i--) FillRR(x - i, y - i + 16, dw + i * 2, dh + i * 2, 16.f + i, D2D1::ColorF(0, 0, 0, 0.018f));   // soft drop shadow
+    ID2D1RoundedRectangleGeometry* g = nullptr;
+    if (gD2D && SUCCEEDED(gD2D->CreateRoundedRectangleGeometry(D2D1::RoundedRect(D2D1::RectF(x, y, x + dw, y + dh), 14, 14), &g))) {
+        gDC->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE), nullptr);
+        gDC->DrawBitmap(gShotBmp, D2D1::RectF(x, y, x + dw, y + dh), 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+        gDC->PopLayer(); g->Release();
+    } else gDC->DrawBitmap(gShotBmp, D2D1::RectF(x, y, x + dw, y + dh), 1.f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr);
+    gDC->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x + 0.5f, y + 0.5f, x + dw - 0.5f, y + dh - 0.5f), 14, 14), B(D2D1::ColorF(1, 1, 1, 0.16f)), 1.f);
+    if (words) {
+        Txt(d.head, 0, 58, CW, 80, 58, 1, D2D1::ColorF(1, 1, 1, 1), 1);
+        Txt(d.sub, 0, 134, CW, 44, 26, 0, D2D1::ColorF(1, 1, 1, 0.82f), 1);
+    }
+    gDC->EndDraw();
+    gDC->SetDpi(96.f * gS, 96.f * gS);
+}
+static void ShotSave() {                                                // called right after the kept frame was drawn into gShotBmp
+    const ShotDef& d = SHOTS[gShotStep];
+    if (!gShotOut) gDC->CreateBitmap(D2D1::SizeU(1920, 1080), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f), &gShotOut);
+    if (!gShotRead) gDC->CreateBitmap(D2D1::SizeU(1920, 1080), nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f), &gShotRead);
+    if (gShotOut && gShotRead) {
+        for (int v = 0; v < 2; v++) {
+            ShotCompose(d, v == 0);
+            if (SUCCEEDED(gShotRead->CopyFromBitmap(nullptr, gShotOut, nullptr)) && ShotPng(gShotRead, 1920, 1080, gShotDir + L"\\" + d.file + (v ? L"-clean.png" : L".png"))) gShotSaved++;
+        }
+    }
+    gDC->SetTarget(gTarget);
+    if (++gShotStep >= NSHOTS) {                                        // all done: show the folder and close
+        SafeRelease(gShotBmp); SafeRelease(gShotOut); SafeRelease(gShotRead);
+        ShellExecuteW(nullptr, L"open", gShotDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (gShotSaved == 0) MessageBoxW(nullptr, L"The screenshots couldn't be saved.", L"Vitality", MB_ICONWARNING);
+        PostMessageW(hWnd, WM_COMMAND, 9003, 0);
+        return;
+    }
+    ShotSetup(gShotStep);
+}
 static void RenderMain() {
     ID2D1RenderTarget* rt = gUseSwap ? (ID2D1RenderTarget*)gDC : (ID2D1RenderTarget*)gHwndRT;
     if (!rt) return;
     C = &gMainCtx;
     gGlFrame = false;
-    WatchTick(); BgCacheTrim(); LayTrim(); LensMapsTrim(); XBmTrim();   // caches are emptied only here, between frames, never mid-frame
+    if (gShotMode && !gUseSwap) {                                       // screenshots need the GPU drawing path
+        static bool told = false;
+        if (!told) { told = true; MessageBoxW(nullptr, L"Screenshots need Vitality's GPU drawing, which isn't available on this PC right now.", L"Vitality", MB_ICONWARNING); PostMessageW(hWnd, WM_COMMAND, 9003, 0); }
+    }
+    bool shot = gShotMode && gUseSwap && gShotStep < NSHOTS && ShotTick();
+    if (shot) {                                                         // this frame goes into a picture, not to the screen
+        D2D1_SIZE_U ps = gTarget ? gTarget->GetPixelSize() : D2D1::SizeU(0, 0);
+        if (gShotBmp && (gShotBmp->GetPixelSize().width != ps.width || gShotBmp->GetPixelSize().height != ps.height)) SafeRelease(gShotBmp);
+        if (!gShotBmp && ps.width) gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f * gS, 96.f * gS), &gShotBmp);
+        if (gShotBmp) gDC->SetTarget(gShotBmp); else shot = false;
+    }
+    BgCacheTrim(); LayTrim(); LensMapsTrim(); XBmTrim();   // caches are emptied only here, between frames, never mid-frame
     rt->BeginDraw();
     ID2D1Image* lensBack = gUseSwap ? LensBegin() : nullptr;          // cursor lens: draw the frame offscreen first
     LensHoleBuild();
@@ -5946,6 +5922,7 @@ static void RenderMain() {
     LensEnd(lensBack);
     if (sh > 0.98f) { rt->SetTransform(D2D1::Matrix3x2F::Identity()); gA = 1.f; DrawTooltip(); }   // on top of the glass knobs
     HRESULT hr = rt->EndDraw();
+    if (shot) { if (SUCCEEDED(hr)) ShotSave(); else gDC->SetTarget(gTarget); return; }
     if (gUseSwap) {
         HRESULT pr = hr == D2DERR_RECREATE_TARGET ? hr : gSwap->Present(1, 0);
         if (hr == D2DERR_RECREATE_TARGET || pr == DXGI_ERROR_DEVICE_REMOVED || pr == DXGI_ERROR_DEVICE_RESET) gUseSwap = false;
@@ -9465,6 +9442,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_MOUSEMOVE: {
+        if (gShotMode) return 0;
         float x = (short)LOWORD(l) / gS, y = (short)HIWORD(l) / gS;
         gMX = x; gMY = y;
         if (gLensOn) Kick();                                           // the lens follows every move
@@ -9853,8 +9831,15 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         if (av) LocalFree(av);
     }
     bool justUpdated = wcsstr(GetCommandLineW(), L"--updated") != nullptr;
+    gShotMode = wcsstr(GetCommandLineW(), L"--storeshots") != nullptr;
+    if (gShotMode) {                                                    // a running Vitality is closed first (it comes back to normal next start)
+        HWND ex0 = FindWindowW(L"VitalityWnd", nullptr);
+        if (ex0) PostMessageW(ex0, WM_COMMAND, 9003, 0);
+        wchar_t dk[MAX_PATH] = {};
+        if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_DESKTOPDIRECTORY, nullptr, 0, dk))) { gShotDir = std::wstring(dk) + L"\\Vitality Store Screenshots"; CreateDirectoryW(gShotDir.c_str(), nullptr); }
+    }
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Vitality.SingleInstance");
-    for (int tries = 0; justUpdated && GetLastError() == ERROR_ALREADY_EXISTS && tries < 100; tries++) {   // the old version is still closing
+    for (int tries = 0; (justUpdated || gShotMode) && GetLastError() == ERROR_ALREADY_EXISTS && tries < 100; tries++) {   // the old version is still closing
         if (mtx) CloseHandle(mtx); Sleep(100); mtx = CreateMutexW(nullptr, TRUE, L"Vitality.SingleInstance");
     }
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -9897,11 +9882,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     }
     gD2D->QueryInterface(__uuidof(ID2D1Factory1), (void**)&gD2D1);
     gD2D->CreateStrokeStyle(D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND), nullptr, 0, &gRound);
-    {   // diagnostics for the DirectWrite crash (see "memory watch"): our own factory, and Windows' shared one that Direct2D uses
-        static IDWriteFactory* shared = nullptr;                        // (kept for the whole run so the watched object stays alive)
-        DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&shared);
-        WatchArm(gDW, shared);
-    }
 
     for (int i = 0; i < NB; i++) { DEF_MOD[i] = BINDS[i].mod; DEF_VK[i] = BINDS[i].vk; }
     CalResetAll();
@@ -9988,6 +9968,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
         DeleteFileW((std::wstring(exe) + L".old").c_str());
         if (wcsstr(GetCommandLineW(), L"--updated")) { gUpdState = 1; ShowToast(L"UPDATED", std::wstring(L"You're on ") + APP_VER, -1.f); }
+        else if (!gWelcomed && !gShotMode) {                            // first run: one friendly tip, then never again
+            gWelcomed = true; SaveIni();
+            gNoteTitle = L"WELCOME TO VITALITY";
+            gNoteValue = L"Pick a look on the Looks page, or drag any slider: your screens change live. Everything goes back when you close it.";
+            gNoteTarget = 1; gNoteUntil = GetTickCount() + 9000; Kick();
+        }
         if (GfxDebug()) {                                               // say plainly whether the checkers are on (pop-up + Visual Studio's Output window)
             auto st = [](int v) { return v == 1 ? L"ON" : v == -1 ? L"MISSING" : L"OFF"; };
             std::wstring m = std::wstring(L"Direct2D check ") + st(gGfxD2D) + L"  |  Direct3D check " + st(gGfxD3D);
