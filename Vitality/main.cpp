@@ -7782,10 +7782,11 @@ static ID2D1Effect *gGlBlur = nullptr, *gGlDisp = nullptr, *gGlSat = nullptr;
 static ID2D1BitmapBrush1* gGlNoiseBr = nullptr; static ID2D1ImageBrush* gGlBr = nullptr; static ID2D1RadialGradientBrush* gGlRim = nullptr;
 static void* gGlOwner = nullptr;
 struct GlPane { float x, y, w, h, r; };
+static ID2D1Bitmap1* gGlMapFull = nullptr; static bool gGlMapDirty = true;
 static std::vector<GlPane> gGlPanes, gGlPrev; static unsigned long long gGlKey = 1; static int gGlMW = 0, gGlMH = 0; static std::vector<UINT32> gGlMapPx;
 static const float GL_CELL = 2.f, GL_MAXOFF = 90.f;
 static void GlFree() {
-    SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat);
+    SafeRelease(gGlBack); SafeRelease(gGlMap); SafeRelease(gGlMapFull); gGlMapDirty = true; SafeRelease(gGlNoise); SafeRelease(gGlBlur); SafeRelease(gGlDisp); SafeRelease(gGlSat);
     SafeRelease(gGlNoiseBr); SafeRelease(gGlBr); SafeRelease(gGlRim); gGlOwner = nullptr; gGlKey = 1; gGlMW = gGlMH = 0;
 }
 static bool GlassFx() { return BdActive(); }                            // glass panels bend the backdrop, so they need one
@@ -7830,8 +7831,10 @@ static bool GlMake(D2D1_SIZE_U ps, float dpx) {
     }
     if (!gGlBlur) return false;
     if (!gGlBack || gGlBack->GetPixelSize().width != ps.width || gGlBack->GetPixelSize().height != ps.height) {
-        SafeRelease(gGlBack); SafeRelease(gGlBr);
+        SafeRelease(gGlBack); SafeRelease(gGlBr); SafeRelease(gGlMapFull); gGlMapDirty = true;
         gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gGlBack);
+        // the bend map at the same size as the backdrop copy, so the two line up pixel for pixel
+        gDC->CreateBitmap(ps, nullptr, 0, D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), dpx, dpx), &gGlMapFull);
     }
     return gGlBack != nullptr;
 }
@@ -7841,7 +7844,7 @@ static void GlBuildMap(float ww, float wh) {
     unsigned long long key = 1469598103934665603ULL ^ (unsigned long long)(mw * 7919 + mh) ^ (unsigned long long)gGlassRefr * 1000003ULL;
     for (auto& p : gGlPrev) { float v[5] = { p.x, p.y, p.w, p.h, p.r }; for (float f : v) { key ^= (unsigned long long)(long long)lroundf(f * 2.f); key *= 1099511628211ULL; } }
     if (key == gGlKey && gGlMap) return;
-    gGlKey = key;
+    gGlKey = key; gGlMapDirty = true;
     if (mw != gGlMW || mh != gGlMH) { gGlMW = mw; gGlMH = mh; SafeRelease(gGlMap); }
     gGlMapPx.assign((size_t)mw * mh, 0xFF808080u);
     const float A = 0.7f, Bc = 2.3f, D = 6.9f, lnCE = logf(5.2f * 2.718281828459045f), fp = gGlassRefr / 100.f;
@@ -7876,12 +7879,23 @@ static void GlBuildMap(float ww, float wh) {
 // After the backdrop is in gGlBack: blur it, bend it, and make the brush panes fill with.
 static bool GlPrepare(float ww, float wh) {
     GlBuildMap(ww, wh);
+    // The map is built at one cell per 2 DIPs. An effect input's own DPI isn't applied, so feeding it in
+    // directly made it cover only the top-left quarter of the window, and everything outside that got a
+    // fixed shift: the "glass bar that just sits". It is drawn up to full size first (by DIP rectangle).
+    if (gGlMap && gGlMapFull && gGlMapDirty) {
+        ID2D1Image* cur = nullptr; gDC->GetTarget(&cur);
+        gDC->SetTarget(gGlMapFull);
+        gDC->Clear(D2D1::ColorF(0.5f, 0.5f, 0.5f, 1.f));
+        gDC->DrawBitmap(gGlMap, D2D1::RectF(0, 0, gGlMW * GL_CELL, gGlMH * GL_CELL), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        gDC->SetTarget(cur); SafeRelease(cur);
+        gGlMapDirty = false;
+    }
     gGlPrev.swap(gGlPanes); gGlPanes.clear();
     float sigma; unsigned tint; float ta, gr; GlLook(sigma, tint, ta, gr);
     gGlBlur->SetInput(0, gGlBack);
     gGlBlur->SetValue(0, std::max(0.01f, sigma));
     ID2D1Effect* last = gGlSat ? gGlSat : gGlBlur;
-    if (gGlDisp && gGlMap) { gGlDisp->SetInput(1, gGlMap); gGlDisp->SetValue(0, 2.f * GL_MAXOFF); last = gGlDisp; }
+    if (gGlDisp && gGlMapFull) { gGlDisp->SetInput(1, gGlMapFull); gGlDisp->SetValue(0, 2.f * GL_MAXOFF); last = gGlDisp; }
     ID2D1Image* out = nullptr; last->GetOutput(&out);
     if (!out) return false;
     if (!gGlBr) gDC->CreateImageBrush(out, D2D1::ImageBrushProperties(D2D1::RectF(0, 0, ww, wh), D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_LINEAR), &gGlBr);
@@ -7895,7 +7909,7 @@ static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow)
     D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
     // Square panes are the window's own chrome (header, sidebar, preview strip). They join edge to edge,
     // so they get no bent rim: that is what drew dark bands where they meet. Rounded cards keep the lens rim.
-    if (r > 0.01f) gGlPanes.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11 });
+    if (r > 0.01f && gA > 0.05f) gGlPanes.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11 });
     D2D1::Matrix3x2F inv = T; if (!inv.Invert()) return false;
     if (shadow) for (int i = 4; i >= 1; --i) FillRR(x - i * 1.5f, y - i * 1.5f + 5, w + i * 3.f, h + i * 3.f, r + i * 1.5f, D2D1::ColorF(0, 0, 0, 0.045f * gA));
     gGlBr->SetTransform(inv); gGlBr->SetOpacity(Clamp01(gA));
