@@ -830,15 +830,22 @@ static bool CrashDirInit() {                                            // %LOCA
     wcscpy(gCrashDir, d.c_str());
     return true;
 }
-static void CrashPrune() {                                              // keep the newest 5 reports
-    std::vector<std::wstring> names; WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW((std::wstring(gCrashDir) + L"\\crash-*").c_str(), &fd);
-    if (f == INVALID_HANDLE_VALUE) return;
-    do { if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName); } while (FindNextFileW(f, &fd));
-    FindClose(f);
-    std::sort(names.begin(), names.end());                              // names carry the date, oldest first
-    size_t keep = 10;                                                   // 5 reports = 5 .txt + 5 .dmp (dumps hold the heap, so they are big)
-    for (size_t i = 0; i + keep < names.size(); i++) DeleteFileW((std::wstring(gCrashDir) + L"\\" + names[i]).c_str());
+static void CrashPrune() {                                              // keep the newest 5 reports (and only 2 of the big dumps)
+    auto prune = [](const wchar_t* pat, size_t keep, bool skipFull) {
+        std::vector<std::wstring> names; WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW((std::wstring(gCrashDir) + L"\\" + pat).c_str(), &fd);
+        if (f == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            std::wstring nm = fd.cFileName;
+            if (skipFull && nm.find(L"-full.") != std::wstring::npos) continue;
+            names.push_back(nm);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+        std::sort(names.begin(), names.end());                          // names carry the date, oldest first
+        for (size_t i = 0; i + keep < names.size(); i++) DeleteFileW((std::wstring(gCrashDir) + L"\\" + names[i]).c_str());
+    };
+    prune(L"crash-*.txt", 5, false); prune(L"crash-*.dmp", 5, true); prune(L"crash-*-full.dmp", 2, false); prune(L"watch-*.txt", 5, false);
 }
 static void CrashPut(char* buf, size_t cap, size_t& n, const char* fmt, ...) {
     if (n + 1 >= cap) return;
@@ -877,23 +884,27 @@ static void CrashWhere(DWORD64 a, char* out, size_t cap) {
     }
     snprintf(out, cap, "%s+0x%llx%s", mod, (unsigned long long)(a - (DWORD64)(ULONG_PTR)m), sym);
 }
+static void CrashDump(const wchar_t* path, EXCEPTION_POINTERS* ep, MINIDUMP_TYPE type) {
+    if (!pMiniDump) return;
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    MINIDUMP_EXCEPTION_INFORMATION mi; mi.ThreadId = GetCurrentThreadId(); mi.ExceptionPointers = ep; mi.ClientPointers = FALSE;
+    pMiniDump(GetCurrentProcess(), GetCurrentProcessId(), f, type, &mi, nullptr, nullptr);
+    CloseHandle(f);
+}
+static volatile LONG gCrashDone = 0;
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     static volatile LONG once = 0;
-    if (InterlockedExchange(&once, 1)) { Sleep(20000); return EXCEPTION_EXECUTE_HANDLER; }   // another thread is already writing the report
+    if (InterlockedExchange(&once, 1)) {                                // another thread is already writing the report: let it finish
+        for (int i = 0; i < 6000 && !gCrashDone; i++) Sleep(100);       // (the big dump can take a while; never cut it off)
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
     if (gGuardShmCrash) InterlockedExchange(&gGuardShmCrash->crashed, 1);
-    if (!gCrashDir[0] || !ep || !ep->ExceptionRecord) return EXCEPTION_EXECUTE_HANDLER;
+    if (!gCrashDir[0] || !ep || !ep->ExceptionRecord) { gCrashDone = 1; return EXCEPTION_EXECUTE_HANDLER; }
     SYSTEMTIME st; GetLocalTime(&st);
     static wchar_t base[MAX_PATH + 64], path[MAX_PATH + 80];
     swprintf(base, MAX_PATH + 64, L"%ls\\crash-%04u%02u%02u-%02u%02u%02u", gCrashDir, st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    if (pMiniDump) {
-        swprintf(path, MAX_PATH + 80, L"%ls.dmp", base);
-        HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f != INVALID_HANDLE_VALUE) {
-            MINIDUMP_EXCEPTION_INFORMATION mi; mi.ThreadId = GetCurrentThreadId(); mi.ExceptionPointers = ep; mi.ClientPointers = FALSE;
-            pMiniDump(GetCurrentProcess(), GetCurrentProcessId(), f, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithPrivateReadWriteMemory | MiniDumpWithDataSegs | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpIgnoreInaccessibleMemory), &mi, nullptr, nullptr);
-            CloseHandle(f);
-        }
-    }
+    // 1) the short text report (fast)
     static char txt[24576]; size_t n = 0; const size_t cap = sizeof txt;
     static char where[512];
     const EXCEPTION_RECORD* er = ep->ExceptionRecord;
@@ -935,10 +946,17 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
             CrashPut(txt, cap, n, "  %2d  %s\r\n", i, where);
         }
     } else CrashPut(txt, cap, n, "  (dbghelp.dll not available)\r\n");
-    CrashPut(txt, cap, n, "\r\nIf you report this, send this file and the .dmp next to it.\r\n");
+    CrashPut(txt, cap, n, "\r\nIf you report this, send this file and the .dmp next to it (the -full.dmp too if it isn't too big).\r\n");
     swprintf(path, MAX_PATH + 80, L"%ls.txt", base);
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) { DWORD wr = 0; WriteFile(f, txt, (DWORD)n, &wr, nullptr); CloseHandle(f); }
+    // 2) a small dump: every thread's stack and the modules (a few MB, written in about a second)
+    swprintf(path, MAX_PATH + 80, L"%ls.dmp", base);
+    CrashDump(path, ep, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpIgnoreInaccessibleMemory));
+    // 3) the big one with the heap, for hunting memory damage
+    swprintf(path, MAX_PATH + 80, L"%ls-full.dmp", base);
+    CrashDump(path, ep, (MINIDUMP_TYPE)(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithPrivateReadWriteMemory | MiniDumpWithDataSegs | MiniDumpWithFullMemoryInfo | MiniDumpWithHandleData | MiniDumpIgnoreInaccessibleMemory));
+    gCrashDone = 1;
     return EXCEPTION_EXECUTE_HANDLER;
 }
 
@@ -1476,6 +1494,7 @@ static std::wstring gFam = L"Segoe UI", gFamAuto = L"Segoe UI";
 static bool gTextReset = false;                       // font or size changed: rebuild every text object between frames
 static std::vector<std::wstring> gFonts;              // fonts you can pick: the good-looking ones first, then everything else installed
 static float gFontScr = 0.f, gFontScrT = 0.f; static int gFontHover = -1;
+static int gFontDrag = -1; static float gFontDragY0 = 0.f, gFontDragS0 = 0.f, gFontDragX0 = 0.f, gFontMoved = 0.f; static bool gFontRail = false;
 static std::map<int, IDWriteTextFormat*> gFmt;
 static std::map<IDWriteTextFormat*, IDWriteInlineObject*> gEll;
 static std::unordered_map<std::wstring, IDWriteTextLayout*> gLay, gLayOld;
@@ -4218,10 +4237,13 @@ static void DrawItem(Item& it, int idx) {
             bool lens = PostLensOK(setItem);
             float m = it.sp.x, mc = Clamp01(m);
             float tx0 = x0 - 7, tw = x1 - x0 + 14, th = 12.f, tyy = ty - th / 2;
-            FillRR(tx0, tyy, tw, th, th / 2, Cc(0, 0, 0, 0.30f));                   // inside of the tube
-            if (kx > x0) {                                                        // the liquid
-                GlowRR(tx0 + 3, ty - 3, kx - tx0 - 3, 6, 3, 0.45f + 0.35f * hv + 0.3f * mc);
-                FillRR(tx0 + 3, ty - 3, kx - tx0 - 3, 6, 3, Cc(255, 255, 255, 0.97f));
+            FillRR(tx0, tyy, tw, th, th / 2, Cc(0, 0, 0, 0.16f));                   // inside of the tube: clear, a little smoky
+            FillRR(tx0, tyy, tw, th, th / 2, Cc(255, 255, 255, 0.05f));
+            if (kx > x0) {                                                        // the liquid: frosted light with a bright core
+                float lw = kx - tx0 - 3;
+                GlowRR(tx0 + 3, ty - 3, lw, 6, 3, 0.4f + 0.35f * hv + 0.3f * mc);
+                FillRR(tx0 + 3, ty - 3.5f, lw, 7, 3.5f, Cc(255, 255, 255, 0.50f));
+                FillRR(tx0 + 4, ty - 2.5f, std::max(0.f, lw - 2), 2.2f, 1.1f, Cc(255, 255, 255, 0.85f));
             }
             if (it.def != INT_MIN) { float dx = x0 + (it.def - it.mn) * (x1 - x0) / (float)std::max(1, it.mx - it.mn); Circle(dx, ty, 1.5f, Cc(255, 255, 255, 0.5f)); }
             if (lens) PostLensAdd(tx0, tyy, tw, th, th / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the tube is a lens too
@@ -4230,10 +4252,10 @@ static void DrawItem(Item& it, int idx) {
             float kw = (30.f + 5.f * hv + 24.f * m) * (1.f + st), kh = (20.f + 2.f * hv + 12.f * m) * (1.f - st * 0.3f);
             kw = std::max(10.f, kw); kh = std::max(8.f, kh);
             FillRR(kx - kw / 2 - 1, ty - kh / 2 + 3.f, kw + 2, kh + 1, kh / 2, Cc(0, 0, 0, 0.25f));
-            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, (1.f - mc) * 0.86f);
+            D2D1_COLOR_F tint = D2D1::ColorF(1, 1, 1, 0.06f + (1.f - mc) * 0.16f + 0.06f * hv);   // a clear glass bead, frosting a touch at rest
             if (lens) PostLensAdd(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, tint, gCtlRefr);
             else if (GlassPanel(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, false, gCtlRefr)) {
-                if (mc < 0.999f) FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, tint.a * gA));
+                if (mc < 0.999f) FillRR(kx - kw / 2, ty - kh / 2, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, (tint.a + 0.2f) * gA));
             } else Circle(kx, ty, 7.f, Cc(255, 255, 255));
         } else {
         FillRR(x0, ty - 1, x1 - x0, 2, 1, Cc(44, 44, 44));
@@ -4270,9 +4292,13 @@ static void DrawItem(Item& it, int idx) {
             // liquid glass switch: glass track that fills white, and a knob that turns into clear glass while it slides
             float sw2 = 46, sh2 = 24; sx = r.x + r.w - sw2; sy = r.y + (r.h - sh2) / 2;
             bool tl = PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5);
-            if (tl) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(0, 0, 0, 0.28f));
+            if (tl) { FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(0, 0, 0, 0.16f)); FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(255, 255, 255, 0.05f)); }
             else if (!GlassPanel(sx, sy, sw2, sh2, sh2 / 2, false, gCtlRefr)) FillRR(sx, sy, sw2, sh2, sh2 / 2, Cc(30, 30, 32));
-            if (on > 0.01f) { GlowRR(sx, sy, sw2, sh2, sh2 / 2, on * 0.7f); FillRR(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, on * 0.92f * gA)); }
+            if (on > 0.01f) {                                               // on: the track fills with frosted light
+                GlowRR(sx, sy, sw2, sh2, sh2 / 2, on * 0.6f);
+                FillRR(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, on * (tl ? 0.46f : 0.62f) * gA));
+                FillRR(sx + 5, sy + sh2 / 2 - 1.2f, (sw2 - 10) * on, 2.4f, 1.2f, D2D1::ColorF(1, 1, 1, on * 0.5f * gA));
+            }
             if (tl) PostLensAdd(sx, sy, sw2, sh2, sh2 / 2, D2D1::ColorF(1, 1, 1, 0.f), gCtlRefr);   // the track is a lens over its own fill
             float mv = Clamp01(fabsf(it.sp.v) * 0.06f + it.prs * 0.6f), stretch = std::min(8.f, fabsf(it.sp.v) * 0.4f);
             float kw = 18.f + stretch + 6.f * mv, kh = 18.f + 2.f * mv;
@@ -4280,10 +4306,10 @@ static void DrawItem(Item& it, int idx) {
             FillRR(kx - 0.5f, ky + 2.f, kw + 1, kh, kh / 2, Cc(0, 0, 0, 0.25f));
             if (PostLensOK((it.page >= PG_S0 && it.page <= PG_S4) || it.page == PG_S5)) {
                 float kc = 1.f - mv * 0.85f;
-                PostLensAdd(kx, ky, kw, kh, kh / 2, on > 0.5f ? D2D1::ColorF(0.05f, 0.05f, 0.06f, kc * 0.62f) : D2D1::ColorF(1, 1, 1, kc * 0.55f), gCtlRefr);
+                PostLensAdd(kx, ky, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, kc * (on > 0.5f ? 0.16f : 0.30f) + 0.05f * hv), gCtlRefr);   // a clear glass bead
             } else if (GlassPanel(kx, ky, kw, kh, kh / 2, false, gCtlRefr)) {
                 float kc = 1.f - mv * 0.85f;                            // knob: dark on a white track, white on a glass one
-                FillRR(kx, ky, kw, kh, kh / 2, on > 0.5f ? D2D1::ColorF(0.07f, 0.07f, 0.08f, kc * 0.9f * gA) : D2D1::ColorF(1, 1, 1, kc * 0.92f * gA));
+                FillRR(kx, ky, kw, kh, kh / 2, D2D1::ColorF(1, 1, 1, kc * (on > 0.5f ? 0.30f : 0.45f) * gA));
             } else FillRR(kx, ky, kw, kh, kh / 2, Mix(150, 0, on));
             break;
         }
@@ -5957,8 +5983,8 @@ static void Update(float dt) {
     if (gRebuild) {
         gRebuild = false; gNumIdx = -1; gHot = gDown = gDrag = -1;
         // any drag that pointed at an item of the old list must end: the new list has different items
-        if (gTunPadDrag >= 0 || gXCDrag >= 0 || gWDrag >= 0 || gCPDrag || gXGDrag) ReleaseCapture();
-        gTunPadDrag = gXCDrag = gWDrag = gXGItem = gCPItem = gTipIdx = -1; gCPDrag = false; gXGDrag = false;
+        if (gTunPadDrag >= 0 || gXCDrag >= 0 || gWDrag >= 0 || gCPDrag || gXGDrag || gFontDrag >= 0) ReleaseCapture();
+        gTunPadDrag = gXCDrag = gWDrag = gXGItem = gCPItem = gTipIdx = gFontDrag = -1; gCPDrag = false; gXGDrag = false; gFontRail = false;
         BuildUI(); gTabClock = 10.f;
     }
     if (gNumIdx >= 0) { busy = true; gCaretT += dt; }
@@ -5982,8 +6008,11 @@ static void Update(float dt) {
     busy |= Approach(gResT, gResConfirm ? 1.f : 0.f, dt, gResConfirm ? 9.f : 12.f);
     if (BdBusy()) busy = true;                                         // the backdrop is moving
     if (LensUpdate(dt)) busy = true;                                   // the cursor lens is moving
+    {   // font list scroll glides (Appearance tab; it ran only on the Backdrop tab before, so the wheel did nothing)
+        float df = gFontScrT - gFontScr;
+        if (fabsf(df) > 0.3f && gAnim) { gFontScr += df * (1.f - expf(-14.f * dt)); busy = true; } else gFontScr = gFontScrT;
+    }
     if (gSettings && gSetTab == 5) {                                   // gallery scroll glides
-        { float df = gFontScrT - gFontScr; if (fabsf(df) > 0.3f && gAnim) { gFontScr += df * (1.f - expf(-14.f * dt)); busy = true; } else gFontScr = gFontScrT; }
         float d = gBgScrT - gBgScr;
         if (fabsf(d) > 0.3f && gAnim) { gBgScr += d * (1.f - expf(-14.f * dt)); busy = true; } else gBgScr = gBgScrT;
     }
@@ -6458,6 +6487,16 @@ static float gZoomT = 0.f; static bool gZPrevDown = false, gZToggled = false;
 static Layer LZ; static bool gZShown = false;
 static ID2D1Bitmap* gZBmp = nullptr; static ID2D1BitmapBrush* gZBrush = nullptr; static void* gZBmpRT = nullptr; static int gZBmpW = 0, gZBmpH = 0;
 static void SetTimerZoom() { if (gZoomOn || (gXOn && (gXAds || gX.v[XK_SPREAD] > 0 || gX.v[XK_FIRE]))) SetTimer(hWnd, 2, 10, nullptr); else KillTimer(hWnd, 2); }
+// Direct3D's own lock around every call, so nothing (Direct2D, the driver, Windows) can ever use the device from two threads at once.
+static const GUID kIID_D3D10Multithread = { 0x9B7E4E00, 0x342C, 0x4106, { 0xA1, 0x9F, 0x4F, 0x27, 0x04, 0xF6, 0x89, 0xF0 } };
+struct VtMultithread : public IUnknown {
+    virtual void STDMETHODCALLTYPE Enter() = 0; virtual void STDMETHODCALLTYPE Leave() = 0;
+    virtual BOOL STDMETHODCALLTYPE SetMultithreadProtected(BOOL on) = 0; virtual BOOL STDMETHODCALLTYPE GetMultithreadProtected() = 0;
+};
+static void D3DProtect(IUnknown* dev) {
+    VtMultithread* mt = nullptr;
+    if (dev && SUCCEEDED(dev->QueryInterface(kIID_D3D10Multithread, (void**)&mt)) && mt) { mt->SetMultithreadProtected(TRUE); mt->Release(); }
+}
 static void ZCapFree() {
     ZFxFree();
     ReleaseCtx(gZCtx);
@@ -6483,7 +6522,8 @@ static bool ZCapInit(HMONITOR hm) {
     f->Release();
     if (!found) return false;
     D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
+    HRESULT hr = D3D11CreateDevice(ad, D3D_DRIVER_TYPE_UNKNOWN, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS, lv, 3, D3D11_SDK_VERSION, &gZC.dev, nullptr, &gZC.ctx);
+    if (SUCCEEDED(hr)) D3DProtect(gZC.dev);
     IDXGIOutput1* o1 = nullptr;
     if (SUCCEEDED(hr)) hr = out->QueryInterface(__uuidof(IDXGIOutput1), (void**)&o1);
     if (SUCCEEDED(hr)) hr = o1->DuplicateOutput(gZC.dev, &gZC.dup);
@@ -8893,6 +8933,13 @@ static void PostDraw(ID2D1Image* back) {
         gDC->PushLayer(D2D1::LayerParameters1(D2D1::RectF(l.x - 1, l.y - 1, l.x + l.w + 1, l.y + l.h + 1), g, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), l.a), nullptr);
         gDC->DrawImage(out);
         if (l.tint.a > 0.002f) { ID2D1SolidColorBrush* tb = nullptr; gDC->CreateSolidColorBrush(l.tint, &tb); if (tb) { gDC->FillRoundedRectangle(rr, tb); tb->Release(); } }
+        if (gGlSheen) {                                                 // glass catches light: a sheen across the top, a glow along the bottom
+            float in = std::min(l.w, l.h) * 0.16f, shh = l.h * 0.46f, sr = std::max(0.f, std::min(l.r - in * 0.5f, shh));
+            gGlSheen->SetStartPoint(D2D1::Point2F(0, l.y + 1.f)); gGlSheen->SetEndPoint(D2D1::Point2F(0, l.y + 1.f + shh)); gGlSheen->SetOpacity(0.34f);
+            gDC->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l.x + in, l.y + 1.f, l.x + l.w - in, l.y + 1.f + shh), sr, sr), gGlSheen);
+            gGlSheen->SetStartPoint(D2D1::Point2F(0, l.y + l.h)); gGlSheen->SetEndPoint(D2D1::Point2F(0, l.y + l.h * 0.58f)); gGlSheen->SetOpacity(0.13f);
+            gDC->FillRoundedRectangle(rr, gGlSheen);
+        }
         if (gGlSpec) {                                                  // the same bright edge as the glass panels
             gGlSpec->SetStartPoint(D2D1::Point2F(l.x, l.y)); gGlSpec->SetEndPoint(D2D1::Point2F(l.x + std::min(l.w, l.h * 2.5f + 40.f), l.y + l.h)); gGlSpec->SetOpacity(1.f);
             gDC->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(l.x + 0.6f, l.y + 0.6f, l.x + l.w - 0.6f, l.y + l.h - 0.6f), std::max(0.f, l.r - 0.6f), std::max(0.f, l.r - 0.6f)), gGlSpec, 1.2f);
@@ -8966,11 +9013,14 @@ static void ApplyBackdrop() {
 }
 static bool CreateSwapChainRT() {
     if (!gD2D1) return false;
-    UINT fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    // No driver worker threads: a crash dump showed the NVIDIA driver's own background thread reading
+    // damaged memory. With this flag every GPU call runs on our window thread, in order.
+    UINT fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
     D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
     HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
     if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv + 1, 3, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
     if (FAILED(hr)) return false;
+    D3DProtect(gD3D);
     IDXGIDevice1* dx = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
     hr = gD3D->QueryInterface(__uuidof(IDXGIDevice1), (void**)&dx);
     if (SUCCEEDED(hr)) hr = dx->GetAdapter(&ad);
@@ -9145,7 +9195,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (it.t == T_CPICK) { gCPItem = i; gCPDrag = true; CPPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
         if (it.t == T_BGGAL) { BgPick(BgGalAt(it.r, x, y)); Kick(); return 0; }
-        if (it.t == T_FONTGAL) { FontPick(FontGalAt(it.r, x, y)); return 0; }
+        if (it.t == T_FONTGAL) {                                        // drag to scroll (or grab the rail); a tap picks the font
+            float lx = x - (it.page < NPAGES ? gParOX : 0.f), ly = y - (it.page < NPAGES ? gParOY : 0.f);
+            gFontDrag = i; gFontDragX0 = lx; gFontDragY0 = ly; gFontDragS0 = gFontScrT; gFontMoved = 0.f;
+            gFontRail = lx >= it.r.x + it.r.w - 12.f && FontGalMax(it.r) > 1.f;
+            if (gFontRail) { float mxs = FontGalMax(it.r); gFontScrT = gFontScr = std::max(0.f, std::min(mxs, (ly - it.r.y) / it.r.h * (it.r.h + mxs) - it.r.h * 0.5f)); }
+            SetCapture(h); Kick(); return 0;
+        }
         if (it.t == T_TUNPAD) { gTunPadDrag = i; TunPadPick(it, x, y); SetCapture(h); return 0; }
         if (it.t == T_XCOLOR) { gXCDrag = i; XColorPick(it, x, y, true); SetCapture(h); Kick(); return 0; }
         if (it.t == T_XPREV) { gXTest = true; SetCapture(h); Kick(); return 0; }
@@ -9223,6 +9279,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (gXCDrag >= 0 && gXCDrag < (int)IT.size()) { XColorPick(IT[gXCDrag], x, y, false); return 0; }
         if (gCPDrag && gCPItem >= 0 && gCPItem < (int)IT.size()) { CPPick(IT[gCPItem], x, y, false); return 0; }
         if (gTunPadDrag >= 0 && gTunPadDrag < (int)IT.size()) { TunPadPick(IT[gTunPadDrag], x, y); return 0; }
+        if (gFontDrag >= 0 && gFontDrag < (int)IT.size()) {
+            const Item& g = IT[gFontDrag]; float ly = y - (g.page < NPAGES ? gParOY : 0.f), mxs = FontGalMax(g.r);
+            gFontMoved = std::max(gFontMoved, fabsf(ly - gFontDragY0));
+            if (gFontRail) gFontScrT = gFontScr = std::max(0.f, std::min(mxs, (ly - g.r.y) / g.r.h * (g.r.h + mxs) - g.r.h * 0.5f));
+            else if (gFontMoved > 4.f) gFontScrT = gFontScr = std::max(0.f, std::min(mxs, gFontDragS0 - (ly - gFontDragY0)));
+            Kick(); return 0;
+        }
         if (gXGDrag) {
             LARGE_INTEGER now, fq; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
             float dts = std::max(0.001f, (float)((double)(now.QuadPart - gXGT.QuadPart) / (double)fq.QuadPart));
@@ -9251,6 +9314,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONUP:
         gLensDown = false; Kick();
         if (gTunPadDrag >= 0) { gTunPadDrag = -1; ReleaseCapture(); gDown = -1; Kick(); return 0; }
+        if (gFontDrag >= 0) {
+            int k = gFontDrag; gFontDrag = -1; ReleaseCapture(); gDown = -1;
+            if (!gFontRail && gFontMoved < 5.f && k < (int)IT.size() && IT[k].t == T_FONTGAL) FontPick(FontGalAt(IT[k].r, gFontDragX0, gFontDragY0));
+            gFontRail = false; Kick(); return 0;
+        }
         if (gXCDrag >= 0 || gXTest || gCPDrag) { gXCDrag = -1; gXTest = false; gCPDrag = false; ReleaseCapture(); gDown = -1; Kick(); return 0; }
         if (gXGDrag) {
             gXGDrag = false; ReleaseCapture(); gDown = -1;
@@ -9274,7 +9342,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             gDrag = -1; gCompareHold = false;
             if (gWDrag >= 0 && gWDrag < (int)IT.size()) { Wheel& wh = gWh[IT[gWDrag].arg]; wh.drag = false; wh.tgt = WClamp(IT[gWDrag].arg, roundf(wh.pos)); }
             gWDrag = -1;
-            gXGDrag = false; gXCDrag = -1; gXTest = false; gCPDrag = false; gTunPadDrag = -1;
+            gXGDrag = false; gXCDrag = -1; gXTest = false; gCPDrag = false; gTunPadDrag = -1; gFontDrag = -1; gFontRail = false;
         }
         return 0;
     case WM_SETCURSOR:
