@@ -1665,8 +1665,25 @@ static IDWriteTextLayout* Lay(const std::wstring& t, float px, int style, float 
     gLay[key] = l;
     return l;
 }
-static void TxtL(IDWriteTextLayout* l, float x, float y, const D2D1_COLOR_F& c) {
-    if (l && c.a > 0.002f) C->rt->DrawTextLayout(D2D1::Point2F(x, y), l, B(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
+// On glass, dim gray text was hard to read over a bright backdrop. Gray text is lifted toward white (keeping a
+// little hierarchy), faint text gets more opaque, and light text gets a soft dark shadow so it stands out.
+// Dark text (on white buttons) and colored text are left alone.
+static bool GlassOn();
+static void TxtL(IDWriteTextLayout* l, float x, float y, const D2D1_COLOR_F& c0) {
+    if (!l || c0.a <= 0.002f) return;
+    D2D1_COLOR_F c = c0;
+    if (GlassOn() && C && C->rt == (ID2D1RenderTarget*)gDC) {
+        float mx = std::max(c.r, std::max(c.g, c.b)), mn = std::min(c.r, std::min(c.g, c.b));
+        if (mx >= 0.25f && mx - mn < 0.06f) {                           // a light gray or white
+            float v = mx < 0.95f ? 0.74f + 0.26f * Clamp01((mx - 0.25f) / 0.70f) : mx;
+            float k = v / std::max(0.001f, mx); c.r = std::min(1.f, c.r * k); c.g = std::min(1.f, c.g * k); c.b = std::min(1.f, c.b * k);
+            float ga = std::max(0.001f, Clamp01(gA)), ai = Clamp01(c.a / ga);
+            if (ai < 0.9f) c.a = (0.6f + 0.4f * ai) * ga;               // faint text: much less faint
+            D2D1_COLOR_F sh = D2D1::ColorF(0, 0, 0, Clamp01(c.a * 0.55f));
+            C->rt->DrawTextLayout(D2D1::Point2F(x, y + 1.f), l, B(sh), D2D1_DRAW_TEXT_OPTIONS_NONE);
+        }
+    }
+    C->rt->DrawTextLayout(D2D1::Point2F(x, y), l, B(c), D2D1_DRAW_TEXT_OPTIONS_NONE);
 }
 static void Txt(const std::wstring& t, float x, float y, float w, float h, float px, int style, const D2D1_COLOR_F& c, int align = 0) {
     if (t.empty() || w <= 1) return; TxtL(Lay(t, px, style, w, h, align, 0, 0), x, y, c);
