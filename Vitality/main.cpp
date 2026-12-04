@@ -905,6 +905,14 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
     if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2)
         CrashPut(txt, cap, n, "        tried to %s address 0x%llx\r\n", er->ExceptionInformation[0] == 1 ? "write" : er->ExceptionInformation[0] == 8 ? "run" : "read", (unsigned long long)er->ExceptionInformation[1]);
     CrashPut(txt, cap, n, "Thread: %s (id %lu)\r\n", th, (unsigned long)tid);
+    {   // memory in use: a leak shows up here as a big number
+        struct PMC { DWORD cb, faults; SIZE_T peakWs, ws, qpp, qp, qnpp, qnp, pagefile, peakPagefile, priv; } pm; memset(&pm, 0, sizeof pm); pm.cb = sizeof pm;
+        typedef BOOL (WINAPI *PFN_GPMI)(HANDLE, void*, DWORD);
+        PFN_GPMI gpmi = (PFN_GPMI)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+        if (gpmi && gpmi(GetCurrentProcess(), &pm, sizeof pm))
+            CrashPut(txt, cap, n, "Memory: %llu MB private, %llu MB working set, %lu handles, %lu GDI objects\r\n", (unsigned long long)(pm.priv >> 20), (unsigned long long)(pm.ws >> 20),
+                     (unsigned long)[]() { DWORD c = 0; GetProcessHandleCount(GetCurrentProcess(), &c); return c; }(), (unsigned long)GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS));
+    }
     { static char state[1024]; state[0] = 0; CrashState(state, sizeof state); CrashPut(txt, cap, n, "State:  %s\r\n", state); }
     CrashPut(txt, cap, n, "\r\nCall stack:\r\n");
     if (pStackWalk && pSymFta && pSymMb && ep->ContextRecord) {
@@ -1339,7 +1347,7 @@ static IDCompositionDevice* gDcDev = nullptr; static IDCompositionTarget* gDcTgt
 static bool GlassOn() { return gGlass && gCompActive; }
 static float GBg() { return GlassOn() ? 1.f - gGlassAmt / 100.f * 0.9f : 1.f; }       // background opacity
 static float GCard() { return GlassOn() ? 0.86f * (1.f - gGlassPanel / 100.f * 0.88f) : 0.86f; }
-static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy();
+static bool BdActive(); static bool BdDraw(); static void BdFree(); static bool BdBusy(); static void BgCacheTrim();
 static ID2D1Image* LensBegin(); static void LensEnd(ID2D1Image* back); static bool LensUpdate(float dt); static void LensFree();
 static void LensHoleBuild(); static bool LensHolePush(); static void LensHolePop(bool pushed); static bool gGlFrame = false;
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow); static void GlFree();
@@ -3891,8 +3899,10 @@ static void DrawGrain(float w, float h, float op) {
     rt->FillRectangle(D2D1::RectF(0, 0, w, h), gGrainBr);
 }
 static void GrainReset() { SafeRelease(gGrainBr); SafeRelease(gGrainBmp); gGrainRT = nullptr; }
+static D2D1_COLOR_F DivC() { return GlassOn() ? D2D1::ColorF(1.f, 1.f, 1.f, 0.07f) : Cc(28, 28, 28); }   // divider lines
 static void Plate(float x, float y, float w, float h, float r) { if (GlassOn()) FillRR(x, y, w, h, r, Cc(14, 14, 16, 0.93f)); }
 static void DrawItem(Item& it, int idx) {
+    if (!ItemVisible(it)) return;                                       // hidden items (and profile rows past the end) never draw
     const RF& r = it.r;
     float hv = it.hov;
     switch (it.t) {
@@ -5234,7 +5244,7 @@ static void DrawCompact() {
     }
     C->rt->PopAxisAlignedClip();
     if (!GlassPanel(0, 0, CW, CTOP, 0, false)) FillRR(0, 0, CW, CTOP, 0, Cc(0, 0, 0, GBg()));
-    FillRR(0, CTOP - 1, CW, 1, 0, Cc(28, 28, 28));
+    FillRR(0, CTOP - 1, CW, 1, 0, DivC());
     HeaderSweep(CW, 55);
     DrawLogo(16, 14);
     FillRR(12, 60, CW - 24, 42, 13, Cc(255, 255, 255, 0.035f));
@@ -5245,7 +5255,7 @@ static void DrawCompact() {
     }
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_COMPACT && IT[i].r.y < CTOP) DrawItem(IT[i], i);
     if (!GlassPanel(0, CH - 56, CW, 56, 0, false)) FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4, GBg()));
-    FillRR(0, CH - 56, CW, 1, 0, Cc(28, 28, 28));
+    FillRR(0, CH - 56, CW, 1, 0, DivC());
     DrawSwatchesF(18, CH - 44, CW - 36, 32, LG, LM, gLiveMagOn, 4.f);
     DrawRippleAndCompare(CW);
     DrawNote(CW, CH - 56);
@@ -5257,6 +5267,7 @@ static void RenderMain() {
     if (!rt) return;
     C = &gMainCtx;
     gGlFrame = false;
+    BgCacheTrim();
     rt->BeginDraw();
     ID2D1Image* lensBack = gUseSwap ? LensBegin() : nullptr;          // cursor lens: draw the frame offscreen first
     LensHoleBuild();
@@ -5280,13 +5291,13 @@ static void RenderMain() {
 
         // sidebar
         if (!GlassPanel(0, HDR, SBW, H - HDR - PRV, 0, false)) FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6, GBg()));
-        FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, Cc(28, 28, 28));
+        FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, DivC());
         float ny = gNavSp.x;
         FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
         float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
         GlowRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, 0.9f);
         FillRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, Cc(255, 255, 255));
-        FillRR(22, 410, SBW - 44, 1, 0, Cc(30, 30, 30));
+        FillRR(22, 410, SBW - 44, 1, 0, DivC());
         for (int i = 0; i < (int)IT.size(); i++)
             if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD && IT[i].r.y >= HDR && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
@@ -5316,7 +5327,7 @@ static void RenderMain() {
 
         // header
         if (!GlassPanel(0, 0, W, HDR, 0, false)) FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0, GBg()));
-        FillRR(0, HDR - 1, W, 1, 0, Cc(28, 28, 28));
+        FillRR(0, HDR - 1, W, 1, 0, DivC());
         HeaderSweep(W, HDR - 1);
         DrawLogo(24, 18);
         for (int i = 0; i < (int)IT.size(); i++)
@@ -5324,7 +5335,7 @@ static void RenderMain() {
 
         // preview strip (live, animates with screen transitions)
         if (!GlassPanel(0, H - PRV, W, PRV, 0, false)) FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4, GBg()));
-        FillRR(0, H - PRV, W, 1, 0, Cc(28, 28, 28));
+        FillRR(0, H - PRV, W, 1, 0, DivC());
         Tracked(L"LIVE PREVIEW", 24, H - PRV + 15, 10.5f, 1, Cc(200, 200, 200), 2.2f);
         TxtWrap(L"Top: original. Bottom: what your screen shows now.", 24, H - PRV + 33, 180, 30, 10, Cc(110, 110, 110));
         DrawSwatchesF(238, H - PRV + 14, 854, 44, LG, LM, gLiveMagOn, 6.f);
@@ -5349,7 +5360,7 @@ static void RenderMain() {
             StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
             Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
             Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
-            FillRR(SPX + 30, SPY + 98, SPW - 60, 1, 0, Cc(32, 32, 32));
+            FillRR(SPX + 30, SPY + 98, SPW - 60, 1, 0, DivC());
             float ux = gTabSp.x;
             GlowRR(ux + 20, SPY + 96, 70, 3, 1.5f, 0.8f);
             FillRR(ux + 20, SPY + 96, 70, 3, 1.5f, Cc(255, 255, 255));
@@ -5368,7 +5379,7 @@ static void RenderMain() {
             for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && IT[i].t == T_ICON && IT[i].arg == 0) DrawItem(IT[i], i);
         }
     }
-    StrokeRR(0, 0, LWd(), LHt(), 0, Cc(46, 46, 46));
+    StrokeRR(0, 0, LWd(), LHt(), 0, GlassOn() ? D2D1::ColorF(1.f, 1.f, 1.f, 0.10f) : Cc(46, 46, 46));
     if (GlassOn() && gGlassEdge) {                                     // glass rim with a light that travels around the edge
         float wd = LWd(), ht = LHt();
         StrokeRR(0.5f, 0.5f, wd - 1, ht - 1, 8, Cc(255, 255, 255, 0.16f));
@@ -6798,6 +6809,13 @@ static void BdFree() {
     for (auto& kv : gBgLin) SafeRelease(kv.second); gBgLin.clear();
     gBdOwner = nullptr;
 }
+// The gradient caches are keyed by colour and alpha. Animated backdrops (and the gallery's 260+ live
+// thumbnails) keep asking for new ones, so they are emptied between frames once they get big. Without
+// this they grew without limit until Direct2D ran out of memory and crashed.
+static void BgCacheTrim() {
+    if (gBgRad.size() > 1024) { for (auto& kv : gBgRad) SafeRelease(kv.second); gBgRad.clear(); }
+    if (gBgLin.size() > 1024) { for (auto& kv : gBgLin) SafeRelease(kv.second); gBgLin.clear(); }
+}
 static bool BdBusy() { return BdActive() && ((gAnim && gBgAnim) || (gBgKind == 2 && gBgSel == 0)); }
 static D2D1_COLOR_F LqC(unsigned c, float a) { return D2D1::ColorF(((c >> 16) & 255) / 255.f, ((c >> 8) & 255) / 255.f, (c & 255) / 255.f, a); }
 static unsigned LqDark(unsigned c, float k) { return ((unsigned)std::min(255.f, ((c >> 16) & 255) * k) << 16) | ((unsigned)std::min(255.f, ((c >> 8) & 255) * k) << 8) | (unsigned)std::min(255.f, (c & 255) * k); }
@@ -6818,7 +6836,9 @@ static ID2D1SolidColorBrush* BgS(unsigned c, float a) {
 }
 static void BgBlob(float cx, float cy, float rx, float ry, unsigned c, float a) {
     if (rx < 0.5f || ry < 0.5f) return;
-    unsigned long long key = ((unsigned long long)(unsigned)lroundf(a * 255.f) << 32) | c;
+    a = std::max(0.f, std::min(1.f, a));
+    unsigned long long key = ((unsigned long long)(unsigned)lroundf(a * 63.f) << 32) | c;   // 64 alpha steps: animated glows reuse brushes
+    a = lroundf(a * 63.f) / 63.f;
     auto it = gBgRad.find(key); ID2D1RadialGradientBrush* b = it == gBgRad.end() ? nullptr : it->second;
     if (!b) {
         ID2D1GradientStopCollection* gs = nullptr;
@@ -6832,7 +6852,10 @@ static void BgBlob(float cx, float cy, float rx, float ry, unsigned c, float a) 
 }
 // Linear gradient through up to 3 stops (alpha per stop), cached by colours.
 static ID2D1LinearGradientBrush* BgLin(int n, const unsigned* c, const float* a, float x0, float y0, float x1, float y1) {
-    wchar_t k[96]; swprintf(k, 96, L"%d|%06X%03d|%06X%03d|%06X%03d", n, c[0], (int)(a[0] * 255), c[1], (int)(a[1] * 255), n > 2 ? c[2] : 0, n > 2 ? (int)(a[2] * 255) : 0);
+    float aq[3];                                                        // 64 alpha steps so fading gradients reuse brushes
+    for (int i = 0; i < 3; i++) aq[i] = i < n ? lroundf(std::max(0.f, std::min(1.f, a[i])) * 63.f) / 63.f : 0.f;
+    a = aq;
+    wchar_t k[96]; swprintf(k, 96, L"%d|%06X%02d|%06X%02d|%06X%02d", n, c[0], (int)lroundf(a[0] * 63), c[1], (int)lroundf(a[1] * 63), n > 2 ? c[2] : 0, n > 2 ? (int)lroundf(a[2] * 63) : 0);
     auto it = gBgLin.find(k); ID2D1LinearGradientBrush* b = it == gBgLin.end() ? nullptr : it->second;
     if (!b) {
         ID2D1GradientStopCollection* gs = nullptr; D2D1_GRADIENT_STOP st[3];
@@ -7829,7 +7852,9 @@ static bool GlPrepare(float ww, float wh) {
 static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow) {
     if (!GlassFx() || !gGlBr || !gGlFrame || !gDC || C->rt != (ID2D1RenderTarget*)gDC || w <= 2 || h <= 2) return false;
     D2D1::Matrix3x2F T; C->rt->GetTransform(&T);
-    gGlPanes.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11 });
+    // Square panes are the window's own chrome (header, sidebar, preview strip). They join edge to edge,
+    // so they get no bent rim: that is what drew dark bands where they meet. Rounded cards keep the lens rim.
+    if (r > 0.01f) gGlPanes.push_back({ x * T._11 + T._31, y * T._22 + T._32, w * T._11, h * T._22, r * T._11 });
     D2D1::Matrix3x2F inv = T; if (!inv.Invert()) return false;
     if (shadow) for (int i = 4; i >= 1; --i) FillRR(x - i * 1.5f, y - i * 1.5f + 5, w + i * 3.f, h + i * 3.f, r + i * 1.5f, D2D1::ColorF(0, 0, 0, 0.045f * gA));
     gGlBr->SetTransform(inv); gGlBr->SetOpacity(Clamp01(gA));
@@ -7847,7 +7872,7 @@ static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow)
     }
     if (r > 0.01f) {                                                      // glow: light from the top left, shade bottom right
         ID2D1LinearGradientBrush* lb = nullptr; ID2D1GradientStopCollection* gs = nullptr;
-        D2D1_GRADIENT_STOP st[3] = { { 0.f, D2D1::ColorF(1, 1, 1, 0.42f * gA) }, { 0.5f, D2D1::ColorF(1, 1, 1, 0.04f * gA) }, { 1.f, D2D1::ColorF(0, 0, 0, 0.35f * gA) } };
+        D2D1_GRADIENT_STOP st[3] = { { 0.f, D2D1::ColorF(1, 1, 1, 0.34f * gA) }, { 0.5f, D2D1::ColorF(1, 1, 1, 0.05f * gA) }, { 1.f, D2D1::ColorF(1, 1, 1, 0.10f * gA) } };
         if (SUCCEEDED(C->rt->CreateGradientStopCollection(st, 3, &gs)) &&
             SUCCEEDED(C->rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x + w, y + h)), gs, &lb)))
             C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 1.f, y + 1.f, w - 2.f, h - 2.f), std::max(0.f, r - 1.f), std::max(0.f, r - 1.f)), lb, 2.f);
@@ -7857,7 +7882,7 @@ static bool GlassPanel(float x, float y, float w, float h, float r, bool shadow)
             gGlRim->SetCenter(m); gGlRim->SetRadiusX(220.f); gGlRim->SetRadiusY(220.f); gGlRim->SetOpacity(Clamp01(0.6f * gA));
             C->rt->DrawRoundedRectangle(D2D1::RoundedRect(Rc(x + 0.5f, y + 0.5f, w - 1.f, h - 1.f), r, r), gGlRim, 1.3f);
         }
-    } else FillRR(x, y, w, 1, 0, Cc(255, 255, 255, 0.10f));
+    }
     return true;
 }
 // Paints the chosen backdrop as the window background.
