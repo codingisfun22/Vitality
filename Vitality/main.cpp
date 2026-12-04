@@ -9958,7 +9958,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     PFN_Flush dwmFlush = dw ? (PFN_Flush)GetProcAddress(dw, "DwmFlush") : nullptr;
     if (dwmSet) { int round = 2; dwmSet(win, 33, &round, sizeof round); }
 
-    bool hidden = ((cmd && wcsstr(cmd, L"/min")) || gStartHidden) && argFile.empty();
+    bool hidden = ((cmd && wcsstr(cmd, L"/min")) || gStartHidden) && argFile.empty() && !gShotMode;   // (screenshots always need the window)
     if (!argFile.empty()) ImportFile(argFile);
     if (hidden) { gShowTarget = 0; gShowT = 0.f; }
     else { ShowWindow(win, SW_SHOW); SetForegroundWindow(win); }
