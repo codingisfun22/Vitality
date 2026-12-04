@@ -1,3 +1,40 @@
+# Vitality 1.3.0
+
+By **slep** · built with **Claude** by Anthropic
+
+## New in 1.3.0
+
+### Liquid glass everywhere
+- **Every panel, slider, switch and bar is now real liquid glass**, the same as the cursor lens: it bends whatever is behind it at the edges, with no outlines.
+- **Refraction you control:** separate sliders for panels, controls and the cursor lens, each up to 500%.
+- **Sliders:** a clear glass bead runs along a line of light, and gets a touch of frost plus a value marker while you drag it.
+- **Switches:** a clear glass track with a line of light that shows on and off.
+- **See-through and blurred window** modes are still there, and tint now colors the sidebar and compact top bar too.
+
+### Backdrops
+- **Animated backdrops gallery** to put behind the glass.
+- **Your own pictures and videos:** add as many as you like (pick several at once, or drop them on the window). Each gets its own tile, and you remove one with the x or a right-click.
+
+### Cursor lens
+- **Now runs entirely on the GPU:** smoother, and much lighter on your CPU.
+
+### Text
+- **Pick any font** installed on your PC from a live font gallery in Settings > Appearance.
+- **Text size** slider from 80% to 135%.
+- **Easier to read on glass:** brighter text with a soft shadow.
+- **Everything fits:** text that's too big for its space shrinks to fit, at any font and size.
+
+### Updates
+- **Automatic update check**, at startup and every 6 hours. When a new version is out, Vitality asks: Update now, Later, or Skip this version. Update now downloads it and restarts into the new version.
+
+### Reliability
+- **Crash reports:** if Vitality ever closes unexpectedly, a short report is saved, your screens are put back, and you're offered a restart. Settings > About has a **Found a problem?** link to report it on GitHub.
+- **Many stability fixes** in how Vitality draws text and glass.
+- Settings: the DONE button now sits in the header, out of the way on every tab.
+
+
+---
+
 # Vitality 1.2.0
 
 By **slep** · built with **Claude** by Anthropic
