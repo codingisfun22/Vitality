@@ -3899,7 +3899,10 @@ static void DrawGrain(float w, float h, float op) {
     rt->FillRectangle(D2D1::RectF(0, 0, w, h), gGrainBr);
 }
 static void GrainReset() { SafeRelease(gGrainBr); SafeRelease(gGrainBmp); gGrainRT = nullptr; }
-static D2D1_COLOR_F DivC() { return GlassOn() ? D2D1::ColorF(1.f, 1.f, 1.f, 0.07f) : Cc(28, 28, 28); }   // divider lines
+// Glass mode is one continuous sheet: the header, sidebar and preview strip get no panes of their own
+// and no divider lines, so nothing marks where one ends and the next begins. Solid mode keeps both.
+static void DivLine(float x, float y, float w, float h, D2D1_COLOR_F solid = Cc(28, 28, 28)) { if (!GlassOn()) FillRR(x, y, w, h, 0, solid); }
+static void ChromePane(float x, float y, float w, float h, D2D1_COLOR_F solid) { if (!GlassOn()) FillRR(x, y, w, h, 0, solid); }
 static void Plate(float x, float y, float w, float h, float r) { if (GlassOn()) FillRR(x, y, w, h, r, Cc(14, 14, 16, 0.93f)); }
 static void DrawItem(Item& it, int idx) {
     if (!ItemVisible(it)) return;                                       // hidden items (and profile rows past the end) never draw
@@ -4689,7 +4692,7 @@ static void DrawWizardOverlay() {
     }
     Tracked(gWizStep == 0 ? L"CHOOSE YOUR REFERENCE SCREEN" : (gWizStep < 4 ? L"SCREEN TO ADJUST" : L"YOUR SCREENS"), WZX + 30, WZY + 106, 10.5f, 1, Cc(125, 125, 125), 2.2f);
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_WIZ && IT[i].t == T_WIZMON) DrawItem(IT[i], i);
-    FillRR(WZX + 30, WZY + 214, WZW - 60, 1, 0, Cc(32, 32, 32));
+    DivLine(WZX + 30, WZY + 214, WZW - 60, 1, Cc(32, 32, 32));
     static const wchar_t* HELP[5] = {
         L"Pick the screen that looks best to you. The other screens will be matched to it.\n\nBefore you start, set every monitor's own brightness to a similar level in its on-screen menu. Profiles are paused while the wizard is open, and a test panel appears on each screen.",
         L"Every screen shows a white panel. Move Warmth until the adjusted screen's white has the same yellow or blue tint as the reference. Then use Tint to remove any green or pink cast.\n\nLook from your normal seat, and glance back and forth rather than staring.",
@@ -4730,7 +4733,7 @@ static void DrawShareOverlay() {
     StrokeRR(SHX + 30, SHY + 92, SHW - 60, 90, 10, Cc(52, 52, 52));
     TxtWrap(gShareCode, SHX + 46, SHY + 104, SHW - 92, 70, 12.5f, Cc(225, 225, 225));
     Txt(L"Works with any Vitality. GPU vibrance is shared as a percentage, so it adapts to NVIDIA or AMD.", SHX + 360, SHY + 196, SHW - 390, 32, 10.5f, 0, Cc(115, 115, 115));
-    FillRR(SHX + 30, SHY + 248, SHW - 60, 1, 0, Cc(32, 32, 32));
+    DivLine(SHX + 30, SHY + 248, SHW - 60, 1, Cc(32, 32, 32));
     Tracked(L"IMPORT A PRESET", SHX + 30, SHY + 266, 10.5f, 1, Cc(125, 125, 125), 2.2f);
     TxtWrap(L"Copy a friend's VITALITY- code and press Paste code, or open their .vitality file. You can also drop a .vitality file anywhere on this window.", SHX + 360, SHY + 292, SHW - 390, 48, 10.5f, Cc(115, 115, 115));
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_SHARE) DrawItem(IT[i], i);
@@ -5243,8 +5246,8 @@ static void DrawCompact() {
         FillRR(CW - 6, CTOP + 12 + f * (th - bh), 2, bh, 1, Cc(255, 255, 255, 0.55f));
     }
     C->rt->PopAxisAlignedClip();
-    if (!GlassPanel(0, 0, CW, CTOP, 0, false)) FillRR(0, 0, CW, CTOP, 0, Cc(0, 0, 0, GBg()));
-    FillRR(0, CTOP - 1, CW, 1, 0, DivC());
+    ChromePane(0, 0, CW, CTOP, Cc(0, 0, 0, GBg()));
+    DivLine(0, CTOP - 1, CW, 1);
     HeaderSweep(CW, 55);
     DrawLogo(16, 14);
     FillRR(12, 60, CW - 24, 42, 13, Cc(255, 255, 255, 0.035f));
@@ -5254,8 +5257,8 @@ static void DrawCompact() {
         FillRR(px + 2 - stretch / 2, 63, CTW - 4 + stretch, 36, 11, Cc(255, 255, 255));
     }
     for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_COMPACT && IT[i].r.y < CTOP) DrawItem(IT[i], i);
-    if (!GlassPanel(0, CH - 56, CW, 56, 0, false)) FillRR(0, CH - 56, CW, 56, 0, Cc(4, 4, 4, GBg()));
-    FillRR(0, CH - 56, CW, 1, 0, DivC());
+    ChromePane(0, CH - 56, CW, 56, Cc(4, 4, 4, GBg()));
+    DivLine(0, CH - 56, CW, 1);
     DrawSwatchesF(18, CH - 44, CW - 36, 32, LG, LM, gLiveMagOn, 4.f);
     DrawRippleAndCompare(CW);
     DrawNote(CW, CH - 56);
@@ -5289,22 +5292,29 @@ static void RenderMain() {
         XF win(D2D1::Matrix3x2F::Scale(D2D1::SizeF(0.975f + 0.025f * sh, 0.975f + 0.025f * sh), D2D1::Point2F(LWd() / 2, LHt() / 2)));
         if (gCompact) DrawCompact(); else {
 
+        // glass: the ambient glow and particles drift across the whole window, under everything, so the
+        // content area doesn't look different from the sidebar and header
+        if (GlassOn()) {
+            rt->PushAxisAlignedClip(D2D1::RectF(0, 0, W, H), D2D1_ANTIALIAS_MODE_ALIASED);
+            DrawAmbient(665, 390, 380, 170, 260);
+            DrawParticles(0, 0, W, H);
+            rt->PopAxisAlignedClip();
+        }
         // sidebar
-        if (!GlassPanel(0, HDR, SBW, H - HDR - PRV, 0, false)) FillRR(0, HDR, SBW, H - HDR - PRV, 0, Cc(6, 6, 6, GBg()));
-        FillRR(SBW - 1, HDR, 1, H - HDR - PRV, 0, DivC());
+        ChromePane(0, HDR, SBW, H - HDR - PRV, Cc(6, 6, 6, GBg()));
+        DivLine(SBW - 1, HDR, 1, H - HDR - PRV);
         float ny = gNavSp.x;
         FillRR(0, ny, SBW - 1, NAVS - 2, 0, Cc(255, 255, 255, 0.05f));
         float stretch = std::min(10.f, fabsf(gNavSp.v) * 0.02f);
         GlowRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, 0.9f);
         FillRR(0, ny + 6 - stretch / 2, 3, 24 + stretch, 1.5f, Cc(255, 255, 255));
-        FillRR(22, 410, SBW - 44, 1, 0, DivC());
+        DivLine(22, 410, SBW - 44, 1);
         for (int i = 0; i < (int)IT.size(); i++)
             if (IT[i].page == PG_GLOBAL && IT[i].t != T_ICON && IT[i].t != T_TOGGLE && IT[i].t != T_HOLD && IT[i].r.y >= HDR && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
         // content
-        rt->PushAxisAlignedClip(D2D1::RectF(SBW, HDR, W, H - PRV), D2D1_ANTIALIAS_MODE_ALIASED);
-        DrawAmbient(665, 390, 380, 170, 260);
-        DrawParticles(SBW, HDR, W - SBW, H - HDR - PRV);
+        rt->PushAxisAlignedClip(GlassOn() ? D2D1::RectF(0, 0, W, H) : D2D1::RectF(SBW, HDR, W, H - PRV), D2D1_ANTIALIAS_MODE_ALIASED);
+        if (!GlassOn()) { DrawAmbient(665, 390, 380, 170, 260); DrawParticles(SBW, HDR, W - SBW, H - HDR - PRV); }
         {
             float e = Ease(gPageT);
             XF pg(D2D1::Matrix3x2F::Translation(gParOX, (1.f - e) * 10.f + gParOY));
@@ -5326,16 +5336,16 @@ static void RenderMain() {
         rt->PopAxisAlignedClip();
 
         // header
-        if (!GlassPanel(0, 0, W, HDR, 0, false)) FillRR(0, 0, W, HDR, 0, Cc(0, 0, 0, GBg()));
-        FillRR(0, HDR - 1, W, 1, 0, DivC());
+        ChromePane(0, 0, W, HDR, Cc(0, 0, 0, GBg()));
+        DivLine(0, HDR - 1, W, 1);
         HeaderSweep(W, HDR - 1);
         DrawLogo(24, 18);
         for (int i = 0; i < (int)IT.size(); i++)
             if (IT[i].page == PG_GLOBAL && (IT[i].t == T_ICON || IT[i].t == T_TOGGLE || IT[i].t == T_HOLD || IT[i].r.y < HDR) && ItemVisible(IT[i])) DrawItem(IT[i], i);
 
         // preview strip (live, animates with screen transitions)
-        if (!GlassPanel(0, H - PRV, W, PRV, 0, false)) FillRR(0, H - PRV, W, PRV, 0, Cc(4, 4, 4, GBg()));
-        FillRR(0, H - PRV, W, 1, 0, DivC());
+        ChromePane(0, H - PRV, W, PRV, Cc(4, 4, 4, GBg()));
+        DivLine(0, H - PRV, W, 1);
         Tracked(L"LIVE PREVIEW", 24, H - PRV + 15, 10.5f, 1, Cc(200, 200, 200), 2.2f);
         TxtWrap(L"Top: original. Bottom: what your screen shows now.", 24, H - PRV + 33, 180, 30, 10, Cc(110, 110, 110));
         DrawSwatchesF(238, H - PRV + 14, 854, 44, LG, LM, gLiveMagOn, 6.f);
@@ -5360,7 +5370,7 @@ static void RenderMain() {
             StrokeRR(SPX, SPY, SPW, SPH, 16, Cc(68, 68, 68));
             Txt(L"Settings", SPX + 30, SPY + 16, 400, 40, 26, 2, Cc(255, 255, 255));
             Txt(std::wstring(L"Vitality ") + APP_VER + L"  \u00B7  by slep  \u00B7  made with Claude", SPX + SPW - 430, SPY + 20, 400, 30, 11, 0, Cc(110, 110, 110), 2);
-            FillRR(SPX + 30, SPY + 98, SPW - 60, 1, 0, DivC());
+            DivLine(SPX + 30, SPY + 98, SPW - 60, 1);
             float ux = gTabSp.x;
             GlowRR(ux + 20, SPY + 96, 70, 3, 1.5f, 0.8f);
             FillRR(ux + 20, SPY + 96, 70, 3, 1.5f, Cc(255, 255, 255));
@@ -5379,7 +5389,7 @@ static void RenderMain() {
             for (int i = 0; i < (int)IT.size(); i++) if (IT[i].page == PG_GLOBAL && IT[i].t == T_ICON && IT[i].arg == 0) DrawItem(IT[i], i);
         }
     }
-    StrokeRR(0, 0, LWd(), LHt(), 0, GlassOn() ? D2D1::ColorF(1.f, 1.f, 1.f, 0.10f) : Cc(46, 46, 46));
+    if (!GlassOn()) StrokeRR(0, 0, LWd(), LHt(), 0, Cc(46, 46, 46));
     if (GlassOn() && gGlassEdge) {                                     // glass rim with a light that travels around the edge
         float wd = LWd(), ht = LHt();
         StrokeRR(0.5f, 0.5f, wd - 1, ht - 1, 8, Cc(255, 255, 255, 0.16f));
