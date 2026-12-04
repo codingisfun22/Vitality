@@ -9166,13 +9166,30 @@ static void ApplyBackdrop() {
         if (!swca(hWnd, &d) && on) { a.state = 3; swca(hWnd, &d); }   // older Windows 10: plain blur
     }
 }
+static bool GfxDebug() {
+#ifdef _DEBUG
+    return true;
+#else
+    return wcsstr(GetCommandLineW(), L"--gfxdebug") != nullptr;
+#endif
+}
 static bool CreateSwapChainRT() {
     if (!gD2D1) return false;
     // (Plain device. Turning on Direct3D's lock and "no driver threads" here made Direct2D crash inside its own
     // command buffer, d2d1.dll+0xd77cc, many times an hour; the damage they were meant to stop is fixed at its source.)
     UINT fl = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     D3D_FEATURE_LEVEL lv[] = { D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0 };
-    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
+    HRESULT hr = E_FAIL;
+    if (GfxDebug()) {                                                   // Direct3D's debug layer (Windows "Graphics Tools" optional feature)
+        hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl | D3D11_CREATE_DEVICE_DEBUG, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
+        if (SUCCEEDED(hr)) {
+            ID3D11InfoQueue* iq = nullptr;
+            if (SUCCEEDED(gD3D->QueryInterface(__uuidof(ID3D11InfoQueue), (void**)&iq)) && iq) {
+                iq->SetBreakOnSeverity(D3D11_MESSAGE_SEVERITY_CORRUPTION, TRUE); iq->SetBreakOnSeverity(D3D11_MESSAGE_SEVERITY_ERROR, TRUE); iq->Release();
+            }
+        }
+    }
+    if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv, 4, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
     if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, fl, lv + 1, 3, D3D11_SDK_VERSION, &gD3D, nullptr, nullptr);
     if (FAILED(hr)) return false;
     IDXGIDevice1* dx = nullptr; IDXGIAdapter* ad = nullptr; IDXGIFactory2* fac = nullptr;
@@ -9839,7 +9856,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
         HMODULE shc = LoadLibraryW(L"shcore.dll");
         if (shc) pGetDpiForMonitor = (PFN_GDFM)GetProcAddress(shc, "GetDpiForMonitor");
     }
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D)) ||
+    // Graphics debug mode (Debug builds, or --gfxdebug): Direct2D and Direct3D check every call and, under the Visual Studio
+    // debugger, stop right on the line that misuses them (instead of crashing later somewhere inside Windows).
+    D2D1_FACTORY_OPTIONS fo; fo.debugLevel = GfxDebug() ? D2D1_DEBUG_LEVEL_INFORMATION : D2D1_DEBUG_LEVEL_NONE;
+    if (fo.debugLevel != D2D1_DEBUG_LEVEL_NONE && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), &fo, (void**)&gD2D))) gD2D = nullptr;   // (needs the Windows SDK's debug layer)
+    if ((!gD2D && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&gD2D))) ||
         // Our own (isolated) DirectWrite factory, not Windows' shared one: the memory watch caught DirectWrite
         // unlocking a lock at the shared factory's address while Direct2D drew text (the cause of the crashes).
         (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory), (IUnknown**)&gDW)) &&
